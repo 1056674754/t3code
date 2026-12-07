@@ -1,4 +1,10 @@
-import type { KeybindingCommand, ResolvedKeybindingsConfig } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  MessageId,
+  ThreadId,
+  type KeybindingCommand,
+  type ResolvedKeybindingsConfig,
+} from "@t3tools/contracts";
 import { useEffect, useState } from "react";
 import { expect, it } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
@@ -8,7 +14,10 @@ import { isPreviewFocused } from "~/lib/previewFocus";
 import { surfaceShortcutKey } from "~/lib/surfaceShortcutKey";
 import { render } from "../../../test/render";
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../ui/menu";
+import type { AssistantCitationRequest, AssistantCitationTarget } from "./AssistantCitationSource";
 import type { ChatComposerHandle } from "./ChatComposer";
+import type { CitationPhase } from "./citationProcedure";
+import { useAssistantCitationTarget } from "./useAssistantCitationTarget";
 import { useChatShortcuts } from "./useChatShortcuts";
 
 const shortcutContext = {
@@ -435,4 +444,137 @@ it("ignores threadFindActive on a disabled shortcut host when checking bare Esca
   await userEvent.click(screen.getByRole("button", { name: "Action" }));
   await userEvent.keyboard("{Escape}");
   expect(stops).toEqual(["stop"]);
+});
+
+function makeCitationRequest(key: string): AssistantCitationRequest {
+  return {
+    key,
+    citation: {
+      version: 1,
+      environmentId: EnvironmentId.make("env-1"),
+      threadId: ThreadId.make("thread-1"),
+      messageId: MessageId.make("msg-1"),
+      text: "quoted answer",
+      start: 0,
+      end: 13,
+      prefix: "",
+      suffix: "",
+    },
+  };
+}
+
+function completeCitation(target: AssistantCitationTarget | null) {
+  if (!target) return;
+  target.activationRef.current.scrolled = true;
+  target.onComplete();
+}
+
+function finishCitationHighlight(target: AssistantCitationTarget | null) {
+  if (target) target.activationRef.current.dismissed = true;
+}
+
+function CitationEscapeHost(props: {
+  stops: string[];
+  request: AssistantCitationRequest | null;
+  phase: CitationPhase | null;
+}) {
+  const { target, positioning, onListLoad } = useAssistantCitationTarget({
+    request: props.request,
+    phase: props.phase,
+    viewport: null,
+    onManualNavigation: () => {},
+  });
+  return (
+    <div
+      role="region"
+      aria-label="Citation host"
+      data-citation-active={target !== null ? "true" : "false"}
+      data-citation-positioning={positioning ? "true" : "false"}
+    >
+      <button type="button" onClick={onListLoad}>
+        Load list
+      </button>
+      <button type="button" onClick={() => completeCitation(target)}>
+        Complete citation
+      </button>
+      <button type="button" onClick={() => finishCitationHighlight(target)}>
+        Finish highlight
+      </button>
+      <EscapeStopHost stops={props.stops} dismissals={[]} />
+    </div>
+  );
+}
+
+it("consumes bare Escape when dismissing a live citation before stopping the run", async () => {
+  const stops: string[] = [];
+  await using screen = await render(
+    <CitationEscapeHost stops={stops} request={null} phase={null} />,
+    options,
+  );
+  const host = screen.getByRole("region", { name: "Citation host" });
+
+  await userEvent.click(screen.getByRole("button", { name: "Load list" }));
+  await userEvent.click(screen.getByRole("button", { name: "Complete citation" }));
+
+  await screen.rerender(
+    <CitationEscapeHost
+      stops={stops}
+      request={makeCitationRequest("k1")}
+      phase={{ _tag: "ready", rowId: "row-1" }}
+    />,
+  );
+  await userEvent.keyboard("{Enter}");
+  await expect.element(host).toHaveAttribute("data-citation-active", "true");
+  await expect.element(host).toHaveAttribute("data-citation-positioning", "false");
+
+  await userEvent.keyboard("{Escape}");
+  await expect.element(host).toHaveAttribute("data-citation-active", "false");
+  expect(stops).toEqual([]);
+
+  await userEvent.keyboard("{Escape}");
+  expect(stops).toEqual(["stop"]);
+
+  const failedRequest = makeCitationRequest("k2");
+  await screen.rerender(
+    <CitationEscapeHost stops={stops} request={failedRequest} phase={{ _tag: "loading" }} />,
+  );
+  await expect.element(host).toHaveAttribute("data-citation-positioning", "true");
+  await screen.rerender(
+    <CitationEscapeHost stops={stops} request={failedRequest} phase={{ _tag: "failed" }} />,
+  );
+  await expect.element(host).toHaveAttribute("data-citation-positioning", "false");
+
+  await userEvent.keyboard("{Escape}");
+  expect(stops).toEqual(["stop", "stop"]);
+
+  await screen.rerender(
+    <CitationEscapeHost
+      stops={stops}
+      request={makeCitationRequest("k3")}
+      phase={{ _tag: "ready", rowId: "row-1" }}
+    />,
+  );
+  await userEvent.keyboard("{Enter}");
+  await expect.element(host).toHaveAttribute("data-citation-active", "true");
+  await expect.element(host).toHaveAttribute("data-citation-positioning", "false");
+  await userEvent.click(screen.getByRole("button", { name: "Finish highlight" }));
+
+  await userEvent.keyboard("{Escape}");
+  expect(stops).toEqual(["stop", "stop", "stop"]);
+
+  await screen.rerender(
+    <CitationEscapeHost
+      stops={stops}
+      request={makeCitationRequest("k4")}
+      phase={{ _tag: "loading" }}
+    />,
+  );
+  await expect.element(host).toHaveAttribute("data-citation-positioning", "true");
+
+  await userEvent.keyboard("{Escape}");
+  await expect.element(host).toHaveAttribute("data-citation-positioning", "false");
+  expect(stops).toEqual(["stop", "stop", "stop"]);
+
+  await userEvent.keyboard("{Escape}");
+  expect(stops).toEqual(["stop", "stop", "stop", "stop"]);
 });
