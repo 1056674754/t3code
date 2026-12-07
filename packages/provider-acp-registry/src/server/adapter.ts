@@ -48,7 +48,10 @@ import {
 } from "./probe.ts";
 import * as AcpRegistrySupport from "./AcpRegistrySupport.ts";
 import * as AcpRegistryRuntimeCoordinator from "./AcpRegistryRuntimeCoordinator.ts";
-import { makeAcpRegistryEnvCredentialStore } from "./envCredentialStore.ts";
+import {
+  makeAcpRegistryEnvCredentialStore,
+  mergeAcpRegistryEnvVars,
+} from "./envCredentialStore.ts";
 import * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
 import { makeAcpNativeLoggerFactory } from "@t3tools/provider-acp/server/nativeLogging";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
@@ -469,10 +472,10 @@ export const AcpRegistryAdapterV2Driver: ProviderAdapterDriver<
       const envCredentials = yield* makeAcpRegistryEnvCredentialStore(input.instanceId);
       const readEnvironment = envCredentials.read.pipe(
         Effect.flatMap((saved) =>
-          mergeProviderInstanceEnvironment(input.environment, {
-            ...hostEnvironment,
-            ...saved,
-          }),
+          mergeProviderInstanceEnvironment(
+            input.environment,
+            mergeAcpRegistryEnvVars(hostEnvironment, saved, platform === "win32"),
+          ),
         ),
         Effect.provideService(HostProcess.HomeDirectory, homeDirectory),
         Effect.provideService(HostProcess.Platform, platform),

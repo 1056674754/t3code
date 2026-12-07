@@ -2,7 +2,14 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Layer from "effect/Layer";
 import { assert, it } from "@effect/vitest";
-import { ProviderInstanceId, type ProviderAuthState } from "@t3tools/contracts";
+import {
+  ProviderInstanceId,
+  type ProviderAuthState,
+  type ProviderInstanceEnvironment,
+} from "@t3tools/contracts";
+import { ProviderCredentialError } from "@t3tools/provider-core/server/errors";
+import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
+import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
 import { AcpRegistrySettings } from "../settings.ts";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -14,6 +21,7 @@ import { AcpRequestError } from "effect-acp/errors";
 
 import * as PtyAdapter from "@t3tools/shared/PtyAdapter";
 import { makeAcpRegistryAuth } from "./auth.ts";
+import { makeAcpRegistryEnvCredentialStore } from "./envCredentialStore.ts";
 import * as AcpRegistrySupport from "./AcpRegistrySupport.ts";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
 
@@ -26,6 +34,12 @@ const terminalMethod = {
   type: "terminal" as const,
   args: ["login"],
   env: { LOGIN: "yes", OVERRIDE: "method" },
+};
+const envVarMethod: AcpSchema.AuthMethod = {
+  id: "env-api-key",
+  name: "API key",
+  type: "env_var",
+  vars: [{ name: "TEST_API_KEY", label: "Test API key" }],
 };
 const resolved: AcpRegistrySupport.ResolvedAcpRegistryAgent = {
   agent: {
@@ -64,6 +78,17 @@ const makeHarness = (
   settings = decodeSettings({ agentId: "test-agent" }),
   providerInstanceId = instanceId,
   authenticateError?: AcpRequestError,
+  extra?: {
+    readonly getEnvironmentWithVars?: (
+      vars: Readonly<Record<string, string>>,
+    ) => Effect.Effect<NodeJS.ProcessEnv>;
+    readonly instanceEnvironment?: ProviderInstanceEnvironment;
+    readonly saveEnvVars?: (vars: Readonly<Record<string, string>>) => Effect.Effect<void>;
+    readonly clearEnvVars?: Effect.Effect<void>;
+    readonly hasSavedEnvVars?: Effect.Effect<boolean>;
+    readonly logoutError?: AcpRequestError;
+    readonly resolveWithEnv?: boolean;
+  },
 ) =>
   Effect.gen(function* () {
     const verify = yield* Deferred.make<void>();
@@ -71,6 +96,7 @@ const makeHarness = (
     const closed: number[] = [];
     const authenticated: string[] = [];
     const started: number[] = [];
+    const runtimeSpawns: AcpSessionRuntime.AcpSpawnInput[] = [];
     let runtimes = 0;
     let version = "1.0.0";
     let terminalSpawn: PtyAdapter.PtySpawnInput | undefined;
@@ -85,12 +111,20 @@ const makeHarness = (
       settings,
       cwd: "/workspace",
       environment: { PATH: "/tools", OVERRIDE: "base" },
+      ...(extra?.getEnvironmentWithVars
+        ? { getEnvironmentWithVars: extra.getEnvironmentWithVars }
+        : {}),
+      ...(extra?.instanceEnvironment ? { instanceEnvironment: extra.instanceEnvironment } : {}),
+      ...(extra?.saveEnvVars ? { saveEnvVars: extra.saveEnvVars } : {}),
+      ...(extra?.clearEnvVars ? { clearEnvVars: extra.clearEnvVars } : {}),
+      ...(extra?.hasSavedEnvVars ? { hasSavedEnvVars: extra.hasSavedEnvVars } : {}),
       onChanged: (value) =>
         Effect.sync(() => {
           changed.push(value);
         }),
-      makeRuntime: () =>
+      makeRuntime: (spawn) =>
         Effect.gen(function* () {
+          runtimeSpawns.push(spawn);
           const id = ++runtimes;
           yield* Effect.addFinalizer(() =>
             Effect.sync(() => {
@@ -146,7 +180,7 @@ const makeHarness = (
                   modelConfigId: undefined,
                 };
               }),
-            logout: Effect.succeed({}),
+            logout: extra?.logoutError ? Effect.fail(extra.logoutError) : Effect.succeed({}),
           };
         }),
     }).pipe(
@@ -159,6 +193,18 @@ const makeHarness = (
             version,
             distribution: "binary" as const,
           })),
+        resolve: (_settings, _cwd, environment) =>
+          Effect.succeed(
+            extra?.resolveWithEnv
+              ? {
+                  ...resolved,
+                  spawn: {
+                    ...resolved.spawn,
+                    env: { ...environment, ...resolved.spawn.env },
+                  },
+                }
+              : resolved,
+          ),
       }),
       Effect.provideService(PtyAdapter.PtyAdapter, {
         spawn: (input) =>
@@ -205,6 +251,7 @@ const makeHarness = (
       closed,
       authenticated,
       started,
+      runtimeSpawns,
       phase,
       state,
       terminalSpawn: () => terminalSpawn,
@@ -426,4 +473,171 @@ it.effect(
       );
       assert.deepEqual(h.changed, []);
     }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.effect(
+  "verifies env_var credentials with effective environment precedence and rejects shadowed keys",
+  () =>
+    Effect.gen(function* () {
+      const saved: Array<Readonly<Record<string, string>>> = [];
+      const shadowed = yield* makeHarness(
+        envVarMethod,
+        false,
+        decodeSettings({ agentId: "test-agent" }),
+        instanceId,
+        undefined,
+        {
+          resolveWithEnv: true,
+          instanceEnvironment: [
+            { name: "TEST_API_KEY", value: "old-instance-key", sensitive: true },
+          ],
+          getEnvironmentWithVars: (vars) =>
+            Effect.succeed({ PATH: "/tools", ...vars, TEST_API_KEY: "old-instance-key" }),
+          saveEnvVars: (vars) =>
+            Effect.sync(() => {
+              saved.push(vars);
+            }),
+        },
+      );
+      const shadowedFlow = yield* shadowed.controller.start("owner", Effect.void, "env-api-key");
+      const shadowedWaiting = yield* shadowed.phase("waiting");
+      assert.strictEqual(shadowedWaiting.interaction?.type, "credentials");
+      yield* shadowed.controller.respond!("owner", {
+        instanceId,
+        flowId: shadowedFlow.flowId!,
+        interactionId: shadowedWaiting.interaction!.id,
+        response: { type: "credentials", values: { TEST_API_KEY: "new-key" } },
+      });
+      const failed = yield* shadowed.phase("failed");
+      assert.include(failed.message, "TEST_API_KEY");
+      assert.deepEqual(saved, []);
+      assert.deepEqual(shadowed.started, []);
+
+      const ok = yield* makeHarness(
+        envVarMethod,
+        false,
+        decodeSettings({ agentId: "test-agent" }),
+        instanceId,
+        undefined,
+        {
+          resolveWithEnv: true,
+          getEnvironmentWithVars: (vars) => Effect.succeed({ PATH: "/tools", ...vars }),
+          saveEnvVars: (vars) =>
+            Effect.sync(() => {
+              saved.push(vars);
+            }),
+        },
+      );
+      const flow = yield* ok.controller.start("owner", Effect.void, "env-api-key");
+      const waiting = yield* ok.phase("waiting");
+      yield* ok.controller.respond!("owner", {
+        instanceId,
+        flowId: flow.flowId!,
+        interactionId: waiting.interaction!.id,
+        response: { type: "credentials", values: { TEST_API_KEY: "new-key" } },
+      });
+      yield* ok.phase("verifying");
+      yield* Deferred.succeed(ok.verify, undefined);
+      yield* ok.phase("succeeded");
+      assert.strictEqual(ok.runtimeSpawns.at(-1)?.env?.TEST_API_KEY, "new-key");
+      assert.deepEqual(saved, [{ TEST_API_KEY: "new-key" }]);
+    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.effect(
+  "ignores unsupported logout when saved env vars exist, but propagates real logout failures",
+  () =>
+    Effect.gen(function* () {
+      let cleared = 0;
+      const unsupported = yield* makeHarness(
+        envVarMethod,
+        false,
+        decodeSettings({ agentId: "test-agent" }),
+        instanceId,
+        undefined,
+        {
+          hasSavedEnvVars: Effect.succeed(true),
+          clearEnvVars: Effect.sync(() => {
+            cleared += 1;
+          }),
+          logoutError: new AcpRequestError({
+            code: -32601,
+            errorMessage: "ACP agent does not advertise logout support",
+          }),
+        },
+      );
+      yield* unsupported.controller.logout(Effect.void);
+      assert.strictEqual(cleared, 1);
+      assert.deepEqual(unsupported.changed, [false]);
+
+      const failedLogout = yield* makeHarness(
+        envVarMethod,
+        false,
+        decodeSettings({ agentId: "test-agent" }),
+        instanceId,
+        undefined,
+        {
+          hasSavedEnvVars: Effect.succeed(true),
+          clearEnvVars: Effect.sync(() => {
+            cleared += 1;
+          }),
+          logoutError: new AcpRequestError({
+            method: "logout",
+            code: -32603,
+            errorMessage: "Session revocation failed",
+          }),
+        },
+      );
+      const outcome = yield* failedLogout.controller.logout(Effect.void).pipe(Effect.result);
+      assert.strictEqual(outcome._tag, "Failure");
+      assert.strictEqual(cleared, 1);
+      assert.deepEqual(failedLogout.changed, []);
+    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.effect(
+  "aborts env credential mergeAndSave without overwriting when reading existing credentials fails",
+  () =>
+    Effect.gen(function* () {
+      const baseHost = yield* ProviderHost.ProviderHost;
+      let stored: Uint8Array = new TextEncoder().encode(
+        JSON.stringify({ EXISTING_KEY: "keep-me" }),
+      );
+      let setCalls = 0;
+      const store = yield* makeAcpRegistryEnvCredentialStore(instanceId).pipe(
+        Effect.provideService(ProviderHost.ProviderHost, {
+          ...baseHost,
+          credentials: () =>
+            Effect.succeed({
+              binding: { owner: "t3", key: "acp-registry-env:test" },
+              get: Effect.fail(
+                new ProviderCredentialError({
+                  operation: "get",
+                  cause: new Error("storage unavailable"),
+                }),
+              ),
+              set: (bytes) =>
+                Effect.sync(() => {
+                  setCalls += 1;
+                  stored = bytes;
+                }),
+              remove: Effect.void,
+            }),
+        }),
+      );
+      const outcome = yield* store.mergeAndSave({ NEW_KEY: "new-value" }).pipe(Effect.result);
+      assert.strictEqual(outcome._tag, "Failure");
+      assert.strictEqual(setCalls, 0);
+      assert.strictEqual(
+        new TextDecoder().decode(stored),
+        JSON.stringify({ EXISTING_KEY: "keep-me" }),
+      );
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        TestProviderHost.layer({ runBackgroundWork: false }).pipe(
+          Layer.provideMerge(NodeServices.layer),
+        ),
+      ),
+    ),
 );

@@ -1,6 +1,7 @@
 import {
   ProviderSetupError,
   type ProviderAuthMethod,
+  type ProviderInstanceEnvironment,
   type ProviderInstanceId,
 } from "@t3tools/contracts";
 import type { AcpRegistrySettings } from "../settings.ts";
@@ -19,14 +20,18 @@ import * as Schema from "effect/Schema";
 import type * as AcpSchema from "effect-acp/compat";
 import * as EffectAcpErrors from "effect-acp/errors";
 
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as PtyAdapter from "@t3tools/shared/PtyAdapter";
 import * as ProviderAuthFlow from "@t3tools/provider-core/server/providerAuthFlow";
 import { normalizeAcpRegistryAuthMethods, normalizeAcpRegistryWebUrl } from "./probe.ts";
 import * as AcpRegistrySupport from "./AcpRegistrySupport.ts";
 import * as AcpRegistryRuntimeCoordinator from "./AcpRegistryRuntimeCoordinator.ts";
+import { mergeAcpRegistryEnvVars, readAcpRegistryEnvVar } from "./envCredentialStore.ts";
 import * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
 
 const isAcpRequestError = Schema.is(EffectAcpErrors.AcpRequestError);
+const isUnsupportedLogout = (cause: unknown): boolean =>
+  isAcpRequestError(cause) && cause.code === -32601 && cause.method !== "initialize";
 
 const MAX_ERROR_MESSAGE_LENGTH = 500;
 const errorGraphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
@@ -83,6 +88,10 @@ export const makeAcpRegistryAuth = Effect.fn("makeAcpRegistryAuth")(function* (o
   readonly cwd: string;
   readonly environment: NodeJS.ProcessEnv;
   readonly getEnvironment?: Effect.Effect<NodeJS.ProcessEnv>;
+  readonly getEnvironmentWithVars?: (
+    vars: Readonly<Record<string, string>>,
+  ) => Effect.Effect<NodeJS.ProcessEnv>;
+  readonly instanceEnvironment?: ProviderInstanceEnvironment;
   readonly saveEnvVars?: (
     vars: Readonly<Record<string, string>>,
   ) => Effect.Effect<void, ProviderSetupError>;
@@ -109,7 +118,21 @@ export const makeAcpRegistryAuth = Effect.fn("makeAcpRegistryAuth")(function* (o
       detail: formatFailureDetail(detail, cause),
       cause,
     });
+  const windows = (yield* HostProcess.Platform) === "win32";
+  const instanceEnvNames = options.instanceEnvironment
+    ? new Set(
+        options.instanceEnvironment.map((entry) =>
+          windows ? entry.name.toUpperCase() : entry.name,
+        ),
+      )
+    : undefined;
   const getEnvironment = options.getEnvironment ?? Effect.succeed(options.environment);
+  const getEnvironmentWithVars =
+    options.getEnvironmentWithVars ??
+    ((vars: Readonly<Record<string, string>>) =>
+      getEnvironment.pipe(
+        Effect.map((baseEnv) => mergeAcpRegistryEnvVars(baseEnv, vars, windows)),
+      ));
   const resolveWith = (environment: NodeJS.ProcessEnv) =>
     catalog
       .resolve(options.settings, options.cwd, environment)
@@ -391,30 +414,40 @@ export const makeAcpRegistryAuth = Effect.fn("makeAcpRegistryAuth")(function* (o
               id: `${context.flowId}:${method.id}`,
               fields,
             },
-            (response) =>
-              Effect.gen(function* () {
-                if (response.type !== "credentials") return;
-                const entered: Record<string, string> = {};
-                for (const field of fields) {
-                  const value = response.values[field.name]?.trim() ?? "";
-                  if (!value) {
-                    return yield* failure("respond", `Enter a value for ${field.label}.`);
-                  }
-                  entered[field.name] = value;
+            (response) => {
+              if (response.type !== "credentials") return Effect.void;
+              const entered: Record<string, string> = {};
+              for (const field of fields) {
+                const value = response.values[field.name]?.trim() ?? "";
+                if (!value) {
+                  return Effect.fail(failure("respond", `Enter a value for ${field.label}.`));
                 }
-                yield* Deferred.succeed(submitted, entered);
-              }),
+                entered[field.name] = value;
+              }
+              return Effect.sync(() => {
+                Deferred.doneUnsafe(submitted, Exit.succeed(entered));
+              });
+            },
           );
           const enteredVars = yield* Deferred.await(submitted);
+          yield* Effect.yieldNow;
           yield* Scope.close(runtimeScope, Exit.void);
           yield* context.verifying;
-          const baseEnv = yield* getEnvironment;
-          const verifiedResolved = yield* resolveWith({ ...baseEnv, ...enteredVars });
-          const verifiedSpawn: AcpSessionRuntime.AcpSpawnInput = {
-            ...verifiedResolved.spawn,
-            env: { ...verifiedResolved.spawn.env, ...enteredVars },
-          };
-          const verifiedRuntime = yield* makeRuntime(verifiedSpawn);
+          const verifyEnv = yield* getEnvironmentWithVars(enteredVars);
+          const shadowed = Object.entries(enteredVars)
+            .filter(([name, value]) => {
+              if (instanceEnvNames?.has(windows ? name.toUpperCase() : name)) return true;
+              return readAcpRegistryEnvVar(verifyEnv, name, windows) !== value;
+            })
+            .map(([name]) => name);
+          if (shadowed.length > 0) {
+            return yield* failure(
+              "verify",
+              `${shadowed.join(", ")} ${shadowed.length === 1 ? "is" : "are"} configured in this instance's environment variables, which overrides saved sign-in credentials. Update or remove ${shadowed.length === 1 ? "it" : "them"} in provider settings.`,
+            );
+          }
+          const verifiedResolved = yield* resolveWith(verifyEnv);
+          const verifiedRuntime = yield* makeRuntime(verifiedResolved.spawn);
           yield* verifiedRuntime
             .start()
             .pipe(
@@ -460,24 +493,26 @@ export const makeAcpRegistryAuth = Effect.fn("makeAcpRegistryAuth")(function* (o
   const logout = Effect.scoped(
     Effect.gen(function* () {
       const hadSavedEnvVars = options.hasSavedEnvVars ? yield* options.hasSavedEnvVars : false;
-      if (options.clearEnvVars) {
-        yield* options.clearEnvVars;
-      }
       const resolved = yield* resolve;
       const runtime = yield* makeRuntime(resolved.spawn);
       yield* runtime.logout.pipe(
         Effect.catch((cause) =>
-          hadSavedEnvVars
+          hadSavedEnvVars && isUnsupportedLogout(cause)
             ? Effect.void
             : Effect.fail(
                 failure(
                   "logout",
-                  "This ACP agent could not sign out. It may not advertise logout support.",
+                  isUnsupportedLogout(cause)
+                    ? "This ACP agent could not sign out. It may not advertise logout support."
+                    : "This ACP agent could not sign out.",
                   cause,
                 ),
               ),
         ),
       );
+      if (options.clearEnvVars) {
+        yield* options.clearEnvVars;
+      }
     }),
   ).pipe(
     Effect.timeoutOrElse({

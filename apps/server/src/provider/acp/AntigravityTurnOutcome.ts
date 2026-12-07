@@ -54,7 +54,7 @@ const decodeVerificationErrorInfo = Schema.decodeUnknownOption(
 // Details arrive as a Go map (`reason:QUOTA_EXHAUSTED`) or as the HTTP JSON body (`"reason": "QUOTA_EXHAUSTED"`).
 const QUOTA_EXHAUSTED = /\breason"?\s*:\s*"?QUOTA_EXHAUSTED\b/;
 const UNAUTHENTICATED_ERROR =
-  /\b(?:HTTP\s+401\b|"code"\s*:\s*401\b|"status"\s*:\s*"UNAUTHENTICATED"|\bUNAUTHENTICATED\b)/;
+  /(?:\bHTTP\s+401\b|"code"\s*:\s*401\b|"status"\s*:\s*"UNAUTHENTICATED"|\bUNAUTHENTICATED\b)/;
 // Claude rejects a saved thinking block without a valid signature. It sits in the native
 // history, so every later prompt to that session fails the same way.
 const INVALID_THINKING_SIGNATURE =

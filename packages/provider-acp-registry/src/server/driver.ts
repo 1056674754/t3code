@@ -66,7 +66,10 @@ import * as AcpRegistrySupport from "./AcpRegistrySupport.ts";
 import * as AcpRegistryRuntimeCoordinator from "./AcpRegistryRuntimeCoordinator.ts";
 import * as AcpRegistryAuth from "./auth.ts";
 import * as AcpRegistryAuthenticationState from "./authenticationState.ts";
-import { makeAcpRegistryEnvCredentialStore } from "./envCredentialStore.ts";
+import {
+  makeAcpRegistryEnvCredentialStore,
+  mergeAcpRegistryEnvVars,
+} from "./envCredentialStore.ts";
 import {
   acpRegistryCurrentModelOptions,
   acpRegistryModelsToDiscover,
@@ -654,16 +657,22 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
     const platform = yield* HostProcess.Platform;
     const host = yield* ProviderHost.ProviderHost;
     const envCredentials = yield* makeAcpRegistryEnvCredentialStore(instanceId);
-    const readEffectiveEnvironment = envCredentials.read.pipe(
-      Effect.flatMap((saved) =>
-        mergeProviderInstanceEnvironment(environment, {
-          ...hostEnvironment,
-          ...saved,
-        }),
-      ),
-      Effect.provideService(HostProcess.HomeDirectory, homeDirectory),
-      Effect.provideService(HostProcess.Platform, platform),
-    );
+    const readEffectiveEnvironmentWith = (extraVars?: Readonly<Record<string, string>>) =>
+      envCredentials.read.pipe(
+        Effect.flatMap((saved) =>
+          mergeProviderInstanceEnvironment(
+            environment,
+            mergeAcpRegistryEnvVars(
+              hostEnvironment,
+              extraVars ? { ...saved, ...extraVars } : saved,
+              platform === "win32",
+            ),
+          ),
+        ),
+        Effect.provideService(HostProcess.HomeDirectory, homeDirectory),
+        Effect.provideService(HostProcess.Platform, platform),
+      );
+    const readEffectiveEnvironment = readEffectiveEnvironmentWith();
     const continuationIdentity = defaultProviderContinuationIdentity({
       driverKind: DRIVER_KIND,
       instanceId,
@@ -746,12 +755,19 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
         yield* Ref.set(lastAcceptedCatalog, null);
       }
       if (input.installed) yield* learnedModelOptions.setVersion(input.version);
-      const provider =
+      const hasSavedEnvVars =
+        input.enabled && input.installed ? yield* envCredentials.hasStored : false;
+      const canLogout = (input.auth.canLogout ?? false) || hasSavedEnvVars;
+      const nextStatus =
         input.enabled &&
         input.installed &&
         input.auth.status === "unknown" &&
         (yield* confirmedAuthentication.get)
-          ? { ...input, auth: { ...input.auth, status: "authenticated" as const } }
+          ? ("authenticated" as const)
+          : input.auth.status;
+      const provider =
+        nextStatus !== input.auth.status || canLogout !== input.auth.canLogout
+          ? { ...input, auth: { ...input.auth, status: nextStatus, canLogout } }
           : input;
       const withAcceptedFallback = Effect.fnUntraced(function* (candidate: ServerProvider) {
         const learned = yield* learnedModelOptions.get;
@@ -1227,6 +1243,8 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
       cwd: host.paths.cwd,
       environment: processEnvironment,
       getEnvironment: readEffectiveEnvironment,
+      getEnvironmentWithVars: readEffectiveEnvironmentWith,
+      instanceEnvironment: environment,
       saveEnvVars: envCredentials.mergeAndSave,
       clearEnvVars: envCredentials.clear,
       hasSavedEnvVars: envCredentials.hasStored,
@@ -1243,6 +1261,7 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
       Effect.provideService(AcpRegistrySupport.AcpRegistryCatalog, catalog),
       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
       Effect.provideService(SecureRandom.SecureRandom, random),
+      Effect.provideService(HostProcess.Platform, platform),
     );
     const auth = {
       ...controller,

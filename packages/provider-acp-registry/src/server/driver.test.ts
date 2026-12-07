@@ -30,6 +30,7 @@ import {
   isAcpRegistryCacheValid,
   updateAcpRegistryEnrichmentCache,
 } from "./driver.ts";
+import { makeAcpRegistryEnvCredentialStore } from "./envCredentialStore.ts";
 import { normalizeAcpRegistryLiveConfiguration } from "./probe.ts";
 
 const decodeSettings = Schema.decodeSync(AcpRegistrySettings);
@@ -1043,6 +1044,75 @@ it.layer(driverLayer, { excludeTestServices: true })("AcpRegistryDriver", (it) =
         expect(invalidations).toBe(1);
         yield* instance.snapshot.refresh;
         expect(Option.isSome(yield* Fiber.join(upgraded))).toBe(true);
+      }),
+  );
+
+  it.effect(
+    "enables canLogout when saved env credentials exist for an agent without native logout and clears it on logout",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const directory = yield* fileSystem.makeTempDirectoryScoped({ prefix: "acp-driver-env-" });
+        const agentPath = path.join(directory, "agent.mjs");
+        const modelsPath = path.join(directory, "models.json");
+        yield* fileSystem.writeFileString(agentPath, fakeAgentSource);
+        yield* fileSystem.writeFileString(modelsPath, JSON.stringify(["model-a", "model-b"]));
+
+        const instanceId = ProviderInstanceId.make("acpRegistry_env_logout");
+        const instance = yield* AcpRegistryDriver.create({
+          instanceId,
+          displayName: identity.displayName,
+          enabled: true,
+          environment: [],
+          config: decodeSettings({ agentId: "test-agent" }),
+        }).pipe(
+          Effect.provideService(AcpRegistrySupport.AcpRegistryCatalog, {
+            ...catalogWithInspection({
+              status: "ready",
+              agentId: "test-agent",
+              version: "1.0.0",
+              distribution: "npx",
+            }),
+            resolve: (_settings, _cwd, env) =>
+              Effect.succeed({
+                distribution: "npx" as const,
+                spawn: {
+                  command: process.execPath,
+                  args: [agentPath, modelsPath],
+                  ...(env === undefined ? {} : { env }),
+                },
+              }),
+          }),
+        );
+
+        const waitForSnapshot = (predicate: (snapshot: ServerProvider) => boolean) =>
+          instance.snapshot.streamChanges.pipe(
+            Stream.filter(predicate),
+            Stream.runHead,
+            Effect.forkScoped({ startImmediately: true }),
+          );
+
+        const initialProbed = yield* waitForSnapshot((snapshot) =>
+          snapshot.models.some((model) => model.slug === "model-a"),
+        );
+        yield* instance.snapshot.refresh;
+        expect(Option.isSome(yield* Fiber.join(initialProbed))).toBe(true);
+        expect((yield* instance.snapshot.getSnapshot).auth.canLogout).toBe(false);
+
+        const envStore = yield* makeAcpRegistryEnvCredentialStore(instanceId);
+        yield* envStore.mergeAndSave({ TEST_API_KEY: "valid-key" });
+
+        const logoutEnabled = yield* waitForSnapshot(
+          (snapshot) => snapshot.auth.canLogout === true,
+        );
+        yield* instance.snapshot.refresh;
+        expect(Option.isSome(yield* Fiber.join(logoutEnabled))).toBe(true);
+        expect((yield* instance.snapshot.getSnapshot).auth.canLogout).toBe(true);
+
+        yield* instance.auth!.logout(Effect.void);
+        expect((yield* instance.snapshot.getSnapshot).auth.canLogout).toBe(false);
+        expect(yield* envStore.hasStored).toBe(false);
       }),
   );
 });

@@ -120,6 +120,7 @@ export function ProviderAuthenticationSection({
       : auth?.authorizationUrl;
   const usesDesktopRemoteCallback =
     !localEnvironment &&
+    provider.driver !== "claudeAgent" &&
     window.desktopBridge?.receiveProviderAuthCallback !== undefined &&
     auth?.phase === "waiting" &&
     Boolean(auth?.flowId) &&
@@ -213,7 +214,13 @@ export function ProviderAuthenticationSection({
         if (receivingCallback.current !== url) return;
         receivingCallback.current = null;
         const flowId = auth.flowId;
-        await run(() => complete({ environmentId, input: { instanceId, flowId, callbackUrl } }));
+        if (
+          !(await run(() =>
+            complete({ environmentId, input: { instanceId, flowId, callbackUrl } }),
+          ))
+        ) {
+          return;
+        }
       } else {
         await ensureLocalApi().shell.openExternal(url);
       }

@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - node:http forwards a one-shot loopback callback to the local codex app-server without proxy or redirect handling.
+// @effect-diagnostics nodeBuiltinImport:off - node:http forwards the loopback callback and validated same-loopback redirects to the local codex app-server without proxy handling.
 import * as NodeHttp from "node:http";
 
 import {
@@ -85,44 +85,119 @@ function loopbackRedirectTarget(authUrl: string): {
   }
 }
 
-function forwardLoopbackCallback(
+const MAX_LOOPBACK_REDIRECTS = 3;
+
+function sameLoopbackRedirect(initial: URL, current: URL, location: string): URL | null {
+  const trimmed = location.trim();
+  if (!trimmed || trimmed.length > 16_384 || /[\r\n]/.test(trimmed)) return null;
+  try {
+    const next = new URL(trimmed, current);
+    if (
+      next.protocol !== "http:" ||
+      (next.hostname !== "127.0.0.1" && next.hostname !== "localhost") ||
+      next.port !== initial.port ||
+      next.username ||
+      next.password
+    ) {
+      return null;
+    }
+    return next;
+  } catch {
+    return null;
+  }
+}
+
+interface LoopbackResponse {
+  readonly status: number;
+  readonly location: string | undefined;
+}
+
+function requestLoopbackOnce(
   instanceId: ProviderInstanceId,
-  callback: URL,
-): Effect.Effect<void, ProviderSetupError> {
-  return Effect.callback<void, ProviderSetupError>((resume) => {
+  target: URL,
+): Effect.Effect<LoopbackResponse, ProviderSetupError> {
+  return Effect.callback<LoopbackResponse, ProviderSetupError>((resume) => {
     const failed = () =>
       new ProviderSetupError({
         instanceId,
         operation: "complete",
         detail: "Could not deliver the sign-in response to Codex. Start sign-in again.",
       });
+    let settled = false;
+    const finish = (result: Effect.Effect<LoopbackResponse, ProviderSetupError>) => {
+      if (settled) return;
+      settled = true;
+      resume(result);
+    };
     let response: NodeHttp.IncomingMessage | undefined;
     const request = NodeHttp.request(
       {
         protocol: "http:",
         hostname: "127.0.0.1",
-        port: callback.port,
-        path: `${callback.pathname}${callback.search}`,
+        port: target.port,
+        path: `${target.pathname}${target.search}`,
         method: "GET",
-        headers: { host: callback.host },
+        headers: { host: target.host },
         agent: false,
       },
       (incoming) => {
         response = incoming;
-        incoming.once("error", () => resume(Effect.fail(failed())));
+        incoming.once("error", () => finish(Effect.fail(failed())));
         incoming.once("end", () => {
-          const status = incoming.statusCode ?? 0;
-          resume(status >= 200 && status < 400 ? Effect.void : Effect.fail(failed()));
+          finish(
+            Effect.succeed({
+              status: incoming.statusCode ?? 0,
+              location:
+                typeof incoming.headers.location === "string"
+                  ? incoming.headers.location
+                  : undefined,
+            }),
+          );
+        });
+        incoming.once("close", () => {
+          if (!incoming.complete) finish(Effect.fail(failed()));
         });
         incoming.resume();
       },
     );
-    request.once("error", () => resume(Effect.fail(failed())));
+    request.once("error", () => finish(Effect.fail(failed())));
     request.end();
     return Effect.sync(() => {
       request.destroy();
       response?.destroy();
     });
+  });
+}
+
+function forwardLoopbackCallback(
+  instanceId: ProviderInstanceId,
+  callback: URL,
+): Effect.Effect<void, ProviderSetupError> {
+  const failed = () =>
+    new ProviderSetupError({
+      instanceId,
+      operation: "complete",
+      detail: "Could not deliver the sign-in response to Codex. Start sign-in again.",
+    });
+  return Effect.gen(function* () {
+    let current = callback;
+    for (let hop = 0; hop <= MAX_LOOPBACK_REDIRECTS; hop += 1) {
+      const { status, location } = yield* requestLoopbackOnce(instanceId, current);
+      if (status >= 200 && status < 300) return;
+      if (
+        (status === 301 || status === 302 || status === 303 || status === 307 || status === 308) &&
+        location !== undefined &&
+        hop < MAX_LOOPBACK_REDIRECTS
+      ) {
+        const next = sameLoopbackRedirect(callback, current, location);
+        if (next !== null) {
+          current = next;
+          continue;
+        }
+      }
+      return yield* failed();
+    }
+    return yield* failed();
   }).pipe(
     Effect.timeoutOrElse({
       duration: "10 seconds",

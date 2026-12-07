@@ -17,17 +17,51 @@ interface AcpRegistryEnvCredentialStore {
   readonly clear: Effect.Effect<void, ProviderSetupError>;
 }
 
+export function mergeAcpRegistryEnvVars(
+  base: NodeJS.ProcessEnv,
+  vars: Readonly<Record<string, string>>,
+  windows: boolean,
+): NodeJS.ProcessEnv {
+  const next: NodeJS.ProcessEnv = { ...base };
+  for (const [name, value] of Object.entries(vars)) {
+    if (windows) {
+      const upper = name.toUpperCase();
+      for (const existing of Object.keys(next)) {
+        if (existing.toUpperCase() === upper) delete next[existing];
+      }
+      next[upper] = value;
+    } else {
+      next[name] = value;
+    }
+  }
+  return next;
+}
+
+export function readAcpRegistryEnvVar(
+  env: NodeJS.ProcessEnv,
+  name: string,
+  windows: boolean,
+): string | undefined {
+  if (!windows) return env[name];
+  const upper = name.toUpperCase();
+  const match = Object.keys(env).findLast((key) => key.toUpperCase() === upper);
+  return match === undefined ? undefined : env[match];
+}
+
 export const makeAcpRegistryEnvCredentialStore = Effect.fn("makeAcpRegistryEnvCredentialStore")(
   function* (instanceId: ProviderInstanceId) {
     const host = yield* ProviderHost.ProviderHost;
     const store = yield* host.credentials("acp-registry-env", instanceId);
 
-    const read: Effect.Effect<Readonly<Record<string, string>>> = store.get.pipe(
-      Effect.map((bytes) => {
+    const readOrFail = store.get.pipe(
+      Effect.map((bytes): Readonly<Record<string, string>> => {
         if (Option.isNone(bytes)) return {};
         const parsed = decodeEnvVars(new TextDecoder().decode(bytes.value));
         return Option.getOrElse(parsed, () => ({}));
       }),
+    );
+
+    const read: Effect.Effect<Readonly<Record<string, string>>> = readOrFail.pipe(
       Effect.orElseSucceed(() => ({})),
     );
 
@@ -36,7 +70,17 @@ export const makeAcpRegistryEnvCredentialStore = Effect.fn("makeAcpRegistryEnvCr
     const mergeAndSave = Effect.fn("AcpRegistryEnvCredentialStore.mergeAndSave")(function* (
       vars: Readonly<Record<string, string>>,
     ) {
-      const existing = yield* read;
+      const existing = yield* readOrFail.pipe(
+        Effect.mapError(
+          (cause) =>
+            new ProviderSetupError({
+              instanceId,
+              operation: "save",
+              detail: "Could not read existing saved credentials. Try again.",
+              cause,
+            }),
+        ),
+      );
       const merged = { ...existing, ...vars };
       const encoded = yield* encodeEnvVars(merged).pipe(
         Effect.mapError(
