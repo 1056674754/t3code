@@ -181,17 +181,32 @@ function planServerSettingsWrites(
   projectSelected: boolean,
   patch: ServerSettingsPatch,
 ) {
-  const capable = targets.filter((target) => supportsSharedSettingsSync(target.environment));
-  const others = targets.filter((target) => !supportsSharedSettingsSync(target.environment));
-  const othersPatch = Object.fromEntries(
-    Object.entries(patch).filter(([key]) => !AUTO_SETTLE_SETTING_KEYS.has(key)),
-  ) as ServerSettingsPatch;
-  return [
-    ...planMobileScopedSettingsPatch(capable, projectSelected, patch),
-    ...(Object.keys(othersPatch).length > 0
-      ? planMobileScopedSettingsPatch(others, projectSelected, othersPatch)
-      : []),
-  ];
+  if (projectSelected) {
+    const capable = targets.filter((target) => supportsSharedSettingsSync(target.environment));
+    const others = targets.filter((target) => !supportsSharedSettingsSync(target.environment));
+    const othersPatch = Object.fromEntries(
+      Object.entries(patch).filter(([key]) => !AUTO_SETTLE_SETTING_KEYS.has(key)),
+    ) as ServerSettingsPatch;
+    return [
+      ...planMobileScopedSettingsPatch(capable, true, patch),
+      ...(Object.keys(othersPatch).length > 0
+        ? planMobileScopedSettingsPatch(others, true, othersPatch)
+        : []),
+    ];
+  }
+  return targets.flatMap((target) => {
+    const targetPatch = Object.fromEntries(
+      Object.entries(patch).filter(
+        ([key]) =>
+          (!AUTO_SETTLE_SETTING_KEYS.has(key) || supportsSharedSettingsSync(target.environment)) &&
+          (key !== "telemetryEnabled" ||
+            target.environment.serverConfig.environment.capabilities.telemetrySetting === true),
+      ),
+    ) as ServerSettingsPatch;
+    return Object.keys(targetPatch).length > 0
+      ? planMobileScopedSettingsPatch([target], false, targetPatch)
+      : [];
+  });
 }
 
 export function SettingsThreadsRouteScreen() {
@@ -332,7 +347,34 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
       }),
     ),
   ];
+  const telemetrySettingAvailable =
+    displayTargets.length > 0 &&
+    displayTargets.every(
+      (entry) => entry.environment.serverConfig.environment.capabilities.telemetrySetting === true,
+    );
+  const disabledFor = (key: string) =>
+    disabled ||
+    managed(key) !== undefined ||
+    (projectSelected &&
+      !PROJECT_SCOPED_SERVER_SETTING_KEYS.includes(
+        key as (typeof PROJECT_SCOPED_SERVER_SETTING_KEYS)[number],
+      ));
   const telemetryLockedOff = telemetryPolicyOff !== undefined || telemetryEnvVars.length > 0;
+  const effectiveTelemetryValues = displayTargets.map((entry) => {
+    const config = entry.environment.serverConfig;
+    const lockedOff =
+      config.managedPolicy?.limits?.telemetry === false ||
+      Boolean(config.observability?.telemetryDisabledByEnv);
+    return lockedOff ? false : entry.settings.telemetryEnabled;
+  });
+  const telemetryValue: boolean | null =
+    effectiveTelemetryValues.length === 0
+      ? null
+      : effectiveTelemetryValues.every((value) => value === effectiveTelemetryValues[0])
+        ? (effectiveTelemetryValues[0] ?? false)
+        : null;
+  const telemetryDisabled =
+    telemetryLockedOff || !telemetrySettingAvailable || disabledFor("telemetryEnabled");
   const telemetryDescription = gt`Send anonymous product usage metrics to help improve T3 Code. Never includes prompts, file paths, or credentials.`;
   const telemetryPolicyOffReason =
     telemetryPolicyOff !== undefined
@@ -342,6 +384,9 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
     telemetryEnvVars.length > 0
       ? gt`Disabled by ${{ envVar: telemetryEnvVars.join(", ") }} in the server environment.`
       : undefined;
+  const telemetryUnavailableReason = !telemetrySettingAvailable
+    ? gt`Update older servers to save this setting.`
+    : undefined;
   const telemetrySubtitle =
     telemetryPolicyOffReason !== undefined
       ? gt`${{ subtitle: telemetryDescription }} ${{ reason: telemetryPolicyOffReason }}`
@@ -355,14 +400,12 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
               "telemetryEnabled",
               gt`${{ subtitle: telemetryDescription }} ${{ reason: telemetryEnvReason }}`,
             )
-          : managedSubtitle("telemetryEnabled", telemetryDescription);
-  const disabledFor = (key: string) =>
-    disabled ||
-    managed(key) !== undefined ||
-    (projectSelected &&
-      !PROJECT_SCOPED_SERVER_SETTING_KEYS.includes(
-        key as (typeof PROJECT_SCOPED_SERVER_SETTING_KEYS)[number],
-      ));
+          : telemetryUnavailableReason !== undefined
+            ? managedSubtitle(
+                "telemetryEnabled",
+                gt`${{ subtitle: telemetryDescription }} ${{ reason: telemetryUnavailableReason }}`,
+              )
+            : managedSubtitle("telemetryEnabled", telemetryDescription);
 
   return (
     <SettingsScreen title={m(PAGE_TITLES[props.page])} menus={[environmentMenu]}>
@@ -688,9 +731,12 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
                     icon="chart.bar.xaxis"
                     label={gt`Product analytics`}
                     subtitle={telemetrySubtitle}
-                    value={telemetryLockedOff ? false : uniform("telemetryEnabled")}
-                    disabled={telemetryLockedOff || disabledFor("telemetryEnabled")}
-                    onValueChange={(value) => write({ telemetryEnabled: value })}
+                    value={telemetryValue}
+                    disabled={telemetryDisabled}
+                    onValueChange={(value) => {
+                      if (telemetryDisabled) return;
+                      write({ telemetryEnabled: value });
+                    }}
                   />
                 </SettingsSection>
               </>

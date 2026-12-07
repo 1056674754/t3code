@@ -38,11 +38,17 @@ const B = EnvironmentId.make("b");
 const SWAPPED: KeybindingRule[] = [{ key: "mod+n", command: "chat.newLocal" }];
 const STALE: KeybindingRule[] = [{ key: "mod+n", command: "chat.newWithoutProject" }];
 
-function config(rules: readonly KeybindingRule[], relayTracingAllowed?: boolean) {
+function config(
+  rules: readonly KeybindingRule[],
+  relayTracingAllowed?: boolean,
+  telemetryEnabled?: boolean,
+) {
   return {
+    environment: { serverVersion: "1.0.0" },
     keybindings: compileResolvedKeybindingsConfig(rules),
     providers: [],
     observability: { relayTracingAllowed },
+    ...(telemetryEnabled === undefined ? {} : { settings: { telemetryEnabled } }),
   } as unknown as ServerConfig;
 }
 
@@ -307,6 +313,29 @@ it("clears relay tracing permission when the primary session ends", () => {
   registry.set(sessionConfig, config([], false));
 
   expect(answers).toEqual([true, null, false]);
+});
+
+it("updates relay tracing permission when live telemetryEnabled changes without reconnecting", () => {
+  const initial = config([], true, false);
+  const reenabled = config([], true, true);
+  const sessionConfig = Atom.make<ServerConfig | null>(initial);
+  const liveConfig = Atom.make<ServerConfig | null>(initial);
+  using _session = vi
+    .spyOn(environmentSession, "initialConfigValueAtom")
+    .mockReturnValue(sessionConfig);
+  using _liveConfig = vi.spyOn(serverEnvironment, "configValueAtom").mockReturnValue(liveConfig);
+  const registry = AtomRegistry.make({
+    initialValues: [[primaryEnvironmentIdAtom, PRIMARY]],
+  });
+  registries.push(registry);
+  const answers: Array<boolean | null> = [];
+  registry.subscribe(primaryRelayTracingAllowedAtom, (answer) => answers.push(answer), {
+    immediate: true,
+  });
+
+  registry.set(liveConfig, reenabled);
+
+  expect(answers).toEqual([false, true]);
 });
 
 describe("web server config subscription options", () => {

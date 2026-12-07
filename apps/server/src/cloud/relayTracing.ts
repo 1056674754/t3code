@@ -1,4 +1,4 @@
-import { DEFAULT_SERVER_SETTINGS, type ManagedPolicySummary } from "@t3tools/contracts";
+import type { ManagedPolicySummary } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
   nodeProcessRuntimeAttributes,
@@ -31,10 +31,10 @@ export const allowedFor = (
   isRelayTracingEnabled(env) &&
   settingsTelemetryEnabled;
 
-/** Relay traces leave the machine for T3 Connect, so a policy with `telemetry: false` stops them. */
-export const relayLayer = (
+const makeRelayLayer = <R = never>(
   resource: Omit<RelayTracing.RelayClientTracingResource, "serviceInstanceId">,
-  tracingConfig = relayClientTracingConfig,
+  tracingConfig: RelayTracing.RelayClientTracingConfig | null,
+  readFallbackTelemetryEnabled?: Effect.Effect<boolean, never, R>,
 ) =>
   Layer.unwrap(
     Effect.gen(function* () {
@@ -45,15 +45,17 @@ export const relayLayer = (
       let settingsTelemetryEnabled = true;
       if (Option.isSome(serverSettings)) {
         const changes = yield* serverSettings.value.subscribeChanges;
-        const initial = yield* serverSettings.value.getSettings.pipe(
-          Effect.orElseSucceed(() => DEFAULT_SERVER_SETTINGS),
+        settingsTelemetryEnabled = yield* serverSettings.value.getSettings.pipe(
+          Effect.map((current) => current.telemetryEnabled),
+          Effect.orElseSucceed(() => false),
         );
-        settingsTelemetryEnabled = initial.telemetryEnabled;
         yield* Stream.runForEach(changes, (next) =>
           Effect.sync(() => {
             settingsTelemetryEnabled = next.telemetryEnabled;
           }),
         ).pipe(Effect.forkScoped);
+      } else if (readFallbackTelemetryEnabled !== undefined) {
+        settingsTelemetryEnabled = yield* readFallbackTelemetryEnabled;
       }
       return RelayTracing.layer(
         ManagedPolicy.deniedBy(policy, "telemetry") === undefined ? tracingConfig : null,
@@ -64,12 +66,27 @@ export const relayLayer = (
     }),
   );
 
-export const layerHeadlessRelayClient = relayLayer({
-  serviceName: "t3code-server",
-  runtime: "node",
-  attributes: nodeProcessRuntimeAttributes(),
-  client: "headless-cli",
-});
+/** Relay traces leave the machine for T3 Connect, so a policy with `telemetry: false` stops them. */
+export const relayLayer = (
+  resource: Omit<RelayTracing.RelayClientTracingResource, "serviceInstanceId">,
+  tracingConfig = relayClientTracingConfig,
+) => makeRelayLayer(resource, tracingConfig);
+
+export const headlessRelayLayer = (tracingConfig = relayClientTracingConfig) =>
+  makeRelayLayer(
+    {
+      serviceName: "t3code-server",
+      runtime: "node",
+      attributes: nodeProcessRuntimeAttributes(),
+      client: "headless-cli",
+    },
+    tracingConfig,
+    ServerSettings.readServerSettingsFromDisk.pipe(
+      Effect.map((settings) => settings.telemetryEnabled),
+    ),
+  );
+
+export const layerHeadlessRelayClient = headlessRelayLayer();
 
 export const layerServerRelayBroker = relayLayer({
   serviceName: "t3code-server",

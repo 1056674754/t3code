@@ -12271,6 +12271,7 @@
   "9edee67d23ee10a7": "Send anonymous product usage metrics to help improve T3 Code. Never includes prompts, file paths, or credentials.",
   "408c27891222a45e": [["organization"], " turned off product usage data."],
   "cee79c192589647e": ["Disabled by ", ["envVar"], " in the server environment."],
+  "917a4fde1c0f4874": "Update older servers to save this setting.",
   "3df28e6504fad0c4": "Use the filter above to select a connected environment.",
   "7fd508716da071e1": "Compact idle threads",
   "499860ca38e0c4e4": "Privacy",

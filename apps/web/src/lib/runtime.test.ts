@@ -29,6 +29,12 @@ describe("web runtime relay telemetry policy", () => {
       exports: true,
     },
     {
+      surface: "desktop whose server opted out",
+      desktopBridge: { getRelayTelemetryEnabled: () => true },
+      server: false,
+      exports: false,
+    },
+    {
       surface: "desktop opt-out found in the login shell",
       desktopBridge: { getRelayTelemetryEnabled: answers(null, false, true) },
       exports: false,

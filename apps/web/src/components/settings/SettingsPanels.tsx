@@ -2358,7 +2358,7 @@ export function MaintenanceSettingsPanel() {
   const messages = useMessages();
   const settings = useScopedSettings();
   const updateSettings = useUpdateScopedSettings();
-  const { scope, environment, connectedEnvironments } = useSettingsScope();
+  const { scope, environment, connectedEnvironments, targets } = useSettingsScope();
   const environmentId = environment?.environmentId ?? null;
   const isEnvironmentScope = scope.environmentIds.length === 1 && environmentId !== null;
   const hasServerTargets = connectedEnvironments.length > 0;
@@ -2374,12 +2374,37 @@ export function MaintenanceSettingsPanel() {
       }),
     ),
   ];
+  const telemetrySettingAvailable =
+    hasServerTargets &&
+    connectedEnvironments.every(
+      (target) => target.serverConfig?.environment.capabilities.telemetrySetting === true,
+    );
   const telemetryLockedOff = telemetryPolicyOff !== undefined || telemetryEnvVars.length > 0;
+  const connectedById = new Map(
+    connectedEnvironments.map((candidate) => [candidate.environmentId, candidate]),
+  );
+  const effectiveTelemetryValues = targets.map((candidate) => {
+    const config = connectedById.get(candidate.environmentId)?.serverConfig;
+    const lockedOff =
+      config?.managedPolicy?.limits?.telemetry === false ||
+      Boolean(config?.observability?.telemetryDisabledByEnv);
+    return lockedOff ? false : candidate.settings.telemetryEnabled;
+  });
+  const telemetryMixed =
+    effectiveTelemetryValues.length > 1 &&
+    effectiveTelemetryValues.some((value) => value !== effectiveTelemetryValues[0]);
+  const telemetryChecked =
+    effectiveTelemetryValues.length > 0
+      ? (effectiveTelemetryValues[0] ?? false)
+      : settings.telemetryEnabled;
+  const telemetrySwitchDisabled = telemetryLockedOff || !telemetrySettingAvailable;
   const telemetryStatus =
     telemetryPolicyOff ??
     (telemetryEnvVars.length > 0
       ? gt`Disabled by ${{ envVar: telemetryEnvVars.join(", ") }} in the server environment.`
-      : undefined);
+      : hasServerTargets && !telemetrySettingAvailable
+        ? gt`Update older servers to save this setting.`
+        : undefined);
 
   return (
     <SettingsPageContainer>
@@ -2491,12 +2516,14 @@ export function MaintenanceSettingsPanel() {
         <SettingsRow
           serverScoped
           settingKeys={["telemetryEnabled"]}
+          mixed={telemetryMixed}
           {...setting("product-analytics")}
           description={gt`Send anonymous product usage metrics to help improve T3 Code. Never includes prompts, file paths, or credentials.`}
           status={telemetryStatus}
           resetAction={
-            !telemetryLockedOff &&
-            settings.telemetryEnabled !== DEFAULT_UNIFIED_SETTINGS.telemetryEnabled ? (
+            !telemetrySwitchDisabled &&
+            !telemetryMixed &&
+            telemetryChecked !== DEFAULT_UNIFIED_SETTINGS.telemetryEnabled ? (
               <SettingResetButton
                 ariaLabel={gt`Reset product analytics to default`}
                 onClick={() =>
@@ -2510,9 +2537,13 @@ export function MaintenanceSettingsPanel() {
           control={
             <ScopedSwitch
               settingKeys={["telemetryEnabled"]}
-              checked={telemetryLockedOff ? false : settings.telemetryEnabled}
-              disabled={telemetryLockedOff}
-              onCheckedChange={(checked) => updateSettings({ telemetryEnabled: Boolean(checked) })}
+              mixed={telemetryMixed}
+              checked={telemetryChecked}
+              disabled={telemetrySwitchDisabled}
+              onCheckedChange={(checked) => {
+                if (telemetrySwitchDisabled) return;
+                updateSettings({ telemetryEnabled: Boolean(checked) });
+              }}
               aria-label={gt`Product analytics`}
             />
           }

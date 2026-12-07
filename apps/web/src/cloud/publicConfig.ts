@@ -74,6 +74,7 @@ export function relayTelemetryEnabled(): boolean | null {
   if (typeof window === "undefined") return true;
   if (window.desktopBridge) {
     desktopRelayTelemetry ??= window.desktopBridge.getRelayTelemetryEnabled();
+    if (serverRelayTelemetry === false) return false;
     return desktopRelayTelemetry;
   }
   return serverRelayTelemetry ?? (isHostedStaticApp() ? true : null);
