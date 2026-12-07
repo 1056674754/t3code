@@ -469,6 +469,34 @@ export type AcpRegistryAdapterV2DriverEnv =
   | ProviderEventLoggers.ProviderEventLoggers
   | ProviderHost.ProviderHost;
 
+export const makeAcpRegistryDriverAdapterV2 = Effect.fn("makeAcpRegistryDriverAdapterV2")(
+  function* (input: {
+    readonly instanceId: ProviderAdapterDriverCreateInput<AcpRegistrySettings>["instanceId"];
+    readonly enabled: boolean;
+    readonly config: AcpRegistrySettings;
+    readonly environment: NodeJS.ProcessEnv;
+    readonly getEnvironment: Effect.Effect<NodeJS.ProcessEnv, ProviderSetupError>;
+  }) {
+    const selfInvocation = yield* resolveSelfInvocation();
+    const providerEventLoggers = yield* ProviderEventLoggers.ProviderEventLoggers;
+    const makeNativeLogger = yield* makeAcpNativeLoggerFactory();
+    return yield* makeAcpRegistryAdapterV2({
+      instanceId: input.instanceId,
+      settings: { ...input.config, enabled: input.enabled },
+      environment: input.environment,
+      getEnvironment: input.getEnvironment,
+      selfInvocation,
+      continuationRequests: yield* ProviderContinuationRequests.ProviderContinuationRequests,
+      nativeLogging: (threadId) =>
+        makeNativeLogger({
+          nativeEventLogger: providerEventLoggers.native,
+          provider: ACP_REGISTRY_PROVIDER,
+          threadId,
+        }),
+    });
+  },
+);
+
 export const AcpRegistryAdapterV2Driver: ProviderAdapterDriver<
   AcpRegistrySettings,
   AcpRegistryAdapterV2DriverEnv
@@ -497,22 +525,12 @@ export const AcpRegistryAdapterV2Driver: ProviderAdapterDriver<
         Effect.provideService(HostProcess.HomeDirectory, homeDirectory),
         Effect.provideService(HostProcess.Platform, platform),
       );
-      const selfInvocation = yield* resolveSelfInvocation();
-      const providerEventLoggers = yield* ProviderEventLoggers.ProviderEventLoggers;
-      const makeNativeLogger = yield* makeAcpNativeLoggerFactory();
-      return yield* makeAcpRegistryAdapterV2({
+      return yield* makeAcpRegistryDriverAdapterV2({
         instanceId: input.instanceId,
-        settings: { ...input.config, enabled: input.enabled },
+        enabled: input.enabled,
+        config: input.config,
         environment: yield* readEnvironment,
         getEnvironment: readEnvironment,
-        selfInvocation,
-        continuationRequests: yield* ProviderContinuationRequests.ProviderContinuationRequests,
-        nativeLogging: (threadId) =>
-          makeNativeLogger({
-            nativeEventLogger: providerEventLoggers.native,
-            provider: ACP_REGISTRY_PROVIDER,
-            threadId,
-          }),
       });
     },
     (effect, input) =>

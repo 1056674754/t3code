@@ -14,6 +14,7 @@ import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
+import * as Result from "effect/Result";
 import * as Scope from "effect/Scope";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Schema from "effect/Schema";
@@ -506,8 +507,26 @@ export const makeAcpRegistryAuth = Effect.fn("makeAcpRegistryAuth")(function* (o
   });
   const logout = Effect.scoped(
     Effect.gen(function* () {
-      const hadSavedEnvVars = options.hasSavedEnvVars ? yield* options.hasSavedEnvVars : false;
-      const resolved = yield* resolve;
+      const hadSavedEnvVarsResult = yield* Effect.result(
+        options.hasSavedEnvVars ?? Effect.succeed(false),
+      );
+      if (Result.isFailure(hadSavedEnvVarsResult)) {
+        if (options.clearEnvVars) {
+          yield* options.clearEnvVars;
+          return;
+        }
+        return yield* hadSavedEnvVarsResult.failure;
+      }
+      const currentEnvironmentResult = yield* Effect.result(getEnvironment);
+      if (Result.isFailure(currentEnvironmentResult)) {
+        if (options.clearEnvVars) {
+          yield* options.clearEnvVars;
+          return;
+        }
+        return yield* currentEnvironmentResult.failure;
+      }
+      const hadSavedEnvVars = hadSavedEnvVarsResult.success;
+      const resolved = yield* resolveWith(currentEnvironmentResult.success);
       const runtime = yield* makeRuntime(resolved.spawn);
       yield* runtime.logout.pipe(
         Effect.catch((cause) =>

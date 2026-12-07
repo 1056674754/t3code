@@ -371,9 +371,18 @@ describe("Antigravity setup", () => {
       await screen.click("Open browser");
       await vi.waitFor(() => expect(setup.respondAuth).toHaveBeenCalledTimes(1));
       await screen.unmount();
-      consent.resolve({ _tag: "Success", value: undefined });
-      await Promise.resolve();
-      await Promise.resolve();
+      await act(async () => {
+        consent.resolve({ _tag: "Success", value: undefined });
+        await new Promise<void>((resolve) => {
+          const channel = new MessageChannel();
+          channel.port1.onmessage = () => {
+            channel.port1.close();
+            channel.port2.close();
+            resolve();
+          };
+          channel.port2.postMessage(undefined);
+        });
+      });
       expect(receiveProviderAuthCallback).not.toHaveBeenCalled();
       expect(setup.openExternal).not.toHaveBeenCalled();
     } finally {

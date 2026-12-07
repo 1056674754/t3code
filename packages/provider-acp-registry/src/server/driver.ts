@@ -27,7 +27,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
-import { AcpRegistryAdapterV2Driver, type AcpRegistryAdapterV2DriverEnv } from "./adapter.ts";
+import { makeAcpRegistryDriverAdapterV2, type AcpRegistryAdapterV2DriverEnv } from "./adapter.ts";
 import { makeAcpRegistryTextGeneration } from "./textGeneration.ts";
 import { ProviderDriverError } from "@t3tools/provider-core/server/errors";
 import { makeManagedServerProvider } from "@t3tools/provider-core/server/managedProvider";
@@ -688,23 +688,19 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
     };
     const effectiveConfig = { ...config, enabled } satisfies AcpRegistrySettings;
     const processEnvironment = yield* readEffectiveEnvironment.pipe(
-      Effect.mapError(
-        (cause) =>
-          new ProviderDriverError({
-            driver: DRIVER_KIND,
-            instanceId,
-            detail: "Failed to read saved ACP Registry credentials.",
-            cause,
-          }),
+      Effect.catch(() =>
+        mergeProviderInstanceEnvironment(environment, hostEnvironment).pipe(
+          Effect.provideService(HostProcess.HomeDirectory, homeDirectory),
+          Effect.provideService(HostProcess.Platform, platform),
+        ),
       ),
     );
-    const orchestrationAdapter = yield* AcpRegistryAdapterV2Driver.create({
+    const orchestrationAdapter = yield* makeAcpRegistryDriverAdapterV2({
       instanceId,
-      displayName,
-      accentColor,
-      environment,
       enabled,
       config,
+      environment: processEnvironment,
+      getEnvironment: readEffectiveEnvironment,
     }).pipe(
       Effect.mapError(
         (cause) =>
@@ -1470,39 +1466,42 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
             ),
           ),
         logout: (cwd) => {
+          const clearCredentials = envCredentials.clear.pipe(
+            Effect.mapError(
+              (cause) =>
+                new AcpRegistryOperationError({
+                  reason: "logout_failed",
+                  message: cause.detail,
+                  cause,
+                }),
+            ),
+          );
           const logout = Effect.gen(function* () {
-            const hadSavedEnvVars = yield* envCredentials.hasStored.pipe(
-              Effect.mapError(
-                (cause) =>
-                  new AcpRegistryOperationError({
-                    reason: "logout_failed",
-                    message: cause.detail,
-                    cause,
-                  }),
-              ),
+            const hadSavedEnvVarsResult = yield* Effect.result(envCredentials.hasStored);
+            if (Result.isFailure(hadSavedEnvVarsResult)) {
+              yield* clearCredentials;
+              return;
+            }
+            const currentEnvironmentResult = yield* Effect.result(
+              readManagementEnvironment("logout_failed"),
             );
-            const currentEnvironment = yield* readManagementEnvironment("logout_failed");
+            if (Result.isFailure(currentEnvironmentResult)) {
+              yield* clearCredentials;
+              return;
+            }
+            const hadSavedEnvVars = hadSavedEnvVarsResult.success;
             yield* logoutAcpRegistry({
               instanceId,
               settings: effectiveConfig,
               cwd,
-              environment: currentEnvironment,
+              environment: currentEnvironmentResult.success,
             }).pipe(
               Effect.catchIf(
                 (error) => hadSavedEnvVars && error.reason === "logout_unsupported",
                 () => Effect.void,
               ),
             );
-            yield* envCredentials.clear.pipe(
-              Effect.mapError(
-                (cause) =>
-                  new AcpRegistryOperationError({
-                    reason: "logout_failed",
-                    message: cause.detail,
-                    cause,
-                  }),
-              ),
-            );
+            yield* clearCredentials;
           }).pipe(
             Effect.provideService(AcpRegistrySupport.AcpRegistryCatalog, catalog),
             Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),

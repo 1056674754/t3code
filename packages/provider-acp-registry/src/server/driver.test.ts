@@ -1202,23 +1202,6 @@ it.layer(driverLayer, { excludeTestServices: true })("AcpRegistryDriver", (it) =
         };
         const hostEnv = { PATH: "/usr/bin", SECRET_API_KEY: "ambient-host-secret" };
 
-        const createFailed = yield* AcpRegistryDriver.create({
-          instanceId,
-          displayName: identity.displayName,
-          enabled: true,
-          environment: [],
-          config: decodeSettings({ agentId: "test-agent" }),
-        }).pipe(
-          Effect.provideService(ProviderHost.ProviderHost, customHost),
-          Effect.provideService(HostProcess.Environment, hostEnv),
-          Effect.provideService(AcpRegistrySupport.AcpRegistryCatalog, catalog),
-          Effect.result,
-        );
-        expect(createFailed._tag).toBe("Failure");
-        if (createFailed._tag === "Failure") {
-          expect(createFailed.failure._tag).toBe("ProviderDriverError");
-        }
-
         const adapterCreateFailed = yield* AcpRegistryAdapterV2Driver.create({
           instanceId,
           displayName: identity.displayName,
@@ -1236,9 +1219,6 @@ it.layer(driverLayer, { excludeTestServices: true })("AcpRegistryDriver", (it) =
           expect(adapterCreateFailed.failure._tag).toBe("ProviderAdapterDriverCreateError");
         }
 
-        // Create succeeds while readable, then fails closed if storage breaks later.
-        failReads = false;
-        allowReady = false;
         const instance = yield* AcpRegistryDriver.create({
           instanceId,
           displayName: identity.displayName,
@@ -1251,13 +1231,12 @@ it.layer(driverLayer, { excludeTestServices: true })("AcpRegistryDriver", (it) =
           Effect.provideService(AcpRegistrySupport.AcpRegistryCatalog, catalog),
         );
 
-        failReads = true;
-        allowReady = true;
         yield* instance.snapshot.refresh;
         const failedSnapshot = yield* instance.snapshot.getSnapshot;
         expect(failedSnapshot.status).toBe("error");
         expect(failedSnapshot.installed).toBe(false);
         expect(inspectedEnvs.some((env) => env?.SECRET_API_KEY !== undefined)).toBe(false);
+        expect(inspectedEnvs).toEqual([]);
         expect(resolvedEnvs).toEqual([]);
 
         const listResult = yield* instance
@@ -1267,6 +1246,26 @@ it.layer(driverLayer, { excludeTestServices: true })("AcpRegistryDriver", (it) =
         if (listResult._tag === "Failure") {
           expect(listResult.failure.reason).toBe("probe_failed");
         }
+        expect(resolvedEnvs).toEqual([]);
+
+        failReads = false;
+        allowReady = false;
+        stored = new TextEncoder().encode("{corrupt json");
+        yield* instance.snapshot.refresh;
+        const corruptSnapshot = yield* instance.snapshot.getSnapshot;
+        expect(corruptSnapshot.status).toBe("error");
+        expect(corruptSnapshot.installed).toBe(false);
+        expect(inspectedEnvs).toEqual([]);
+        expect(resolvedEnvs).toEqual([]);
+
+        yield* instance.auth!.logout(Effect.void);
+        expect(stored).toBeUndefined();
+        expect(resolvedEnvs).toEqual([]);
+        expect((yield* instance.snapshot.getSnapshot).status).toBe("warning");
+
+        stored = new TextEncoder().encode("{corrupt json");
+        yield* instance.acpSessionManagement!.logout(process.cwd());
+        expect(stored).toBeUndefined();
         expect(resolvedEnvs).toEqual([]);
       }),
   );

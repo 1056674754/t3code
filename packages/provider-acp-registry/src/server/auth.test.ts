@@ -4,6 +4,7 @@ import * as Layer from "effect/Layer";
 import { assert, it } from "@effect/vitest";
 import {
   ProviderInstanceId,
+  ProviderSetupError,
   type ProviderAuthState,
   type ProviderInstanceEnvironment,
 } from "@t3tools/contracts";
@@ -83,16 +84,18 @@ const makeHarness = (
   providerInstanceId = instanceId,
   authenticateError?: AcpRequestError,
   extra?: {
+    readonly getEnvironment?: Effect.Effect<NodeJS.ProcessEnv, ProviderSetupError>;
     readonly getEnvironmentWithVars?: (
       vars: Readonly<Record<string, string>>,
     ) => Effect.Effect<NodeJS.ProcessEnv>;
     readonly instanceEnvironment?: ProviderInstanceEnvironment;
     readonly saveEnvVars?: (vars: Readonly<Record<string, string>>) => Effect.Effect<void>;
-    readonly clearEnvVars?: Effect.Effect<void>;
-    readonly hasSavedEnvVars?: Effect.Effect<boolean>;
+    readonly clearEnvVars?: Effect.Effect<void, ProviderSetupError>;
+    readonly hasSavedEnvVars?: Effect.Effect<boolean, ProviderSetupError>;
     readonly logoutError?: AcpRequestError;
     readonly resolveWithEnv?: boolean;
     readonly elicitOnStart?: boolean;
+    readonly skipWaitForMethods?: boolean;
   },
 ) =>
   Effect.gen(function* () {
@@ -117,6 +120,7 @@ const makeHarness = (
       settings,
       cwd: "/workspace",
       environment: { PATH: "/tools", OVERRIDE: "base" },
+      ...(extra?.getEnvironment ? { getEnvironment: extra.getEnvironment } : {}),
       ...(extra?.getEnvironmentWithVars
         ? { getEnvironmentWithVars: extra.getEnvironmentWithVars }
         : {}),
@@ -263,7 +267,9 @@ const makeHarness = (
         .subscribe("owner")
         .pipe(Stream.filter(predicate), Stream.runHead, Effect.map(Option.getOrThrow));
     const phase = (phase: ProviderAuthState["phase"]) => state((value) => value.phase === phase);
-    yield* state((value) => (value.methods?.length ?? 0) > 0);
+    if (!extra?.skipWaitForMethods) {
+      yield* state((value) => (value.methods?.length ?? 0) > 0);
+    }
     return {
       controller,
       verify,
@@ -614,6 +620,58 @@ it.effect(
       assert.strictEqual(outcome._tag, "Failure");
       assert.strictEqual(cleared, 1);
       assert.deepEqual(failedLogout.changed, []);
+    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.effect(
+  "recovers from unreadable saved env credentials during logout by clearing them directly",
+  () =>
+    Effect.gen(function* () {
+      let cleared = 0;
+      const readError = new ProviderSetupError({
+        instanceId,
+        operation: "read",
+        detail: "Could not read saved credentials. Try again.",
+      });
+      const unreadableHasStored = yield* makeHarness(
+        envVarMethod,
+        false,
+        decodeSettings({ agentId: "test-agent" }),
+        instanceId,
+        undefined,
+        {
+          hasSavedEnvVars: Effect.fail(readError),
+          getEnvironment: Effect.fail(readError),
+          clearEnvVars: Effect.sync(() => {
+            cleared += 1;
+          }),
+          skipWaitForMethods: true,
+        },
+      );
+      yield* unreadableHasStored.controller.logout(Effect.void);
+      assert.strictEqual(cleared, 1);
+      assert.deepEqual(unreadableHasStored.runtimeSpawns, []);
+      assert.deepEqual(unreadableHasStored.changed, [false]);
+
+      const unreadableEnv = yield* makeHarness(
+        envVarMethod,
+        false,
+        decodeSettings({ agentId: "test-agent" }),
+        instanceId,
+        undefined,
+        {
+          hasSavedEnvVars: Effect.succeed(true),
+          getEnvironment: Effect.fail(readError),
+          clearEnvVars: Effect.sync(() => {
+            cleared += 1;
+          }),
+          skipWaitForMethods: true,
+        },
+      );
+      yield* unreadableEnv.controller.logout(Effect.void);
+      assert.strictEqual(cleared, 2);
+      assert.deepEqual(unreadableEnv.runtimeSpawns, []);
+      assert.deepEqual(unreadableEnv.changed, [false]);
     }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
 
