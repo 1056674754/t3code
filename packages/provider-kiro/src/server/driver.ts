@@ -3,12 +3,11 @@ import { KiroSettings } from "../settings.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
-import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
-import { makeKiroAuth } from "./auth.ts";
+import { loadStoredKiroCredentials, makeKiroAuth } from "./auth.ts";
 import {
   defaultProviderContinuationIdentity,
   type ProviderDriver,
@@ -100,20 +99,7 @@ export const KiroDriver: ProviderDriver<KiroSettings, KiroDriverEnv> = {
       }
     };
     const credentials = yield* host.credentials("kiro", instanceId);
-    const initialStoredCredentials = yield* credentials.get.pipe(
-      Effect.map((raw) => {
-        if (Option.isNone(raw)) return null;
-        try {
-          const parsed = JSON.parse(new TextDecoder().decode(raw.value)) as {
-            readonly kiroApiKey?: unknown;
-          };
-          return typeof parsed.kiroApiKey === "string" ? { kiroApiKey: parsed.kiroApiKey } : null;
-        } catch {
-          return null;
-        }
-      }),
-      Effect.catchCause(() => Effect.succeed(null)),
-    );
+    const initialStoredCredentials = yield* loadStoredKiroCredentials(credentials);
     applyStoredCredentials(initialStoredCredentials);
     const readCurrentProcessEnv = Effect.sync((): NodeJS.ProcessEnv => ({ ...processEnv }));
     const continuationIdentity = defaultProviderContinuationIdentity({

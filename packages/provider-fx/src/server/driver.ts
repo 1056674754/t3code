@@ -142,7 +142,7 @@ export const FxDriver: ProviderDriver<FxSettings, FxDriverEnv> = {
     const managedInstallation = usesDefaultBinary
       ? Option.getOrUndefined(fxInstallation)
       : undefined;
-    const canInstall = usesDefaultBinary && (managedInstallation?.supported ?? true);
+    const canInstall = usesDefaultBinary && (managedInstallation?.supported ?? false);
     const stampIdentity = (provider: Parameters<typeof stampInstanceIdentity>[0]) => ({
       ...stampInstanceIdentity(provider),
       setup: { canAuthenticate: false, canInstall },

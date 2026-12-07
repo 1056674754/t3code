@@ -19187,6 +19187,9 @@
     ["harness"],
     " nie jest zarejestrowana na tym serwerze."
   ],
+  "4737b0dad5c901c7": ["Sprawdzanie ", ["name"], "."],
+  "0d638292306b307d": "Zainstalowano.",
+  "5238c68d252eb7bf": ["Instaluj i zarządzaj ", ["name"], "."],
   "4396dbc23a939f86": [
     "Przypięto do v",
     ["version"],
@@ -19881,10 +19884,8 @@
   "a7480b33edca5a5a": "Konfiguracja dostawcy jest tylko do odczytu.",
   "4a5322248e3eb6a1": "Wymagana aktualizacja",
   "fb86ececef091faa": ["Zaktualizuj to środowisko, aby zarządzać ", ["name"], "."],
-  "4737b0dad5c901c7": ["Sprawdzanie ", ["name"], "."],
   "194825587b4774fd": ["Pobieranie ", ["downloaded"], " MB z ", ["total"], " MB."],
   "db6a463e0ab588d4": ["Rozpakowywanie ", ["name"], "."],
-  "0d638292306b307d": "Zainstalowano.",
   "724c25945d4c04d5": ["Skonfigurowany plik binarny ", ["name"], " jest niedostępny."],
   "15ad1883cffd8252": ["Skonfigurowany plik binarny ", ["name"], " nie został jeszcze sprawdzony."],
   "c43633124300955f": ["Pobieranie ", ["size"], " MB."],
@@ -19897,7 +19898,6 @@
     "? Logowanie Google i historia wątków zostaną zachowane."
   ],
   "f4bdaf05eef27e2a": "Usuwanie środowiska uruchomieniowego",
-  "5238c68d252eb7bf": ["Instaluj i zarządzaj ", ["name"], "."],
   "eacca1311c486942": ["Pobieranie ", ["name"]],
   "0f617530b2649b5d": "Anulowanie instalacji",
   "69c610cad71bf4d5": "Rozpoczynanie instalacji",
@@ -22890,7 +22890,7 @@
   "f4746c09bca05263": "kolejka steruj uruchomione tura wyślij domyślne zachowanie composer",
   "638e14382e89a758": "podagent czat boczny powiązany wątek kliknięcie prawy panel panel boczny widok główny komenda ctrl środkowe kliknięcie",
   "dc537c6650e2c7b3": "zainstalowane wersje cli nowsza dostępna codex claude cursor grok fx kiro opencode",
-  "917b148031288863": "zarządzane środowiska uruchomieniowe cli harnesses automatyczna aktualizacja w tle bezczynność przypnij wersję codex antigravity opencode claude code fx najnowsza zainstaluj aktualizuj",
+  "39d34193390dbb10": "zarządzane środowiska uruchomieniowe cli harnesses automatyczna aktualizacja w tle bezczynność przypnij wersję codex antigravity claude code fx najnowsza zainstaluj aktualizuj",
   "e53f6cbec5550e10": "wznów uruchomione aktywne przerwane praca restart ponowne uruchomienie maszyna awaria pulpit aktualizacja automatycznie",
   "613eaeb9848690c9": "caffeinate uśpienie zapobiegaj nie usypiaj zasilanie laptop pokrywa blokuj",
   "97da9f198299a802": "zrównoważony wydajność oszczędzanie baterii zaawansowane git fetch dostawca zdrowie odśwież host zasilanie monitor bezczynność zasady",

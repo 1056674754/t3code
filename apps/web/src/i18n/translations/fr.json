@@ -17844,6 +17844,9 @@
     ["harness"],
     " sur ce serveur."
   ],
+  "4737b0dad5c901c7": ["Vérification de ", ["name"], "."],
+  "0d638292306b307d": "Installé.",
+  "5238c68d252eb7bf": ["Installez et gérez ", ["name"], "."],
   "4396dbc23a939f86": [
     "Épinglé sur v",
     ["version"],
@@ -18550,10 +18553,8 @@
   "a7480b33edca5a5a": "La configuration du fournisseur est en lecture seule.",
   "4a5322248e3eb6a1": "Mise à jour requise",
   "fb86ececef091faa": ["Mettez à jour cet environnement pour gérer ", ["name"], "."],
-  "4737b0dad5c901c7": ["Vérification de ", ["name"], "."],
   "194825587b4774fd": ["Téléchargement de ", ["downloaded"], " Mo sur ", ["total"], " Mo."],
   "db6a463e0ab588d4": ["Extraction de ", ["name"], "."],
-  "0d638292306b307d": "Installé.",
   "724c25945d4c04d5": ["Le binaire ", ["name"], " configuré est indisponible."],
   "15ad1883cffd8252": ["Le binaire ", ["name"], " configuré n’a pas encore été vérifié."],
   "c43633124300955f": ["Téléchargement de ", ["size"], " Mo."],
@@ -18566,7 +18567,6 @@
     " ? La connexion Google et l’historique des fils sont conservés."
   ],
   "f4bdaf05eef27e2a": "Suppression de l’environnement d’exécution",
-  "5238c68d252eb7bf": ["Installez et gérez ", ["name"], "."],
   "eacca1311c486942": ["Téléchargement de ", ["name"]],
   "0f617530b2649b5d": "Annulation de l’installation",
   "69c610cad71bf4d5": "Démarrage de l’installation",
@@ -21502,7 +21502,7 @@
   "f4746c09bca05263": "file d’attente réorienter tour en cours envoyer comportement par défaut zone de saisie",
   "638e14382e89a758": "sous-agent discussion annexe fil associé clic panneau droit panneau latéral vue principale commande ctrl clic du milieu",
   "dc537c6650e2c7b3": "installé cli versions plus récentes disponibles codex claude cursor grok fx kiro opencode",
-  "917b148031288863": "environnements gérés harnesses cli mise à jour automatique arrière-plan inactif épingler version codex antigravity opencode claude code fx dernière installer mettre à jour",
+  "39d34193390dbb10": "environnements gérés harnesses cli mise à jour automatique arrière-plan inactif épingler version codex antigravity claude code fx dernière installer mettre à jour",
   "e53f6cbec5550e10": "reprendre en cours actif interrompu travail redémarrer redémarrage machine plantage mise à jour bureau automatiquement",
   "613eaeb9848690c9": "caffeinate veille empêcher rester éveillé alimentation portable capot inhiber",
   "97da9f198299a802": "équilibré performances économie batterie avancé git fetch fournisseur état actualisation hôte énergie surveillance inactif politique",

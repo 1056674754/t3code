@@ -14,6 +14,7 @@ import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
 
 import * as ServerSettings from "../serverSettings.ts";
+import * as ClaudeInstallation from "./ClaudeInstallation.ts";
 import * as CodexInstallation from "./CodexInstallation.ts";
 import * as AntigravityInstallation from "./AntigravityInstallation.ts";
 import { ProviderDriverError } from "@t3tools/provider-core/server/errors";
@@ -71,16 +72,26 @@ const makeHarness = Effect.fn("providerInstallation.test.makeHarness")(function*
     vendorOperations?: ReadonlyArray<string>;
     /** The vendor service's current phase. */
     vendorPhase?: ProviderInstallState["phase"] | undefined;
+    /** Optional override for the configured driver's vendor state. */
+    vendorState?: Partial<ProviderInstallState>;
+    /** Optional sequence of vendor states for the configured driver's changes stream. */
+    vendorStates?: ReadonlyArray<ProviderInstallState>;
+    /** Optional managed ClaudeInstallation service override. */
+    claude?: {
+      readonly state?: Partial<ProviderInstallState>;
+      readonly changes?: ReadonlyArray<ProviderInstallState>;
+    };
   } = {},
 ) {
   const calls: string[] = [];
   const vendorStarts: VendorCliInstallation.VendorCliInstallInput[] = [];
   const observed = yield* Deferred.make<void>();
+  const vendorObserved = yield* Deferred.make<void>();
   let protectedPaths: ReadonlyArray<string> = [];
   const configured = input.instance ?? instance();
   const all = [configured, ...(input.others ?? [])];
   const refreshedInstances: ProviderInstanceId[] = [];
-  const dependencies = Layer.mergeAll(
+  const baseDependencies = Layer.mergeAll(
     ServerSettings.layerTest(input.settings),
     Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
       getInstance: (id) => Effect.succeed(all.find((entry) => entry.instanceId === id)),
@@ -119,9 +130,14 @@ const makeHarness = Effect.fn("providerInstallation.test.makeHarness")(function*
           ...state,
           driver: ProviderDriverKind.make(vendorDriver),
           phase: input.vendorPhase ?? "idle",
+          ...(vendorDriver === configured.driverKind ? input.vendorState : undefined),
         }),
       changes: (vendorDriver) =>
-        Stream.succeed({ ...state, driver: ProviderDriverKind.make(vendorDriver) }),
+        input.vendorStates !== undefined && vendorDriver === configured.driverKind
+          ? Stream.fromIterable(input.vendorStates).pipe(
+              Stream.ensuring(Deferred.succeed(vendorObserved, undefined)),
+            )
+          : Stream.succeed({ ...state, driver: ProviderDriverKind.make(vendorDriver) }),
     }),
     Layer.mock(CodexInstallation.CodexInstallation)({
       managedDirectory: "/unused-managed-codex",
@@ -183,7 +199,49 @@ const makeHarness = Effect.fn("providerInstallation.test.makeHarness")(function*
         }),
     }),
   );
-  const context = yield* Layer.build(ProviderInstallation.layer.pipe(Layer.provide(dependencies)));
+  const claudeDriver = ProviderDriverKind.make("claudeAgent");
+  const claudeBaseState: ProviderInstallState = {
+    ...state,
+    driver: claudeDriver,
+    ...input.claude?.state,
+  };
+  const layer =
+    input.claude !== undefined
+      ? ProviderInstallation.layer.pipe(
+          Layer.provide(
+            Layer.merge(
+              baseDependencies,
+              Layer.mock(ClaudeInstallation.ClaudeInstallation)({
+                driver: claudeDriver,
+                managedDirectory: "/unused-managed-claude",
+                defaultBinaryName: "claude",
+                state: Effect.succeed(claudeBaseState),
+                changes: Stream.fromIterable(input.claude.changes ?? [claudeBaseState]),
+                checkForUpdate: () => Effect.void,
+                start: () =>
+                  Effect.sync(() => {
+                    calls.push("claude-start");
+                    return claudeBaseState;
+                  }),
+                cancel: () =>
+                  Effect.sync(() => {
+                    calls.push("claude-cancel");
+                    return claudeBaseState;
+                  }),
+                remove: () =>
+                  Effect.sync(() => {
+                    calls.push("claude-remove");
+                  }),
+                refreshLocal: () =>
+                  Effect.sync(() => {
+                    calls.push("claude-refresh-local");
+                  }),
+              }),
+            ),
+          ),
+        )
+      : ProviderInstallation.layer.pipe(Layer.provide(baseDependencies));
+  const context = yield* Layer.build(layer);
   const router = yield* Effect.service(ProviderInstallation.ProviderInstallation).pipe(
     Effect.provide(context),
   );
@@ -192,6 +250,7 @@ const makeHarness = Effect.fn("providerInstallation.test.makeHarness")(function*
     calls,
     vendorStarts,
     observed,
+    vendorObserved,
     refreshedInstances,
     protectedPaths: () => protectedPaths,
   };
@@ -347,5 +406,99 @@ describe("provider installation routing", () => {
       assert.include(error.detail, "custom executable");
       assert.deepEqual(harness.calls, []);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("preserves runtime update metadata when a vendor install finishes locally", () =>
+    Effect.gen(function* () {
+      const claudeDriver = ProviderDriverKind.make("claudeAgent");
+      const id = ProviderInstanceId.make("claudeAgent");
+      const harness = yield* makeHarness({
+        instance: instance(claudeDriver, id),
+        vendorState: {
+          operationId: "vendor-1",
+          phase: "succeeded",
+          source: "local",
+          installedVersion: "2.0.0",
+          version: "2.0.0",
+        },
+        claude: {
+          state: {
+            latestVersion: "2.1.0",
+            availableVersions: ["2.1.0", "2.0.0"],
+          },
+        },
+      });
+      const next = yield* harness.router.checkForUpdates({ instanceId: id });
+      assert.strictEqual(next.phase, "succeeded");
+      assert.strictEqual(next.source, "local");
+      assert.strictEqual(next.installedVersion, "2.0.0");
+      assert.strictEqual(next.latestVersion, "2.1.0");
+      assert.deepEqual(next.availableVersions, ["2.1.0", "2.0.0"]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("returns managed runtime state when a vendor fallback install succeeds", () =>
+    Effect.gen(function* () {
+      const claudeDriver = ProviderDriverKind.make("claudeAgent");
+      const id = ProviderInstanceId.make("claudeAgent");
+      const harness = yield* makeHarness({
+        instance: instance(claudeDriver, id),
+        vendorState: {
+          operationId: "vendor-1",
+          phase: "succeeded",
+          source: "managed",
+          installedVersion: "2.1.0",
+          version: "2.1.0",
+          canRemove: true,
+        },
+        claude: {
+          state: {
+            operationId: "managed-1",
+            phase: "succeeded",
+            source: "managed",
+            installedVersion: "2.1.0",
+            version: "2.2.0",
+            latestVersion: "2.2.0",
+            availableVersions: ["2.2.0", "2.1.0"],
+            canRemove: true,
+          },
+        },
+      });
+      const next = yield* harness.router.checkForUpdates({ instanceId: id });
+      assert.strictEqual(next.operationId, "managed-1");
+      assert.strictEqual(next.source, "managed");
+      assert.strictEqual(next.latestVersion, "2.2.0");
+      assert.deepEqual(next.availableVersions, ["2.2.0", "2.1.0"]);
+      assert.strictEqual(next.updateAvailable, true);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect.each([
+    { source: "local", expected: ["claude-refresh-local", "refresh"] },
+    { source: "managed", expected: ["refresh"] },
+  ] as const)(
+    "handles Claude local PATH re-probe after a $source vendor install succeeds",
+    ({ source, expected }) =>
+      Effect.gen(function* () {
+        const claudeDriver = ProviderDriverKind.make("claudeAgent");
+        const id = ProviderInstanceId.make("claudeAgent");
+        const harness = yield* makeHarness({
+          instance: instance(claudeDriver, id),
+          vendorStates: [
+            {
+              ...state,
+              driver: claudeDriver,
+              operationId: `vendor-${source}`,
+              phase: "succeeded",
+              source,
+              installedVersion: "2.1.0",
+              canRemove: source === "managed",
+            },
+          ],
+          claude: {},
+        });
+        yield* Deferred.await(harness.vendorObserved);
+        assert.deepEqual(harness.calls, Array.from(expected));
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });

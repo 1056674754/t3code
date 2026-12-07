@@ -37,6 +37,7 @@ import { CLAUDE_DRIVER } from "./claudeAccounts.ts";
 import { ActionRow, FieldRow, Note, SettingsPage, TextBlock } from "./controls.tsx";
 import { type SettingsTarget, settingsTargetsAtom } from "./EnvironmentPicker.tsx";
 
+const MAX_VERSION_LENGTH = 64;
 const SEMVER_PATTERN = /^\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?$/u;
 const MANAGED_HARNESS_DRIVER_SET: ReadonlySet<string> = new Set([
   ProviderDriverKind.make("codex"),
@@ -459,7 +460,14 @@ function ManagedHarnessInlineSection(props: {
   const [error, setError] = useState<string | null>(null);
 
   const pinnedVersion = environment.serverConfig.settings.managedHarnessVersions[driver] ?? null;
-  const supportsVersionPinning = installation?.supportsVersionPinning !== false;
+  const supportsVersionPinning =
+    installation !== null && installation.supportsVersionPinning !== false;
+  const isVendorOnlyRoute =
+    installation !== null &&
+    installation.supportsVersionPinning === false &&
+    driver !== "antigravity" &&
+    !installation.canRemove &&
+    installation.source !== "managed";
   const isActive =
     installation?.phase === "downloading" ||
     installation?.phase === "extracting" ||
@@ -549,7 +557,7 @@ function ManagedHarnessInlineSection(props: {
       });
       if (entered === undefined) return;
       const trimmed = entered.trim().replace(/^v/u, "");
-      if (!SEMVER_PATTERN.test(trimmed)) {
+      if (trimmed.length > MAX_VERSION_LENGTH || !SEMVER_PATTERN.test(trimmed)) {
         setError(m(msg("Enter a valid semantic version such as 1.2.3.")));
         return;
       }
@@ -591,11 +599,13 @@ function ManagedHarnessInlineSection(props: {
           : isUnavailable
             ? m(msg("Not registered on this server"))
             : installedVersion
-              ? updateAvailable && latestVersion
-                ? m(msg`v${{ version: installedVersion }} · Update v${{ latest: latestVersion }}`)
-                : effectivePin
-                  ? m(msg`v${{ version: installedVersion }} · Pinned v${{ pin: effectivePin }}`)
-                  : m(msg`v${{ version: installedVersion }} · Auto`)
+              ? isVendorOnlyRoute
+                ? `v${installedVersion}`
+                : updateAvailable && latestVersion
+                  ? m(msg`v${{ version: installedVersion }} · Update v${{ latest: latestVersion }}`)
+                  : effectivePin
+                    ? m(msg`v${{ version: installedVersion }} · Pinned v${{ pin: effectivePin }}`)
+                    : m(msg`v${{ version: installedVersion }} · Auto`)
               : effectivePin
                 ? m(msg`Not installed · Pinned v${{ pin: effectivePin }}`)
                 : m(msg("Not installed"));
@@ -637,7 +647,7 @@ function ManagedHarnessInlineSection(props: {
             );
           }}
         />
-      ) : (
+      ) : installation === null || (isVendorOnlyRoute && installedVersion !== null) ? null : (
         <ActionRow
           icon="arrow.down.circle"
           title={actionTitle}

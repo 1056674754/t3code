@@ -17658,6 +17658,9 @@
     ["harness"],
     " på den här servern."
   ],
+  "4737b0dad5c901c7": ["Kontrollerar ", ["name"], "."],
+  "0d638292306b307d": "Installerad.",
+  "5238c68d252eb7bf": ["Installera och hantera ", ["name"], "."],
   "4396dbc23a939f86": [
     "Fäst vid v",
     ["version"],
@@ -18352,10 +18355,8 @@
   "a7480b33edca5a5a": "Leverantörskonfigurationen är skrivskyddad.",
   "4a5322248e3eb6a1": "Uppdatering krävs",
   "fb86ececef091faa": ["Uppdatera den här miljön för att hantera ", ["name"], "."],
-  "4737b0dad5c901c7": ["Kontrollerar ", ["name"], "."],
   "194825587b4774fd": ["Laddar ned ", ["downloaded"], " MB av ", ["total"], " MB."],
   "db6a463e0ab588d4": ["Packar upp ", ["name"], "."],
-  "0d638292306b307d": "Installerad.",
   "724c25945d4c04d5": ["Den konfigurerade binärfilen för ", ["name"], " är inte tillgänglig."],
   "15ad1883cffd8252": ["Den konfigurerade binärfilen för ", ["name"], " har inte kontrollerats."],
   "c43633124300955f": ["Nedladdning på ", ["size"], " MB."],
@@ -18368,7 +18369,6 @@
     "? Google-inloggningen och trådhistoriken behålls."
   ],
   "f4bdaf05eef27e2a": "Tar bort körmiljön",
-  "5238c68d252eb7bf": ["Installera och hantera ", ["name"], "."],
   "eacca1311c486942": ["Nedladdning av ", ["name"]],
   "0f617530b2649b5d": "Avbryter installationen",
   "69c610cad71bf4d5": "Startar installationen",
@@ -21277,7 +21277,7 @@
   "f4746c09bca05263": "kö styr om pågående omgång skicka standardbeteende inmatningsfält",
   "638e14382e89a758": "subagent sidochatt länkad tråd klick högerpanel sidopanel huvudvy kommando ctrl mittenklick",
   "dc537c6650e2c7b3": "installerade cli versioner nyare tillgänglig codex claude cursor grok fx kiro opencode",
-  "917b148031288863": "hanterade körmiljöer harnesses cli automatisk uppdatering bakgrund inaktiv fäst version codex antigravity opencode claude code fx senaste installera uppdatera",
+  "39d34193390dbb10": "hanterade körmiljöer harnesses cli automatisk uppdatering bakgrund inaktiv fäst version codex antigravity claude code fx senaste installera uppdatera",
   "e53f6cbec5550e10": "återuppta pågående aktiv avbrutet arbete omstart starta om dator krasch skrivbord uppdatering automatiskt",
   "613eaeb9848690c9": "caffeinate viloläge förhindra håll vaken ström laptop lock förhindra",
   "97da9f198299a802": "balanserad prestanda batterisparläge avancerat git fetch leverantör hälsa uppdatera värd ström övervakning inaktiv policy",

@@ -17838,6 +17838,9 @@
     ["harness"],
     " ist auf diesem Server keine verwaltete Installation registriert."
   ],
+  "4737b0dad5c901c7": [["name"], " wird geprüft."],
+  "0d638292306b307d": "Installiert.",
+  "5238c68d252eb7bf": [["name"], " installieren und verwalten."],
   "4396dbc23a939f86": [
     "Auf v",
     ["version"],
@@ -18536,10 +18539,8 @@
   "a7480b33edca5a5a": "Anbietereinrichtung ist schreibgeschützt.",
   "4a5322248e3eb6a1": "Update erforderlich",
   "fb86ececef091faa": ["Aktualisiere diese Umgebung, um ", ["name"], " zu verwalten."],
-  "4737b0dad5c901c7": [["name"], " wird geprüft."],
   "194825587b4774fd": [["downloaded"], " MB von ", ["total"], " MB werden heruntergeladen."],
   "db6a463e0ab588d4": [["name"], " wird entpackt."],
-  "0d638292306b307d": "Installiert.",
   "724c25945d4c04d5": ["Die konfigurierte ", ["name"], "-Binärdatei ist nicht verfügbar."],
   "15ad1883cffd8252": ["Die konfigurierte ", ["name"], "-Binärdatei wurde noch nicht geprüft."],
   "c43633124300955f": [["size"], " MB Download."],
@@ -18552,7 +18553,6 @@
     " entfernen? Google-Anmeldung und Thread-Verlauf bleiben erhalten."
   ],
   "f4bdaf05eef27e2a": "Laufzeit wird entfernt",
-  "5238c68d252eb7bf": [["name"], " installieren und verwalten."],
   "eacca1311c486942": [["name"], "-Download"],
   "0f617530b2649b5d": "Installation wird abgebrochen",
   "69c610cad71bf4d5": "Installation wird gestartet",
@@ -21461,7 +21461,7 @@
   "f4746c09bca05263": "warteschlange einreihen umlenken laufende runde senden standardverhalten eingabefeld",
   "638e14382e89a758": "subagent nebenchat verknüpfter thread klick rechte leiste seitenleiste hauptansicht befehl strg mittelklick",
   "dc537c6650e2c7b3": "installierte cli versionen neuer verfügbar codex claude cursor grok fx kiro opencode",
-  "917b148031288863": "verwaltete laufzeiten harnesses cli auto-update hintergrund leerlauf version fixieren codex antigravity opencode claude code fx neueste installieren aktualisieren",
+  "39d34193390dbb10": "verwaltete laufzeiten harnesses cli auto-update hintergrund leerlauf version fixieren codex antigravity claude code fx neueste installieren aktualisieren",
   "e53f6cbec5550e10": "fortsetzen laufende aktive unterbrochene arbeit neustart rechner absturz desktop update automatisch",
   "613eaeb9848690c9": "caffeinate ruhezustand verhindern wach bleiben energie laptop deckel inhibit",
   "97da9f198299a802": "ausgewogen leistung akku sparen erweitert git fetch anbieter zustand aktualisieren host energie überwachen inaktiv richtlinie",

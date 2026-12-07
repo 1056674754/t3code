@@ -928,7 +928,7 @@ const SETTINGS_SEARCH_ITEMS = [
     to: "/settings/providers",
     searchTerms: [
       msg(
-        "managed harnesses cli runtimes auto update background idle pin version codex antigravity opencode claude code fx latest install update",
+        "managed harnesses cli runtimes auto update background idle pin version codex antigravity claude code fx latest install update",
       ),
     ],
     providerSettingsOnly: true,

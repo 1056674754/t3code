@@ -1,3 +1,4 @@
+import { useAtomValue } from "@effect/atom-react";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { m } from "~/i18n/messages";
 import {
@@ -153,6 +154,9 @@ function ProviderSetupActions({
     serverEnvironment.removeProviderInstallation,
     commandOptions,
   );
+  const canRemoveInstall = useAtomValue(
+    serverEnvironment.removeProviderInstallation.permissionAtom(environmentId),
+  );
   const [pendingLabel, setPendingLabel] = useState<string | null>(null);
   const pendingRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
@@ -272,7 +276,7 @@ function ProviderSetupActions({
           canInstall={Boolean(provider.setup?.canInstall) && !usesCustomBinary}
           statusNote={runtimeStatusNote}
           leadingAction={
-            installation?.canRemove && !installActive ? (
+            installation?.canRemove && !installActive && canRemoveInstall ? (
               <SharedTooltipTrigger
                 render={
                   <Button
@@ -376,7 +380,7 @@ function ProviderSetupActions({
                     </Button>
                   ) : null}
                 </div>
-                {installation?.canRemove && !installActive ? (
+                {installation?.canRemove && !installActive && canRemoveInstall ? (
                   <SharedTooltipTrigger
                     render={
                       <Button

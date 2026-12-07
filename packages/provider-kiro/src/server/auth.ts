@@ -53,6 +53,18 @@ type StoredKiroCredentials = typeof StoredKiroCredentials.Type;
 const decodeStoredCredentials = Schema.decodeUnknownOption(StoredKiroCredentials);
 const encodeStoredCredentials = Schema.encodeSync(StoredKiroCredentials);
 
+export const loadStoredKiroCredentials = (
+  credentials: ProviderCredentials,
+): Effect.Effect<StoredKiroCredentials | null> =>
+  credentials.get.pipe(
+    Effect.map((raw) => {
+      if (Option.isNone(raw)) return null;
+      const decoded = decodeStoredCredentials(new TextDecoder().decode(raw.value));
+      return Option.isSome(decoded) ? decoded.value : null;
+    }),
+    Effect.catchCause(() => Effect.succeed(null)),
+  );
+
 const isSetupError = Schema.is(ProviderSetupError);
 
 interface AuthSnapshot {
@@ -148,15 +160,7 @@ export const makeKiroAuth = Effect.fn("makeKiroAuth")(function* (options: KiroAu
   const publish = (ownerSessionId: string | null, state: ProviderAuthState) =>
     SubscriptionRef.set(snapshot, { ownerSessionId, state });
 
-  const loadStoredCredentials: Effect.Effect<StoredKiroCredentials | null> =
-    options.credentials.get.pipe(
-      Effect.map((raw) => {
-        if (Option.isNone(raw)) return null;
-        const decoded = decodeStoredCredentials(new TextDecoder().decode(raw.value));
-        return Option.isSome(decoded) ? decoded.value : null;
-      }),
-      Effect.orElseSucceed(() => null),
-    );
+  const loadStoredCredentials = loadStoredKiroCredentials(options.credentials);
 
   const makeApiKeyWaitingState = (
     flow: AuthFlow,
@@ -465,20 +469,13 @@ export const makeKiroAuth = Effect.fn("makeKiroAuth")(function* (options: KiroAu
                   ),
                 ),
               ),
+              Effect.onInterrupt(() => publish(ownerSessionId, makeApiKeyWaitingState(flow))),
             );
           yield* options.onCredentialsChanged(stored);
-          yield* options.onAuthenticated;
           const completedFiber = flow.fiber;
           activeFlow = undefined;
           operation = "idle";
-          const doneState: ProviderAuthState = {
-            ...baseState,
-            phase: "succeeded",
-            credentialOwner: "t3",
-            message: "Kiro API key saved.",
-          };
-          yield* publish(ownerSessionId, doneState);
-          return { _tag: "succeeded" as const, fiber: completedFiber, state: doneState };
+          return { _tag: "saved" as const, fiber: completedFiber, flowId: flow.id };
         }),
       );
       if (result.fiber) {
@@ -487,7 +484,29 @@ export const makeKiroAuth = Effect.fn("makeKiroAuth")(function* (options: KiroAu
       if (result._tag === "expired") {
         return yield* setupError("respond", "This Kiro sign-in flow expired. Start sign-in again.");
       }
-      return result.state;
+      const doneState: ProviderAuthState = {
+        ...baseState,
+        phase: "succeeded",
+        credentialOwner: "t3",
+        message: "Kiro API key saved.",
+      };
+      yield* options.onAuthenticated.pipe(
+        Effect.ensuring(
+          lock.withPermits(1)(
+            Effect.gen(function* () {
+              const current = yield* SubscriptionRef.get(snapshot);
+              if (
+                operation === "idle" &&
+                current.state.phase === "verifying" &&
+                current.state.flowId === result.flowId
+              ) {
+                yield* publish(ownerSessionId, doneState);
+              }
+            }),
+          ),
+        ),
+      );
+      return doneState;
     },
   );
 

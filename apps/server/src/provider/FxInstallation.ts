@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off - Effect has no incremental digest.
 import { ProviderDriverKind, type ProviderInstallState } from "@t3tools/contracts";
+import { collectUint8StreamText } from "@t3tools/provider-core/server/collectStreamText";
 import { cliArchiveTarCommand, parseChecksums } from "@t3tools/shared/cliRelease";
 import { compareSemverVersions } from "@t3tools/shared/semver";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -236,7 +237,7 @@ const makeFxInstallation = Effect.fn("makeFxInstallation")(function* (
     );
     const [stdout, , exitCode] = yield* Effect.all(
       [
-        child.stdout.pipe(Stream.decodeText(), Stream.mkString),
+        collectUint8StreamText({ stream: child.stdout, maxBytes: 64 * 1024 }),
         child.stderr.pipe(Stream.runDrain),
         child.exitCode,
       ],
@@ -250,7 +251,7 @@ const makeFxInstallation = Effect.fn("makeFxInstallation")(function* (
     if (exitCode !== 0) {
       return yield* installationError("verify", "Could not run the downloaded fx binary.");
     }
-    return stdout;
+    return stdout.text;
   }, Effect.scoped);
 
   const sha256File = Effect.fn("FxInstallation.sha256File")(function* (filePath: string) {

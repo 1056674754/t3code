@@ -29,6 +29,7 @@ import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { SettingsRow } from "./settingsLayout";
 
 const CUSTOM_PIN_VALUE = "__custom__";
+const MAX_VERSION_LENGTH = 64;
 const SEMVER_PATTERN = /^\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?$/u;
 
 const MANAGED_HARNESS_DRIVERS: ReadonlyArray<ProviderDriverKind> = [
@@ -116,7 +117,14 @@ export function ManagedHarnessRuntimeRow({
     installation?.phase === "downloading" ||
     installation?.phase === "extracting" ||
     installation?.phase === "verifying";
-  const supportsVersionPinning = installation?.supportsVersionPinning !== false;
+  const supportsVersionPinning =
+    installation !== null && installation.supportsVersionPinning !== false;
+  const isVendorOnlyRoute =
+    installation !== null &&
+    installation.supportsVersionPinning === false &&
+    driver !== "antigravity" &&
+    !installation.canRemove &&
+    installation.source !== "managed";
   const installedVersion = installation?.installedVersion ?? liveProvider?.version ?? null;
   const latestVersion = installation?.latestVersion ?? null;
   const effectivePin = supportsVersionPinning ? pinnedVersion : null;
@@ -194,7 +202,7 @@ export function ManagedHarnessRuntimeRow({
 
   function commitCustomPin() {
     const trimmed = customVersionInput.trim().replace(/^v/u, "");
-    if (!SEMVER_PATTERN.test(trimmed)) {
+    if (trimmed.length > MAX_VERSION_LENGTH || !SEMVER_PATTERN.test(trimmed)) {
       setError(gt`Enter a valid semantic version such as 1.2.3.`);
       return;
     }
@@ -332,6 +340,14 @@ export function ManagedHarnessRuntimeRow({
           <span className="tabular-nums">{progressText}</span>
         ) : isUnavailable ? (
           gt`Managed installation is not registered for ${{ harness: label }} on this server.`
+        ) : installation === null ? (
+          gt`Checking ${{ name: label }}.`
+        ) : isVendorOnlyRoute ? (
+          installedVersion ? (
+            gt`Installed.`
+          ) : (
+            gt`Install and manage ${{ name: label }}.`
+          )
         ) : effectivePin ? (
           gt`Pinned to v${{ version: effectivePin }}. Background auto-updates are paused.`
         ) : latestVersion ? (
@@ -430,7 +446,8 @@ export function ManagedHarnessRuntimeRow({
                 >
                   <T>Cancel</T>
                 </Button>
-              ) : (
+              ) : installation === null ||
+                (isVendorOnlyRoute && installedVersion !== null) ? null : (
                 <Button
                   size="sm"
                   variant={updateAvailable || pinMismatch ? "default" : "outline"}

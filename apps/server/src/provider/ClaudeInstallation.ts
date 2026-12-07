@@ -1,8 +1,14 @@
 // @effect-diagnostics nodeBuiltinImport:off - Effect has no incremental digest.
 import { ProviderDriverKind, type ProviderInstallState } from "@t3tools/contracts";
+import { collectUint8StreamText } from "@t3tools/provider-core/server/collectStreamText";
+import { withVendorCliInstallPath } from "@t3tools/provider-core/server/instanceEnvironment";
 import { compareSemverVersions } from "@t3tools/shared/semver";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { resolveCommandPath, resolveSpawnCommand } from "@t3tools/shared/shell";
+import {
+  CommandResolutionCache,
+  resolveCommandPath,
+  resolveSpawnCommand,
+} from "@t3tools/shared/shell";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -99,6 +105,7 @@ export interface ClaudeExecutable {
 export interface ClaudeInstallationService extends ManagedHarnessInstaller {
   readonly resolve: () => Effect.Effect<ClaudeExecutable, ClaudeInstallationError>;
   readonly acquire: () => Effect.Effect<ClaudeExecutable, ClaudeInstallationError, Scope.Scope>;
+  readonly refreshLocal: () => Effect.Effect<void>;
   readonly start: (
     options?: ManagedHarnessStartOptions,
   ) => Effect.Effect<ProviderInstallState, ClaudeInstallationError>;
@@ -170,6 +177,11 @@ const makeClaudeInstallation = Effect.fn("makeClaudeInstallation")(function* (
   const platform = yield* HostProcess.Platform;
   const arch = yield* HostProcess.Architecture;
   const environment = yield* HostProcess.Environment;
+  const homeDirectory = yield* HostProcess.HomeDirectory;
+  const localEnvironment = yield* withVendorCliInstallPath(environment).pipe(
+    Effect.provideService(HostProcess.Platform, platform),
+    Effect.provideService(HostProcess.HomeDirectory, homeDirectory),
+  );
 
   const isMusl =
     platform === "linux" &&
@@ -233,20 +245,21 @@ const makeClaudeInstallation = Effect.fn("makeClaudeInstallation")(function* (
     command: string,
     args: ReadonlyArray<string>,
     timeout: Duration.Input = VERIFY_TIMEOUT,
+    env: NodeJS.ProcessEnv = environment,
   ) {
-    const resolved = yield* resolveSpawnCommand(command, args, { env: environment }).pipe(
+    const resolved = yield* resolveSpawnCommand(command, args, { env }).pipe(
       Effect.provideService(HostProcess.Platform, platform),
     );
     const child = yield* spawner.spawn(
       ChildProcess.make(resolved.command, resolved.args, {
-        env: environment,
+        env,
         shell: resolved.shell,
         forceKillAfter: "2 seconds",
       }),
     );
     const [stdout, , exitCode] = yield* Effect.all(
       [
-        child.stdout.pipe(Stream.decodeText(), Stream.mkString),
+        collectUint8StreamText({ stream: child.stdout, maxBytes: 64 * 1024 }),
         child.stderr.pipe(Stream.runDrain),
         child.exitCode,
       ],
@@ -261,7 +274,7 @@ const makeClaudeInstallation = Effect.fn("makeClaudeInstallation")(function* (
     if (exitCode !== 0) {
       return yield* installationError("verify", "Could not run the downloaded Claude Code binary.");
     }
-    return stdout;
+    return stdout.text;
   }, Effect.scoped);
 
   const sha256File = Effect.fn("ClaudeInstallation.sha256File")(function* (filePath: string) {
@@ -380,7 +393,7 @@ const makeClaudeInstallation = Effect.fn("makeClaudeInstallation")(function* (
               stableVersion = fetchedStable;
               discoveredVersions.add(fetchedStable);
             }
-            if (fetchedLatest !== null || fetchedStable !== null) {
+            if (fetchedLatest !== null && fetchedStable !== null) {
               lastUpdateCheckAt = now;
               lastUpdateAttemptFailedAt = null;
             } else {
@@ -403,7 +416,7 @@ const makeClaudeInstallation = Effect.fn("makeClaudeInstallation")(function* (
 
   const resolveLocal = Effect.fn("ClaudeInstallation.resolveLocal")(
     function* () {
-      const executablePath = yield* resolveCommandPath("claude", { env: environment }).pipe(
+      const executablePath = yield* resolveCommandPath("claude", { env: localEnvironment }).pipe(
         Effect.provideService(HostProcess.Platform, platform),
         Effect.provideService(FileSystem.FileSystem, fs),
         Effect.provideService(Path.Path, path),
@@ -430,7 +443,7 @@ const makeClaudeInstallation = Effect.fn("makeClaudeInstallation")(function* (
         executablePath,
         fingerprint,
         persists: !launcher,
-        run: runCommand(executablePath, ["--version"], "5 seconds").pipe(
+        run: runCommand(executablePath, ["--version"], "5 seconds", localEnvironment).pipe(
           Effect.map(
             (output) => output.trim().match(/(\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?)/u)?.[1] ?? null,
           ),
@@ -447,6 +460,44 @@ const makeClaudeInstallation = Effect.fn("makeClaudeInstallation")(function* (
     },
     Effect.orElseSucceed(() => null),
   );
+
+  const applyLocalProbe = Effect.fn("ClaudeInstallation.applyLocalProbe")(function* () {
+    const local = yield* resolveLocal();
+    if (local !== null) {
+      discoveredVersions.add(local.version);
+      yield* SubscriptionRef.update(state, (current): ProviderInstallState => {
+        if (isRunning(current) || current.source === "managed") return current;
+        return {
+          ...current,
+          installedVersion: local.version,
+          version: latestVersion ?? local.version,
+          latestVersion,
+          availableVersions: refreshAvailableVersions(local.version),
+          executablePath: local.executablePath,
+          source: "local",
+        };
+      });
+      return;
+    }
+    yield* SubscriptionRef.update(state, (current): ProviderInstallState => {
+      if (isRunning(current) || current.source !== "local") return current;
+      return {
+        ...current,
+        installedVersion: null,
+        version: latestVersion,
+        latestVersion,
+        availableVersions: refreshAvailableVersions(null),
+        executablePath: null,
+        source: null,
+      };
+    });
+  });
+
+  const refreshLocal = Effect.fn("ClaudeInstallation.refreshLocal")(function* () {
+    localProbeCache.clear();
+    (yield* CommandResolutionCache).clear();
+    yield* applyLocalProbe();
+  });
 
   const resolveManaged = Effect.fn("ClaudeInstallation.resolveManaged")(
     function* () {
@@ -840,22 +891,7 @@ const makeClaudeInstallation = Effect.fn("makeClaudeInstallation")(function* (
           }));
         }).pipe(Effect.uninterruptible),
       );
-      const local = yield* resolveLocal();
-      if (local !== null) {
-        discoveredVersions.add(local.version);
-        yield* SubscriptionRef.update(state, (current): ProviderInstallState => {
-          if (isRunning(current) || current.source === "managed") return current;
-          return {
-            ...current,
-            installedVersion: local.version,
-            version: latestVersion ?? local.version,
-            latestVersion,
-            availableVersions: refreshAvailableVersions(local.version),
-            executablePath: local.executablePath,
-            source: "local",
-          };
-        });
-      }
+      yield* applyLocalProbe();
     },
     Effect.mapError(wrapFailure("remove", "Could not remove the managed Claude Code runtime.")),
   );
@@ -900,28 +936,7 @@ const makeClaudeInstallation = Effect.fn("makeClaudeInstallation")(function* (
       yield* pruneInactiveReleases;
       return;
     }
-    yield* Effect.forkIn(
-      resolveLocal().pipe(
-        Effect.flatMap((local) => {
-          if (local === null) return Effect.void;
-          discoveredVersions.add(local.version);
-          return SubscriptionRef.update(state, (current): ProviderInstallState => {
-            if (isRunning(current) || current.source === "managed") return current;
-            return {
-              ...current,
-              installedVersion: local.version,
-              version: latestVersion ?? local.version,
-              latestVersion,
-              availableVersions: refreshAvailableVersions(local.version),
-              executablePath: local.executablePath,
-              source: "local",
-            };
-          });
-        }),
-        Effect.ignore,
-      ),
-      serviceScope,
-    );
+    yield* Effect.forkIn(applyLocalProbe().pipe(Effect.ignore), serviceScope);
   }).pipe(Effect.ignore);
 
   return ClaudeInstallation.of({
@@ -930,6 +945,7 @@ const makeClaudeInstallation = Effect.fn("makeClaudeInstallation")(function* (
     defaultBinaryName: "claude",
     resolve,
     acquire,
+    refreshLocal,
     start,
     cancel,
     state: SubscriptionRef.get(state),

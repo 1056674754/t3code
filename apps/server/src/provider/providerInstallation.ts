@@ -59,15 +59,30 @@ const isActivePhase = (phase: ProviderInstallState["phase"]) =>
 
 type HybridOwner = "vendor" | "managed" | null;
 
+function mergeVendorMetadata(
+  vendor: ProviderInstallState,
+  runtime: ProviderInstallState,
+): ProviderInstallState {
+  const latestVersion = vendor.latestVersion ?? runtime.latestVersion;
+  const availableVersions = vendor.availableVersions ?? runtime.availableVersions;
+  return {
+    ...vendor,
+    ...(latestVersion !== undefined ? { latestVersion } : {}),
+    ...(availableVersions !== undefined ? { availableVersions } : {}),
+  };
+}
+
 function selectHybridState(
   vendor: ProviderInstallState,
   runtime: ProviderInstallState,
   owner: HybridOwner,
 ): ProviderInstallState {
-  if (isActivePhase(vendor.phase)) return vendor;
+  if (isActivePhase(vendor.phase)) return mergeVendorMetadata(vendor, runtime);
   if (isActivePhase(runtime.phase)) return runtime;
   if (owner === "managed") return runtime;
-  return vendor.phase === "idle" ? runtime : vendor;
+  if (vendor.phase === "idle") return runtime;
+  if (vendor.phase === "succeeded" && vendor.source === "managed") return runtime;
+  return mergeVendorMetadata(vendor, runtime);
 }
 
 function mergeHybridChanges(
@@ -643,16 +658,23 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
     ),
     Effect.forkIn(scope),
   );
-  for (const [vendorDriver, driver] of [
-    ["claudeAgent", CLAUDE],
-    ["codex", CODEX],
-  ] as const) {
-    yield* vendorInstallation.changes(vendorDriver).pipe(
-      succeededOnce,
-      Stream.runForEach(() => refreshDriverInstances(driver).pipe(Effect.ignore({ log: true }))),
-      Effect.forkIn(scope),
-    );
-  }
+  yield* vendorInstallation.changes("claudeAgent").pipe(
+    succeededOnce,
+    Stream.runForEach((installState) =>
+      Effect.gen(function* () {
+        if (installState.source === "local" && Option.isSome(claudeInstallation)) {
+          yield* claudeInstallation.value.refreshLocal().pipe(Effect.ignore({ log: true }));
+        }
+        yield* refreshDriverInstances(CLAUDE);
+      }).pipe(Effect.ignore({ log: true })),
+    ),
+    Effect.forkIn(scope),
+  );
+  yield* vendorInstallation.changes("codex").pipe(
+    succeededOnce,
+    Stream.runForEach(() => refreshDriverInstances(CODEX).pipe(Effect.ignore({ log: true }))),
+    Effect.forkIn(scope),
+  );
 
   const start = Effect.fn("ProviderInstallation.start")(function* (
     input: ProviderInstallStartInput,

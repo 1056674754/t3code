@@ -19,6 +19,7 @@ import { TextInput, useWindowDimensions, View } from "react-native";
 import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
 import { AppText as Text } from "../../components/ui/AppText";
 import { ControlPill } from "../../components/ui/ControlPill";
+import * as Dialog from "../../components/ui/Dialog";
 import { Menu } from "../../components/ui/Menu";
 import { m } from "../../i18n/messages";
 import { useEnvironmentQuery } from "../../state/query";
@@ -26,6 +27,7 @@ import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import type { SettingsTarget } from "./settings-environment-filter";
 
+const MAX_VERSION_LENGTH = 64;
 const SEMVER_PATTERN = /^\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?$/u;
 
 const MANAGED_HARNESS_DRIVER_SET: ReadonlySet<string> = new Set([
@@ -61,11 +63,18 @@ export function ManagedHarnessInlineRow({
   const updateSettings = useAtomCommand(serverEnvironment.updateSettings, commandOptions);
   const startInstall = useAtomCommand(serverEnvironment.startProviderInstall, commandOptions);
   const cancelInstall = useAtomCommand(serverEnvironment.cancelProviderInstall, commandOptions);
+  const removeInstall = useAtomCommand(
+    serverEnvironment.removeProviderInstallation,
+    commandOptions,
+  );
   const canStartInstall = useAtomValue(
     serverEnvironment.startProviderInstall.permissionAtom(environmentId),
   );
   const canCancelInstall = useAtomValue(
     serverEnvironment.cancelProviderInstall.permissionAtom(environmentId),
+  );
+  const canRemoveInstall = useAtomValue(
+    serverEnvironment.removeProviderInstallation.permissionAtom(environmentId),
   );
 
   const stacked = useWindowDimensions().fontScale >= 1.5;
@@ -80,7 +89,14 @@ export function ManagedHarnessInlineRow({
     installation?.phase === "downloading" ||
     installation?.phase === "extracting" ||
     installation?.phase === "verifying";
-  const supportsVersionPinning = installation?.supportsVersionPinning !== false;
+  const supportsVersionPinning =
+    installation !== null && installation.supportsVersionPinning !== false;
+  const isVendorOnlyRoute =
+    installation !== null &&
+    installation.supportsVersionPinning === false &&
+    driver !== "antigravity" &&
+    !installation.canRemove &&
+    installation.source !== "managed";
   const installedVersion = installation?.installedVersion ?? provider.version ?? null;
   const latestVersion = installation?.latestVersion ?? null;
   const effectivePin = supportsVersionPinning ? pinnedVersion : null;
@@ -187,13 +203,28 @@ export function ManagedHarnessInlineRow({
 
   function commitCustomPin() {
     const trimmed = customVersionInput.trim().replace(/^v/u, "");
-    if (!SEMVER_PATTERN.test(trimmed)) {
+    if (trimmed.length > MAX_VERSION_LENGTH || !SEMVER_PATTERN.test(trimmed)) {
       setError(gt`Enter a valid semantic version such as 1.2.3.`);
       return;
     }
     setError(null);
     setEditingCustomPin(false);
     writePin(trimmed);
+  }
+
+  function confirmRemoveRuntime() {
+    Dialog.alert(
+      gt`Remove runtime?`,
+      gt`Remove the downloaded ${{ name: label }} runtime from ${{ environment: environment.label }}? Sign-in and thread history are kept.`,
+      [
+        { text: gt`Cancel`, style: "cancel" },
+        {
+          text: gt`Remove`,
+          style: "destructive",
+          onPress: () => void runCommand(() => removeInstall(target)),
+        },
+      ],
+    );
   }
 
   const statusLine =
@@ -208,11 +239,13 @@ export function ManagedHarnessInlineRow({
           : isUnavailable
             ? gt`Not registered on this server`
             : installedVersion
-              ? updateAvailable && latestVersion
-                ? gt`v${{ version: installedVersion }} · Update v${{ latest: latestVersion }}`
-                : effectivePin
-                  ? gt`v${{ version: installedVersion }} · Pinned v${{ pin: effectivePin }}`
-                  : gt`v${{ version: installedVersion }} · Auto`
+              ? isVendorOnlyRoute
+                ? `v${installedVersion}`
+                : updateAvailable && latestVersion
+                  ? gt`v${{ version: installedVersion }} · Update v${{ latest: latestVersion }}`
+                  : effectivePin
+                    ? gt`v${{ version: installedVersion }} · Pinned v${{ pin: effectivePin }}`
+                    : gt`v${{ version: installedVersion }} · Auto`
               : effectivePin
                 ? gt`Not installed · Pinned v${{ pin: effectivePin }}`
                 : gt`Not installed`;
@@ -245,7 +278,7 @@ export function ManagedHarnessInlineRow({
             </Text>
           ) : null}
         </View>
-        <View className="flex-row items-center gap-1.5">
+        <View className="flex-row flex-wrap items-center gap-1.5">
           {pending || isActive ? <AppActivityIndicator /> : null}
           {supportsVersionPinning ? (
             canPin ? (
@@ -269,6 +302,15 @@ export function ManagedHarnessInlineRow({
               />
             )
           ) : null}
+          {installation?.canRemove && !isActive && canRemoveInstall ? (
+            <ControlPill
+              icon="trash"
+              variant="danger"
+              accessibilityLabel={gt`Remove downloaded runtime`}
+              disabled={pending}
+              onPress={confirmRemoveRuntime}
+            />
+          ) : null}
           {isActive && installation?.operationId ? (
             <ControlPill
               variant="pill"
@@ -282,7 +324,7 @@ export function ManagedHarnessInlineRow({
                 );
               }}
             />
-          ) : (
+          ) : installation === null || (isVendorOnlyRoute && installedVersion !== null) ? null : (
             <ControlPill
               variant={updateAvailable || pinMismatch ? "primary" : "pill"}
               label={actionLabel}

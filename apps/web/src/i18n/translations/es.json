@@ -17754,6 +17754,9 @@
     ["harness"],
     " en este servidor."
   ],
+  "4737b0dad5c901c7": ["Comprobando ", ["name"], "."],
+  "0d638292306b307d": "Instalado.",
+  "5238c68d252eb7bf": ["Instala y gestiona ", ["name"], "."],
   "4396dbc23a939f86": [
     "Fijado en v",
     ["version"],
@@ -18456,10 +18459,8 @@
   "a7480b33edca5a5a": "La configuración del proveedor es de solo lectura.",
   "4a5322248e3eb6a1": "Actualización necesaria",
   "fb86ececef091faa": ["Actualiza este entorno para gestionar ", ["name"], "."],
-  "4737b0dad5c901c7": ["Comprobando ", ["name"], "."],
   "194825587b4774fd": ["Descargando ", ["downloaded"], " MB de ", ["total"], " MB."],
   "db6a463e0ab588d4": ["Extrayendo ", ["name"], "."],
-  "0d638292306b307d": "Instalado.",
   "724c25945d4c04d5": ["El binario configurado de ", ["name"], " no está disponible."],
   "15ad1883cffd8252": ["El binario configurado de ", ["name"], " aún no se ha comprobado."],
   "c43633124300955f": ["Descarga de ", ["size"], " MB."],
@@ -18472,7 +18473,6 @@
     "? Se conservan el inicio de sesión de Google y el historial de los hilos."
   ],
   "f4bdaf05eef27e2a": "Quitando runtime",
-  "5238c68d252eb7bf": ["Instala y gestiona ", ["name"], "."],
   "eacca1311c486942": ["Descarga de ", ["name"]],
   "0f617530b2649b5d": "Cancelando la instalación",
   "69c610cad71bf4d5": "Iniciando la instalación",
@@ -21372,7 +21372,7 @@
   "f4746c09bca05263": "cola redirigir turno en ejecución enviar comportamiento predeterminado cuadro mensaje compositor",
   "638e14382e89a758": "subagente chat lateral hilo vinculado clic panel derecho panel lateral vista principal comando ctrl clic central",
   "dc537c6650e2c7b3": "instalado cli versiones más recientes disponibles codex claude cursor grok fx kiro opencode",
-  "917b148031288863": "runtimes gestionados harnesses cli actualización automática segundo plano inactivo fijar versión codex antigravity opencode claude code fx última instalar actualizar",
+  "39d34193390dbb10": "runtimes gestionados harnesses cli actualización automática segundo plano inactivo fijar versión codex antigravity claude code fx última instalar actualizar",
   "e53f6cbec5550e10": "reanudar en ejecución activo interrumpido trabajo reiniciar máquina fallo actualización de escritorio automáticamente",
   "613eaeb9848690c9": "caffeinate reposo evitar mantener activo energía portátil tapa inhibir",
   "97da9f198299a802": "equilibrado rendimiento ahorro de batería avanzado git fetch proveedor estado actualizar host energía monitor inactivo política",

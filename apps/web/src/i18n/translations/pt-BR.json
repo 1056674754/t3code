@@ -17791,6 +17791,9 @@
     ["harness"],
     " neste servidor."
   ],
+  "4737b0dad5c901c7": ["Verificando o ", ["name"], "."],
+  "0d638292306b307d": "Instalado.",
+  "5238c68d252eb7bf": ["Instale e gerencie o ", ["name"], "."],
   "4396dbc23a939f86": [
     "Fixado na v",
     ["version"],
@@ -18486,10 +18489,8 @@
   "a7480b33edca5a5a": "A configuração do provedor é somente leitura.",
   "4a5322248e3eb6a1": "Atualização necessária",
   "fb86ececef091faa": ["Atualize este ambiente para gerenciar o ", ["name"], "."],
-  "4737b0dad5c901c7": ["Verificando o ", ["name"], "."],
   "194825587b4774fd": ["Baixando ", ["downloaded"], " MB de ", ["total"], " MB."],
   "db6a463e0ab588d4": ["Extraindo o ", ["name"], "."],
-  "0d638292306b307d": "Instalado.",
   "724c25945d4c04d5": ["O binário configurado do ", ["name"], " não está disponível."],
   "15ad1883cffd8252": ["O binário configurado do ", ["name"], " ainda não foi verificado."],
   "c43633124300955f": ["Download de ", ["size"], " MB."],
@@ -18502,7 +18503,6 @@
     "? O login do Google e o histórico das threads são mantidos."
   ],
   "f4bdaf05eef27e2a": "Removendo runtime",
-  "5238c68d252eb7bf": ["Instale e gerencie o ", ["name"], "."],
   "eacca1311c486942": ["Download do ", ["name"]],
   "0f617530b2649b5d": "Cancelando instalação",
   "69c610cad71bf4d5": "Iniciando instalação",
@@ -21410,7 +21410,7 @@
   "f4746c09bca05263": "fila enfileirar direcionar turno em execução enviar comportamento padrão editor de mensagens",
   "638e14382e89a758": "subagente chat paralelo thread vinculada clique painel direito painel lateral visualização principal comando ctrl clique do meio",
   "dc537c6650e2c7b3": "cli instaladas versões mais novas disponíveis codex claude cursor grok fx kiro opencode",
-  "917b148031288863": "runtimes gerenciados harnesses cli atualização automática segundo plano ocioso fixar versão codex antigravity opencode claude code fx mais recente instalar atualizar",
+  "39d34193390dbb10": "runtimes gerenciados harnesses cli atualização automática segundo plano ocioso fixar versão codex antigravity claude code fx mais recente instalar atualizar",
   "e53f6cbec5550e10": "retomar em execução ativo interrompido trabalho reiniciar reboot máquina falha atualização do desktop automaticamente",
   "613eaeb9848690c9": "caffeinate repouso impedir manter acordado energia notebook tampa inibir",
   "97da9f198299a802": "equilibrado desempenho economia de bateria avançado git fetch verificação de provedores atualizar host energia monitor política de ociosidade",
