@@ -1,3 +1,8 @@
+// @effect-diagnostics nodeBuiltinImport:off - Probes read-only SQLite and runtime metadata before quitting on window-all-closed.
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+import * as NodeSqlite from "node:sqlite";
+
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
@@ -9,16 +14,20 @@ import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 
 import type * as Electron from "electron";
+import { msg } from "gt-i18n";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
+import * as DesktopAssets from "./DesktopAssets.ts";
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
 import { stopChildProcessesBeforeExit, stopZygotesBeforeExit } from "./DesktopExitChildren.ts";
 import { makeComponentLogger } from "./DesktopObservability.ts";
 import * as DesktopShutdown from "./DesktopShutdown.ts";
+import { m } from "../i18n/messages.ts";
 import * as ElectronApp from "../electron/ElectronApp.ts";
 import * as ElectronProtocol from "../electron/ElectronProtocol.ts";
 import * as ElectronTheme from "../electron/ElectronTheme.ts";
+import * as ElectronTray from "../electron/ElectronTray.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import * as DesktopState from "./DesktopState.ts";
 import * as DesktopWindow from "../window/DesktopWindow.ts";
@@ -64,8 +73,67 @@ export class DesktopLifecycle extends Context.Service<
   }
 >()("@t3tools/desktop/app/DesktopLifecycle") {}
 
-const { logInfo: logLifecycleInfo, logError: logLifecycleError } =
-  makeComponentLogger("desktop-lifecycle");
+const {
+  logInfo: logLifecycleInfo,
+  logWarning: logLifecycleWarning,
+  logError: logLifecycleError,
+} = makeComponentLogger("desktop-lifecycle");
+
+/**
+ * Checks read-only whether the local SQLite database has active agent runs
+ * (`preparing`, `starting`, or `running`). Returns false when absent or unreadable.
+ */
+function hasActiveLocalAgentRuns(stateDir: string | undefined): boolean {
+  if (!stateDir) return false;
+  const dbPath = NodePath.join(stateDir, "statev2.sqlite");
+  try {
+    const db = new NodeSqlite.DatabaseSync(dbPath, { readOnly: true });
+    try {
+      db.exec("PRAGMA busy_timeout = 250");
+      const row = db
+        .prepare(
+          "SELECT EXISTS (SELECT 1 FROM orchestration_v2_projection_runs WHERE status IN ('preparing', 'starting', 'running')) AS active",
+        )
+        .get() as { readonly active?: number } | undefined;
+      return row?.active === 1;
+    } finally {
+      db.close();
+    }
+  } catch {
+    return false;
+  }
+}
+
+/** True when an independent `t3 service` owns this T3 home, so quitting Desktop leaves agents running. */
+function isServiceManagedHome(stateDir: string | undefined): boolean {
+  if (!stateDir) return false;
+  try {
+    const raw = JSON.parse(
+      NodeFS.readFileSync(NodePath.join(stateDir, "server-runtime.json"), "utf8"),
+    ) as { readonly pid?: unknown; readonly serviceManaged?: unknown };
+    if (
+      raw.serviceManaged !== true ||
+      typeof raw.pid !== "number" ||
+      !Number.isInteger(raw.pid) ||
+      raw.pid <= 0
+    ) {
+      return false;
+    }
+    try {
+      process.kill(raw.pid, 0);
+      return true;
+    } catch (error) {
+      return error instanceof Error && "code" in error && error.code === "EPERM";
+    }
+  } catch {
+    return false;
+  }
+}
+
+function shouldKeepAliveForActiveRuns(stateDir: string | undefined): boolean {
+  if (isServiceManagedHome(stateDir)) return false;
+  return hasActiveLocalAgentRuns(stateDir);
+}
 
 function addScopedListener<Args extends ReadonlyArray<unknown>>(
   target: unknown,
@@ -281,10 +349,71 @@ export const make = DesktopLifecycle.of({
         ),
       );
     });
+    const desktopAssets = yield* Effect.serviceOption(DesktopAssets.DesktopAssets);
+    const electronTray = yield* Effect.serviceOption(ElectronTray.ElectronTray);
+    const destroyBackgroundTray = () => {
+      if (Option.isNone(electronTray)) return;
+      void runEffect(electronTray.value.destroy.pipe(Effect.ignore));
+    };
+    const ensureBackgroundTray = Effect.fn("desktop.lifecycle.ensureBackgroundTray")(function* () {
+      if (Option.isNone(electronTray)) return;
+      const iconPath = Option.isSome(desktopAssets)
+        ? yield* desktopAssets.value.iconPaths.pipe(
+            Effect.map((paths) =>
+              Option.getOrUndefined(environment.platform === "win32" ? paths.ico : paths.png),
+            ),
+            Effect.orElseSucceed(() => undefined),
+          )
+        : undefined;
+      const appName = environment.displayName ?? "T3 Code";
+      yield* electronTray.value
+        .show({
+          iconPath,
+          resizeForTaskbar: environment.platform !== "win32",
+          tooltip: appName,
+          menu: [
+            {
+              label: appName,
+              click: () => {
+                destroyBackgroundTray();
+                void runEffect(desktopWindow.activate.pipe(Effect.ignore));
+              },
+            },
+            { type: "separator" },
+            {
+              label: m(msg`Quit ${{ appName }}`),
+              click: () => {
+                destroyBackgroundTray();
+                void runEffect(electronApp.quit);
+              },
+            },
+          ],
+          onClick: () => {
+            destroyBackgroundTray();
+            void runEffect(desktopWindow.activate.pipe(Effect.ignore));
+          },
+        })
+        .pipe(
+          Effect.catchCause((cause) =>
+            logLifecycleWarning("could not create background tray icon; keeping backend alive", {
+              cause,
+            }),
+          ),
+        );
+    });
+    yield* Effect.addFinalizer(() =>
+      Option.isSome(electronTray) ? electronTray.value.destroy.pipe(Effect.ignore) : Effect.void,
+    );
+
+    yield* electronApp.on("browser-window-created", () => {
+      destroyBackgroundTray();
+    });
     yield* electronApp.on("before-quit", (event: Electron.Event) => {
+      destroyBackgroundTray();
       handleBeforeQuit(event, runEffect, quit);
     });
     yield* electronApp.on("activate", () => {
+      destroyBackgroundTray();
       void runEffect(
         Effect.gen(function* () {
           const state = yield* DesktopState.DesktopState;
@@ -298,9 +427,17 @@ export const make = DesktopLifecycle.of({
         Effect.gen(function* () {
           const app = yield* ElectronApp.ElectronApp;
           const state = yield* DesktopState.DesktopState;
-          if (environment.platform !== "darwin" && !(yield* Ref.get(state.quitting))) {
-            yield* app.quit;
+          if (environment.platform === "darwin" || (yield* Ref.get(state.quitting))) {
+            return;
           }
+          if (shouldKeepAliveForActiveRuns(environment.stateDir)) {
+            yield* logLifecycleInfo(
+              "keeping desktop backend alive in background for active agent runs",
+            );
+            yield* ensureBackgroundTray();
+            return;
+          }
+          yield* app.quit;
         }).pipe(Effect.withSpan("desktop.lifecycle.windowAllClosed")),
       );
     });

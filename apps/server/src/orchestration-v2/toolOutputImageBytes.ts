@@ -7,12 +7,40 @@ import {
 } from "@t3tools/shared/toolOutput";
 
 const IMAGE_MIME_KEYS = ["mimeType", "mime_type", "media_type", "type"] as const;
-const IMAGE_BODY_KEYS = new Set(["data", "blob", "base64"]);
+const IMAGE_BODY_KEYS = new Set([
+  "data",
+  "blob",
+  "base64",
+  "image_base64",
+  "imageBase64",
+  "b64_json",
+  "imageData",
+]);
 const MAX_DEPTH = 32;
 const MIN_BODY_LENGTH = 64;
+const MAX_INLINE_IMAGE_DATA_URI_BYTES = 16_384;
 const BASE64_BODY = /^[A-Za-z0-9+/_-]+={0,2}$/;
+const INLINE_IMAGE_DATA_URI =
+  /data:(image\/[a-z0-9.+-]+)(?:;[a-z0-9.=+-]+)*;base64,([A-Za-z0-9+/_=-]+)/gi;
 
 type UnknownRecord = Record<string, unknown>;
+
+function stripLargeInlineImageDataUris(value: string): string {
+  if (value.length <= MAX_INLINE_IMAGE_DATA_URI_BYTES || !value.includes("data:image/")) {
+    return value;
+  }
+  let changed = false;
+  const replaced = value.replace(
+    INLINE_IMAGE_DATA_URI,
+    (match, mimeType: string, encoded: string) => {
+      if (match.length <= MAX_INLINE_IMAGE_DATA_URI_BYTES) return match;
+      changed = true;
+      const kb = Math.max(1, Math.round(base64DecodedLength(encoded) / 1024));
+      return `[omitted inline ${mimeType.toLowerCase()} image (${kb} KB)]`;
+    },
+  );
+  return changed ? replaced : value;
+}
 
 function hasImageMime(record: UnknownRecord): boolean {
   return IMAGE_MIME_KEYS.some((key) => {
@@ -61,6 +89,9 @@ function strip(
   context: StripContext,
   depth: number,
 ): unknown {
+  if (typeof value === "string") {
+    return stripLargeInlineImageDataUris(value);
+  }
   if (depth > MAX_DEPTH || typeof value !== "object" || value === null) {
     return value;
   }
@@ -102,15 +133,28 @@ function strip(
   return next ?? record;
 }
 
-/** Image bytes are stored twice; retain only size-limited toolOutputImageBlocks that are served.
+/** Image bytes are stored twice; retain only size-limited toolOutputImageBlocks that are served,
+ * and replace oversized inline base64 image data URIs with bounded placeholders.
  * A viewedImagePath previews the file itself, so its item serves none; context handoffs skip tools. */
 export function stripUnservedToolOutputImageBytes(
   item: OrchestrationV2TurnItem,
 ): OrchestrationV2TurnItem {
-  if (item.type !== "dynamic_tool" || typeof item.output !== "object" || item.output === null) {
+  if (item.type === "command_execution") {
+    if (item.output === undefined) return item;
+    const output = stripLargeInlineImageDataUris(item.output);
+    return output === item.output ? item : { ...item, output };
+  }
+  if (item.type !== "dynamic_tool") {
     return item;
   }
   const served = viewedImagePreviewPath(item.viewedImagePath) === undefined ? undefined : [];
-  const output = strip(item.output, undefined, { output: item.output, served }, 0);
-  return output === item.output ? item : { ...item, output };
+  const output =
+    item.output === undefined || item.output === null
+      ? item.output
+      : strip(item.output, undefined, { output: item.output, served }, 0);
+  const input =
+    item.input === undefined || item.input === null
+      ? item.input
+      : strip(item.input, undefined, { output: undefined, served: [] }, 0);
+  return output === item.output && input === item.input ? item : { ...item, input, output };
 }

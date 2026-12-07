@@ -24,6 +24,7 @@ import {
   commandIndicatesFailure,
   compactDynamicToolOutput,
   omitToolOutputImageData,
+  toolOutputImageBlocks,
   toolOutputImages,
 } from "@t3tools/shared/toolOutput";
 
@@ -32,6 +33,8 @@ const MAX_WIRE_CHECKPOINT_FILES = 200;
 const MAX_DETAIL_STRING_BYTES = 32_768;
 const MAX_DYNAMIC_VALUE_BYTES = 16_384;
 const MAX_ON_DEMAND_BYTES = 256 * 1024;
+const MAX_PERSISTED_TOOL_OUTPUT_BYTES = 51_200;
+const MAX_TOOL_OUTPUT_WALK_DEPTH = 32;
 const COMPACT_REASONING_THRESHOLD_CHARS = 240;
 const COMPACT_REASONING_PREVIEW_CHARS = 200;
 const COMPACT_SUBAGENT_PROMPT_PREVIEW_CHARS = 280;
@@ -341,6 +344,50 @@ export function compactThreadStreamItemForWire(
   }
 }
 
+function utf8Prefix(value: string, maxBytes: number): string {
+  if (maxBytes <= 0) return "";
+  // UTF-8 needs at least one byte per UTF-16 unit; encode only a potentially fitting prefix.
+  // Streaming without a flush drops only a split final sequence, not a literal U+FFFD.
+  return new TextDecoder("utf-8", { ignoreBOM: true }).decode(
+    Buffer.from(value.slice(0, maxBytes), "utf8").subarray(0, maxBytes),
+    { stream: true },
+  );
+}
+
+function utf8Suffix(value: string, maxBytes: number): string {
+  if (maxBytes <= 0) return "";
+  const slice = value.length > maxBytes ? value.slice(value.length - maxBytes) : value;
+  const buf = Buffer.from(slice, "utf8");
+  if (buf.byteLength <= maxBytes) return slice;
+  let start = buf.byteLength - maxBytes;
+  while (start < buf.byteLength && (buf[start]! & 0xc0) === 0x80) {
+    start += 1;
+  }
+  return new TextDecoder("utf-8", { ignoreBOM: true }).decode(buf.subarray(start));
+}
+
+function toolOutputTruncationNotice(omittedBytes: number): string {
+  const kb = Math.max(1, Math.round(omittedBytes / 1024));
+  return `\n... [truncated ${kb} KB of output] ...\n`;
+}
+
+/** Cap persisted tool output text at 50 KiB keeping head + tail and a clean truncation notice. */
+function truncateToolOutputText(value: string, maxBytes = MAX_PERSISTED_TOOL_OUTPUT_BYTES): string {
+  if (value.length <= maxBytes && Buffer.byteLength(value, "utf8") <= maxBytes) {
+    return value;
+  }
+  const totalBytes = Buffer.byteLength(value, "utf8");
+  const worstCaseNoticeBytes = Buffer.byteLength(toolOutputTruncationNotice(totalBytes), "utf8");
+  const contentBudget = Math.max(0, maxBytes - worstCaseNoticeBytes);
+  const headBudget = Math.floor(contentBudget / 2);
+  const tailBudget = contentBudget - headBudget;
+  const head = utf8Prefix(value, headBudget);
+  const tail = utf8Suffix(value, tailBudget);
+  const keptBytes = Buffer.byteLength(head, "utf8") + Buffer.byteLength(tail, "utf8");
+  const notice = toolOutputTruncationNotice(Math.max(1, totalBytes - keptBytes));
+  return `${head}${notice}${tail}`;
+}
+
 function truncateDetail(
   value: string | undefined,
   maxBytes = MAX_DETAIL_STRING_BYTES,
@@ -353,13 +400,155 @@ function truncateDetail(
   }
   // The marker counts toward the cap, so projecting truncated text again leaves it unchanged.
   const budget = maxBytes - TRUNCATION_MARKER_BYTES;
-  // UTF-8 needs at least one byte per UTF-16 unit; encode only a potentially fitting prefix.
-  // Streaming without a flush drops only a split final sequence, not a literal U+FFFD.
-  const prefix = new TextDecoder("utf-8", { ignoreBOM: true }).decode(
-    Buffer.from(value.slice(0, budget), "utf8").subarray(0, budget),
-    { stream: true },
-  );
+  const prefix = utf8Prefix(value, budget);
   return `${prefix}${TRUNCATION_MARKER}`;
+}
+
+function collectServedImageBlocks(value: unknown): ReadonlySet<unknown> {
+  if (typeof value !== "object" || value === null) return new Set();
+  const blocks = toolOutputImageBlocks(value);
+  return blocks.length === 0 ? new Set() : new Set(blocks);
+}
+
+function measureAndCollectLargeStrings(
+  value: unknown,
+  servedImages: ReadonlySet<unknown>,
+  largeStrings: Array<number>,
+  depth: number,
+): number {
+  if (depth > MAX_TOOL_OUTPUT_WALK_DEPTH || value === null || value === undefined) return 4;
+  if (typeof value === "string") {
+    const bytes = Buffer.byteLength(value, "utf8");
+    if (bytes > 512) largeStrings.push(bytes);
+    return bytes + 2;
+  }
+  if (typeof value !== "object") return String(value).length;
+  if (servedImages.has(value)) return 0;
+  if (Array.isArray(value)) {
+    let total = 2;
+    for (const entry of value) {
+      total += measureAndCollectLargeStrings(entry, servedImages, largeStrings, depth + 1) + 1;
+    }
+    return total;
+  }
+  let total = 2;
+  const record = value as Record<string, unknown>;
+  for (const key in record) {
+    if (!Object.hasOwn(record, key)) continue;
+    total +=
+      Buffer.byteLength(key, "utf8") +
+      4 +
+      measureAndCollectLargeStrings(record[key], servedImages, largeStrings, depth + 1);
+  }
+  return total;
+}
+
+function capStringsInToolOutput(
+  value: unknown,
+  servedImages: ReadonlySet<unknown>,
+  perStringBudget: number,
+  depth: number,
+): unknown {
+  if (depth > MAX_TOOL_OUTPUT_WALK_DEPTH || value === null || value === undefined) return value;
+  if (typeof value === "string") {
+    return value.length <= perStringBudget && Buffer.byteLength(value, "utf8") <= perStringBudget
+      ? value
+      : truncateToolOutputText(value, perStringBudget);
+  }
+  if (typeof value !== "object" || servedImages.has(value)) return value;
+  if (Array.isArray(value)) {
+    let next: Array<unknown> | undefined;
+    for (let index = 0; index < value.length; index += 1) {
+      const entry = value[index];
+      const capped = capStringsInToolOutput(entry, servedImages, perStringBudget, depth + 1);
+      if (capped !== entry) {
+        next ??= value.slice();
+        next[index] = capped;
+      }
+    }
+    return next ?? value;
+  }
+  const record = value as Record<string, unknown>;
+  let next: Record<string, unknown> | undefined;
+  for (const key in record) {
+    if (!Object.hasOwn(record, key)) continue;
+    const entry = record[key];
+    const capped = capStringsInToolOutput(entry, servedImages, perStringBudget, depth + 1);
+    if (capped !== entry) {
+      next ??= { ...record };
+      next[key] = capped;
+    }
+  }
+  return next ?? record;
+}
+
+function boundDynamicToolResultForStorage(output: unknown): unknown {
+  if (output === undefined || output === null) return output;
+  if (typeof output === "string") {
+    return truncateToolOutputText(output, MAX_PERSISTED_TOOL_OUTPUT_BYTES);
+  }
+  if (typeof output !== "object") return output;
+
+  // Preserve MCP app envelopes and bound only their result payload.
+  if ("result" in output && MCP_APP_OUTPUT_KEY in output) {
+    const app = readMcpAppReference((output as Record<string, unknown>)[MCP_APP_OUTPUT_KEY]);
+    if (app !== undefined) {
+      const boundedResult = boundDynamicToolResultForStorage(
+        (output as Record<string, unknown>).result,
+      );
+      return boundedResult === (output as Record<string, unknown>).result
+        ? output
+        : { [MCP_APP_OUTPUT_KEY]: app, result: boundedResult };
+    }
+  }
+
+  const servedImages = collectServedImageBlocks(output);
+  const largeStrings: Array<number> = [];
+  const estimatedBytes = measureAndCollectLargeStrings(output, servedImages, largeStrings, 0);
+  if (estimatedBytes <= MAX_PERSISTED_TOOL_OUTPUT_BYTES) {
+    return output;
+  }
+
+  const perStringBudget =
+    largeStrings.length > 0
+      ? Math.max(1_024, Math.floor((MAX_PERSISTED_TOOL_OUTPUT_BYTES - 1_024) / largeStrings.length))
+      : MAX_PERSISTED_TOOL_OUTPUT_BYTES;
+  const stringCapped = capStringsInToolOutput(output, servedImages, perStringBudget, 0);
+  const rechecked = measureAndCollectLargeStrings(stringCapped, servedImages, [], 0);
+  if (rechecked <= MAX_PERSISTED_TOOL_OUTPUT_BYTES) {
+    return stringCapped;
+  }
+
+  // Fallback when an array/object has thousands of tiny entries with no single large string.
+  let serialized: string;
+  try {
+    serialized =
+      JSON.stringify(
+        servedImages.size === 0 ? stringCapped : omitToolOutputImageData(stringCapped),
+      ) ?? String(stringCapped);
+  } catch {
+    return "Unserializable tool output";
+  }
+  const boundedText = truncateToolOutputText(serialized, MAX_PERSISTED_TOOL_OUTPUT_BYTES);
+  if (servedImages.size === 0) {
+    return boundedText;
+  }
+  return [{ type: "text", text: boundedText }, ...servedImages];
+}
+
+/** Cap persisted command and dynamic tool outputs at 50 KiB in SQLite while preserving head + tail. */
+export function boundToolOutputForStorage(item: OrchestrationV2TurnItem): OrchestrationV2TurnItem {
+  if (item.type === "command_execution") {
+    if (item.output === undefined) return item;
+    const output = truncateToolOutputText(item.output, MAX_PERSISTED_TOOL_OUTPUT_BYTES);
+    return output === item.output ? item : { ...item, output };
+  }
+  if (item.type === "dynamic_tool") {
+    if (item.output === undefined || item.output === null) return item;
+    const output = boundDynamicToolResultForStorage(item.output);
+    return output === item.output ? item : { ...item, output };
+  }
+  return item;
 }
 
 /** Bound stored diffs to the client wire limit to avoid retaining invisible data in SQLite and heap. */

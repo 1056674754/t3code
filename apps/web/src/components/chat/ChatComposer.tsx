@@ -1,6 +1,7 @@
 import { copySnapshot } from "./copySnapshot";
 import { VoiceInputSetup } from "./VoiceInputSetup";
 import { useComposerTypingGuard } from "./useComposerTypingGuard";
+import { useComposerSessionPrewarm } from "./useComposerSessionPrewarm";
 import { insertAttachmentReferencesForDraft } from "./composerAttachmentReferences";
 import type { ComposerAttachmentInsertion } from "../composerAttachmentInsertion";
 import { DESKTOP_PASTE_AS_TEXT_EVENT } from "../../lib/desktopPasteAsText";
@@ -726,6 +727,19 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     ...pendingApprovals.map((request) => request.requestId),
     ...incomingPendingUserInputs.map((request) => request.requestId),
   ]);
+  const { onTypingChange: onSessionPrewarmTypingChange, cancel: cancelSessionPrewarm } =
+    useComposerSessionPrewarm({
+      environmentId,
+      threadId: routeKind === "draft" ? null : activeThreadId,
+      latestRunId: activeThread?.latestRun?.runId ?? null,
+      eligible:
+        canOperateThread &&
+        routeKind !== "draft" &&
+        phase !== "running" &&
+        phase !== "connecting" &&
+        !isSendBusy &&
+        environmentUnavailable === null,
+    });
   // A layout effect so the timeline never paints a held approval as answerable.
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- publishes held requests to the timeline without lifting per-keystroke typing state
   useLayoutEffect(() => {
@@ -1854,7 +1868,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       return;
     }
     onTypingGuardDraftChange();
-    if (textChanged) pendingPromptHistoryRef.current = null;
+    if (textChanged) {
+      onSessionPrewarmTypingChange(nextPrompt);
+      pendingPromptHistoryRef.current = null;
+    }
     promptRef.current = nextPrompt;
     setPrompt(nextPrompt);
     if (promptHistoryPositionRef.current?.position.recalled !== nextPrompt) {
@@ -2597,6 +2614,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     setComposerSubmissionError(submission.validationMessage);
     if (!submission.didDispatch) return false;
     onTypingGuardSend();
+    cancelSessionPrewarm();
     if (shouldBlurMobileComposerOnSubmit()) {
       blurMobileComposerAfterSend();
     }

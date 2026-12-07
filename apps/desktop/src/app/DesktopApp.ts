@@ -200,14 +200,10 @@ const restartOnFeatureFlagChange = Effect.fn("desktop.restartOnFeatureFlagChange
   );
 });
 
-const startLocalBackend = Effect.gen(function* () {
-  const state = yield* DesktopState.DesktopState;
+const prepareRendererBridge = Effect.gen(function* () {
   const environment = yield* DesktopEnvironment.DesktopEnvironment;
-  const desktopSettings = yield* DesktopAppSettings.DesktopAppSettings;
-  const desktopWindow = yield* DesktopWindow.DesktopWindow;
   yield* logBootstrapInfo("bootstrap start");
 
-  const settings = yield* desktopSettings.get;
   const electronProtocol = yield* ElectronProtocol.ElectronProtocol;
   yield* electronProtocol.registerDesktopProtocol({
     scheme: ElectronProtocol.getDesktopScheme(environment.isDevelopment),
@@ -222,6 +218,14 @@ const startLocalBackend = Effect.gen(function* () {
   yield* (yield* DesktopLegacyLocalStorage.DesktopLegacyLocalStorage).load(
     yield* (yield* DesktopAppIdentity.DesktopAppIdentity).resolveUserDataPath,
   );
+}).pipe(Effect.withSpan("desktop.prepareRendererBridge"));
+
+const startLocalBackend = Effect.gen(function* () {
+  const state = yield* DesktopState.DesktopState;
+  const environment = yield* DesktopEnvironment.DesktopEnvironment;
+  const desktopSettings = yield* DesktopAppSettings.DesktopAppSettings;
+  const desktopWindow = yield* DesktopWindow.DesktopWindow;
+  const settings = yield* desktopSettings.get;
 
   if (!settings.localEnvironmentEnabled) {
     yield* logBootstrapInfo("bootstrap skipping local environment (disabled in settings)");
@@ -343,7 +347,7 @@ const bootstrap = Effect.fn("desktop.bootstrap")(function* (backendStarted: bool
   if (!settings.localEnvironmentEnabled) {
     // The backend config refreshes the launcher when the local environment runs; an update may move the app.
     yield* DesktopCliShim.install;
-    if (!(yield* Ref.get(state.quitting))) {
+    if (environment.isDevelopment && !(yield* Ref.get(state.quitting))) {
       yield* desktopWindow.createMainIfBackendReady;
     }
     // `t3 <dir>` still reaches the renderer, which opens it on this machine's connected service.
@@ -351,15 +355,6 @@ const bootstrap = Effect.fn("desktop.bootstrap")(function* (backendStarted: bool
     return;
   }
 
-  const primaryBackend = yield* (yield* DesktopBackendPool.DesktopBackendPool).primary;
-  const config = yield* primaryBackend.currentConfig;
-  if (
-    !environment.isDevelopment &&
-    Option.isSome(config) &&
-    Option.isNone(config.value.preflightFailure)
-  ) {
-    yield* desktopWindow.ensureMain;
-  }
   yield* startAppActivation;
   yield* Effect.forkScoped((yield* DesktopWslBackend.DesktopWslBackend).reconcile);
 });
@@ -367,6 +362,8 @@ const bootstrap = Effect.fn("desktop.bootstrap")(function* (backendStarted: bool
 const startup = Effect.gen(function* () {
   const appIdentity = yield* DesktopAppIdentity.DesktopAppIdentity;
   const applicationMenu = yield* DesktopApplicationMenu.DesktopApplicationMenu;
+  const desktopWindow = yield* DesktopWindow.DesktopWindow;
+  const state = yield* DesktopState.DesktopState;
   const electronApp = yield* ElectronApp.ElectronApp;
   const lifecycle = yield* DesktopLifecycle.DesktopLifecycle;
   const linuxUrlHandler = yield* DesktopLinuxUrlHandler.DesktopLinuxUrlHandler;
@@ -438,13 +435,33 @@ const startup = Effect.gen(function* () {
   yield* updates.configure;
   yield* DesktopRemoteUpdates.listen;
   yield* DesktopStartupRecovery.listen;
+  yield* prepareRendererBridge.pipe(
+    Effect.catchCause((cause) => fatalStartupCause("bootstrap", cause)),
+  );
+  // Open the main shell before awaiting backend startup or background services so first paint is never blocked.
+  if (!environment.isDevelopment && !(yield* Ref.get(state.quitting))) {
+    yield* desktopWindow.ensureMain.pipe(
+      Effect.catchCause((cause) => fatalStartupCause("window", cause)),
+    );
+  }
+  // Defer non-critical background services past window creation so they never delay first paint or backend boot.
+  yield* previewPasskeys.configure.pipe(
+    Effect.catchCause((cause) =>
+      logStartupError("preview passkeys configuration failed", { cause }),
+    ),
+    Effect.forkScoped,
+  );
+  yield* applicationMenu.configure.pipe(
+    Effect.catchCause((cause) =>
+      logStartupError("application menu configuration failed", { cause }),
+    ),
+    Effect.forkScoped,
+  );
+  // Portal identity is prepared pre-ready; MIME helpers must not gate the backend or window.
+  yield* linuxUrlHandler.register.pipe(Effect.forkScoped);
   const backendStarted = yield* startLocalBackend.pipe(
     Effect.catchCause((cause) => fatalStartupCause("bootstrap", cause)),
   );
-  yield* previewPasskeys.configure;
-  yield* applicationMenu.configure;
-  // Portal identity is prepared pre-ready; MIME helpers must not gate the backend or window.
-  yield* linuxUrlHandler.register.pipe(Effect.forkScoped);
   yield* bootstrap(backendStarted).pipe(
     Effect.catchCause((cause) => fatalStartupCause("bootstrap", cause)),
   );

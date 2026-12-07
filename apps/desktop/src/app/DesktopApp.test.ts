@@ -314,11 +314,9 @@ it.effect.each([false])(
       yield* Deferred.await(windowStarted);
       yield* Deferred.succeed(releaseSnapShot, undefined);
       yield* Deferred.await(tokenRequested);
-      // The backend spawns before menus, and its token is minted without waiting for the renderer.
-      assert.deepEqual(
-        events.filter((event) => event !== "token"),
-        ["identity", "ready", "identity", "backend", "menu", "window"],
-      );
+      // The main window opens before backend startup and background menu configuration; the token is minted after backend start.
+      assert.deepEqual(events.slice(0, 4), ["identity", "ready", "identity", "window"]);
+      assert.isAbove(events.indexOf("backend"), events.indexOf("window"));
       assert.isAbove(events.indexOf("token"), events.indexOf("backend"));
       assert.isFalse(yield* Deferred.isDone(registrationStopped));
       const shutdown = yield* DesktopShutdown.DesktopShutdown;
