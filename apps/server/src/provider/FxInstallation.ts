@@ -620,20 +620,26 @@ const makeFxInstallation = Effect.fn("makeFxInstallation")(function* (
       let selectedCandidate: (typeof candidates)[number] | null = null;
       let expectedChecksum: string | null = null;
       let response: HttpClientResponse.HttpClientResponse | null = null;
+      let timedOut = false;
       for (const candidate of candidates) {
         const candidateChecksum = checksums.get(candidate.fileName)?.trim().toLowerCase() ?? "";
         if (!SHA256_PATTERN.test(candidateChecksum)) continue;
-        const fetched = yield* http
-          .execute(HttpClientRequest.get(candidate.url))
-          .pipe(
-            Effect.flatMap(HttpClientResponse.filterStatusOk),
-            Effect.timeout(DOWNLOAD_HEADER_TIMEOUT),
-            Effect.option,
-          );
-        if (Option.isSome(fetched)) {
+        const fetched = yield* http.execute(HttpClientRequest.get(candidate.url)).pipe(
+          Effect.flatMap(HttpClientResponse.filterStatusOk),
+          Effect.timeoutOrElse({
+            duration: DOWNLOAD_HEADER_TIMEOUT,
+            orElse: () =>
+              Effect.sync(() => {
+                timedOut = true;
+                return null;
+              }),
+          }),
+          Effect.orElseSucceed(() => null),
+        );
+        if (fetched !== null) {
           selectedCandidate = candidate;
           expectedChecksum = candidateChecksum;
-          response = fetched.value;
+          response = fetched;
           break;
         }
       }
@@ -641,7 +647,9 @@ const makeFxInstallation = Effect.fn("makeFxInstallation")(function* (
       if (selectedCandidate === null || expectedChecksum === null || response === null) {
         return yield* installationError(
           "download",
-          `Could not find a SHA-256 verified fx v${version} release for ${target} on releases.fx.sh.`,
+          timedOut
+            ? `Timed out starting the fx v${version} download.`
+            : `Could not find a SHA-256 verified fx v${version} release for ${target} on releases.fx.sh.`,
         );
       }
 

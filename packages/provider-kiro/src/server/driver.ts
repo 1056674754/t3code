@@ -34,6 +34,25 @@ import {
 
 const DRIVER_KIND = ProviderDriverKind.make("kiro");
 const decodeKiroSettings = Schema.decodeSync(KiroSettings);
+const KIRO_STORE_ENV_KEYS = [
+  "HOME",
+  "USERPROFILE",
+  "XDG_DATA_HOME",
+  "XDG_CONFIG_HOME",
+  "LOCALAPPDATA",
+  "APPDATA",
+] as const;
+
+function readEnvValue(
+  env: NodeJS.ProcessEnv,
+  name: string,
+  platform: NodeJS.Platform,
+): string | undefined {
+  if (platform !== "win32") return env[name]?.trim() || undefined;
+  const upper = name.toUpperCase();
+  const entry = Object.entries(env).findLast(([key]) => key.toUpperCase() === upper);
+  return entry?.[1]?.trim() || undefined;
+}
 // Kiro updates itself in the background (`kiro-cli update` reports only), so
 // T3 offers no one-click update.
 const MAINTENANCE = makeManualOnlyProviderMaintenanceCapabilities({
@@ -86,21 +105,15 @@ export const KiroDriver: ProviderDriver<KiroSettings, KiroDriverEnv> = {
     const host = yield* ProviderHost.ProviderHost;
     const credentials = yield* host.credentials("kiro", instanceId);
     let storedCredentials = yield* loadStoredKiroCredentials(credentials);
+    const platform = yield* HostProcess.Platform;
+    const homeDirectory = yield* HostProcess.HomeDirectory;
     const readCurrentProcessEnv: Effect.Effect<NodeJS.ProcessEnv> = Effect.gen(function* () {
-      const platform = yield* HostProcess.Platform;
+      const currentPlatform = yield* HostProcess.Platform;
       const hostEnv = yield* HostProcess.Environment;
-      const sanitizedHostEnv: NodeJS.ProcessEnv = { ...hostEnv };
-      if (platform === "win32") {
-        for (const key of Object.keys(sanitizedHostEnv)) {
-          if (key.toUpperCase() === "KIRO_API_KEY") delete sanitizedHostEnv[key];
-        }
-      } else {
-        delete sanitizedHostEnv.KIRO_API_KEY;
-      }
-      const merged = yield* mergeProviderInstanceEnvironment(environment, sanitizedHostEnv);
+      const merged = yield* mergeProviderInstanceEnvironment(environment, { ...hostEnv });
       const next: NodeJS.ProcessEnv = { ...merged };
       if (storedCredentials?.kiroApiKey) {
-        if (platform === "win32") {
+        if (currentPlatform === "win32") {
           for (const key of Object.keys(next)) {
             if (key.toUpperCase() === "KIRO_API_KEY") delete next[key];
           }
@@ -109,6 +122,24 @@ export const KiroDriver: ProviderDriver<KiroSettings, KiroDriverEnv> = {
       }
       return next;
     });
+    const storeProcessEnv = yield* mergeProviderInstanceEnvironment(environment, {
+      ...(yield* HostProcess.Environment),
+    });
+    const credentialBinding = {
+      owner: "provider" as const,
+      key: `kiro:cli:${KIRO_STORE_ENV_KEYS.map((key) => {
+        const value = readEnvValue(storeProcessEnv, key, platform);
+        const resolved =
+          value ??
+          ((platform === "win32" && key === "USERPROFILE") ||
+          (platform !== "win32" && key === "HOME")
+            ? homeDirectory
+            : null);
+        if (resolved === null) return "-";
+        const normalized = platform === "win32" ? resolved.toLowerCase() : resolved;
+        return `=${encodeURIComponent(normalized)}`;
+      }).join("&")}`,
+    };
     const continuationIdentity = defaultProviderContinuationIdentity({
       driverKind: DRIVER_KIND,
       instanceId,
@@ -126,7 +157,7 @@ export const KiroDriver: ProviderDriver<KiroSettings, KiroDriverEnv> = {
     const effectiveConfig = {
       ...config,
       enabled,
-      binaryPath: expandHomePath(config.binaryPath, yield* HostProcess.HomeDirectory),
+      binaryPath: expandHomePath(config.binaryPath, homeDirectory),
     } satisfies KiroSettings;
     const snapshotSettings = yield* makeProviderSnapshotSettingsSource(effectiveConfig);
     const snapshot = yield* makeManagedServerProvider<ProviderSnapshotSettings<KiroSettings>>({
@@ -186,12 +217,14 @@ export const KiroDriver: ProviderDriver<KiroSettings, KiroDriverEnv> = {
       binaryPath: effectiveConfig.binaryPath,
       readProcessEnv: readCurrentProcessEnv,
       credentials,
+      credentialBinding,
       onCredentialsChanged: (stored) =>
         Effect.sync(() => {
           storedCredentials = stored;
         }),
       onAuthenticated: refreshAfterAuthChange,
       onSignedOut: refreshAfterAuthChange,
+      onInvalidate: refreshAfterAuthChange,
     });
 
     return {

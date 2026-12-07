@@ -462,8 +462,12 @@ const makeClaudeInstallation = Effect.fn("makeClaudeInstallation")(function* (
     Effect.orElseSucceed(() => null),
   );
 
+  let localProbeGeneration = 0;
+
   const applyLocalProbe = Effect.fn("ClaudeInstallation.applyLocalProbe")(function* () {
+    const probeGen = ++localProbeGeneration;
     const local = yield* resolveLocal();
+    if (probeGen !== localProbeGeneration) return;
     if (local !== null) {
       discoveredVersions.add(local.version);
       yield* SubscriptionRef.update(state, (current): ProviderInstallState => {
@@ -495,6 +499,7 @@ const makeClaudeInstallation = Effect.fn("makeClaudeInstallation")(function* (
   });
 
   const refreshLocal = Effect.fn("ClaudeInstallation.refreshLocal")(function* () {
+    localProbeGeneration++;
     localProbeCache.clear();
     (yield* CommandResolutionCache).clear();
     yield* applyLocalProbe();
@@ -590,6 +595,7 @@ const makeClaudeInstallation = Effect.fn("makeClaudeInstallation")(function* (
           });
           yield* renameWithRetry(pointer, activePath);
           yield* pruneInactiveReleasesUnlocked.pipe(Effect.ignore);
+          localProbeGeneration++;
           discoveredVersions.add(version);
           yield* SubscriptionRef.update(state, (current): ProviderInstallState => ({
             ...current,
@@ -921,6 +927,7 @@ const makeClaudeInstallation = Effect.fn("makeClaudeInstallation")(function* (
             }
           }
           yield* fs.remove(managedDirectory, { recursive: true, force: true });
+          localProbeGeneration++;
           localProbeCache.clear();
           yield* SubscriptionRef.update(state, (current): ProviderInstallState => ({
             ...current,

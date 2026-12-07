@@ -514,6 +514,41 @@ describe("provider installation routing", () => {
         assert.deepEqual(harness.calls, Array.from(expected));
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
+
+  it.effect(
+    "refuses a pinned Claude install while a vendor install is active without mutating owner",
+    () =>
+      Effect.gen(function* () {
+        const claudeDriver = ProviderDriverKind.make("claudeAgent");
+        const id = ProviderInstanceId.make("claudeAgent");
+        const harness = yield* makeHarness({
+          instance: instance(claudeDriver, id),
+          vendorState: {
+            operationId: "vendor-active",
+            phase: "downloading",
+          },
+          settings: {
+            managedHarnessVersions: { [claudeDriver]: "2.1.0" },
+          },
+          claude: {
+            state: {
+              phase: "idle",
+              installedVersion: null,
+            },
+          },
+        });
+        const pinnedError = yield* Effect.flip(harness.router.start({ instanceId: id }));
+        assert.include(pinnedError.detail, "already in progress");
+        const explicitError = yield* Effect.flip(
+          harness.router.start({ instanceId: id, version: "2.1.0" }),
+        );
+        assert.include(explicitError.detail, "already in progress");
+        assert.deepEqual(harness.calls, []);
+        const current = yield* harness.router.checkForUpdates({ instanceId: id });
+        assert.strictEqual(current.operationId, "vendor-active");
+        assert.strictEqual(current.phase, "downloading");
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
 });
 
 function makeProcessHandle(output: { readonly stdout?: string; readonly code: number }) {

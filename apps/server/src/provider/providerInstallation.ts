@@ -52,8 +52,6 @@ const hasBinaryPath = Schema.is(Schema.Struct({ binaryPath: Schema.String }));
 const decodeCodexSettings = Schema.decodeUnknownEffect(CodexSettings);
 const decodeAntigravitySettings = Schema.decodeUnknownEffect(AntigravitySettings);
 const decodeClaudeSettings = Schema.decodeUnknownEffect(ClaudeSettings);
-const isTerminal = (state: ProviderInstallState) =>
-  state.phase === "succeeded" || state.phase === "failed" || state.phase === "cancelled";
 const isActivePhase = (phase: ProviderInstallState["phase"]) =>
   phase === "downloading" || phase === "extracting" || phase === "verifying";
 
@@ -364,15 +362,24 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
     return {
       ...managed,
       start: (options) =>
-        options?.version
-          ? startManaged(options)
-          : Effect.all([vendorInstallation.state("claudeAgent"), installer.state]).pipe(
-              Effect.flatMap(([vendor, runtime]) => {
-                if (vendor.phase !== "idle" && !isTerminal(vendor)) return vendorStart;
-                if (runtime.canRemove || runtime.source === "local") return startManaged();
-                return vendorStart;
-              }),
-            ),
+        Effect.all([vendorInstallation.state("claudeAgent"), installer.state]).pipe(
+          Effect.flatMap(([vendor, runtime]) => {
+            if (isActivePhase(vendor.phase)) {
+              return options?.version
+                ? Effect.fail({
+                    operation: "start",
+                    detail:
+                      "Another Claude Code installation is already in progress. Finish or cancel it before installing a specific version.",
+                  })
+                : vendorStart;
+            }
+            if (options?.version) return startManaged(options);
+            if (isActivePhase(runtime.phase) || runtime.canRemove || runtime.source === "local") {
+              return startManaged();
+            }
+            return vendorStart;
+          }),
+        ),
       cancel: (operationId) =>
         vendorInstallation.cancel("claudeAgent", operationId).pipe(
           Effect.catchTags({
@@ -441,20 +448,25 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
       ...managed,
       // A running vendor install owns the work, even after its fallback made a managed runtime.
       start: (options) =>
-        options?.version
-          ? startManaged(options)
-          : Effect.all([vendorInstallation.state("antigravity"), antigravityInstaller.state]).pipe(
-              Effect.flatMap(([vendor, runtime]) => {
-                if (vendor.phase !== "idle" && !isTerminal(vendor)) return vendorStart;
-                if (runtime.canRemove) return startManaged();
-                return compatiblePath.pipe(
-                  Effect.orElseSucceed(() => null),
-                  Effect.flatMap((executable) =>
-                    executable === null ? vendorStart : startManaged(),
-                  ),
-                );
-              }),
-            ),
+        Effect.all([vendorInstallation.state("antigravity"), antigravityInstaller.state]).pipe(
+          Effect.flatMap(([vendor, runtime]) => {
+            if (isActivePhase(vendor.phase)) {
+              return options?.version
+                ? Effect.fail({
+                    operation: "start",
+                    detail:
+                      "Another Antigravity installation is already in progress. Finish or cancel it before installing a specific version.",
+                  })
+                : vendorStart;
+            }
+            if (options?.version) return startManaged(options);
+            if (isActivePhase(runtime.phase) || runtime.canRemove) return startManaged();
+            return compatiblePath.pipe(
+              Effect.orElseSucceed(() => null),
+              Effect.flatMap((executable) => (executable === null ? vendorStart : startManaged())),
+            );
+          }),
+        ),
       // The vendor service refuses only ids it does not own (running or current).
       cancel: (operationId) =>
         vendorInstallation.cancel("antigravity", operationId).pipe(

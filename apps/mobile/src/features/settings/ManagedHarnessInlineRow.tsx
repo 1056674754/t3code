@@ -97,7 +97,10 @@ export function ManagedHarnessInlineRow({
     driver !== "antigravity" &&
     !installation.canRemove &&
     installation.source !== "managed";
-  const installedVersion = installation?.installedVersion ?? provider.version ?? null;
+  const installedVersion =
+    isVendorOnlyRoute && !provider.installed
+      ? null
+      : (installation?.installedVersion ?? provider.version ?? null);
   const latestVersion = installation?.latestVersion ?? null;
   const effectivePin = supportsVersionPinning ? pinnedVersion : null;
   const updateAvailable =

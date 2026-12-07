@@ -472,7 +472,10 @@ function ManagedHarnessInlineSection(props: {
     installation?.phase === "downloading" ||
     installation?.phase === "extracting" ||
     installation?.phase === "verifying";
-  const installedVersion = installation?.installedVersion ?? provider.version ?? null;
+  const installedVersion =
+    isVendorOnlyRoute && !provider.installed
+      ? null
+      : (installation?.installedVersion ?? provider.version ?? null);
   const latestVersion = installation?.latestVersion ?? null;
   const effectivePin = supportsVersionPinning ? pinnedVersion : null;
   const updateAvailable =

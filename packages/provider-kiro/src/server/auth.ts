@@ -88,9 +88,11 @@ export interface KiroAuthOptions {
   readonly binaryPath: string;
   readonly readProcessEnv: Effect.Effect<NodeJS.ProcessEnv>;
   readonly credentials: ProviderCredentials;
+  readonly credentialBinding?: NonNullable<ProviderAuthController["credentialBinding"]>;
   readonly onCredentialsChanged: (stored: StoredKiroCredentials | null) => Effect.Effect<void>;
   readonly onAuthenticated: Effect.Effect<void>;
   readonly onSignedOut: Effect.Effect<void>;
+  readonly onInvalidate?: Effect.Effect<void>;
 }
 
 export interface KiroAuth {
@@ -288,17 +290,28 @@ export const makeKiroAuth = Effect.fn("makeKiroAuth")(function* (options: KiroAu
       );
     }
 
-    yield* lock.withPermits(1)(
+    const stillActive = yield* lock.withPermits(1)(
       Effect.gen(function* () {
-        if (activeFlow !== flow) return;
+        if (activeFlow !== flow) return false;
         yield* publish(flow.ownerSessionId, {
           ...baseState,
           phase: "verifying",
           flowId: flow.id,
           message: "Verifying Kiro sign-in.",
         });
+        return true;
       }),
     );
+    if (!stillActive) return;
+    yield* options.credentials.remove.pipe(
+      Effect.mapError(() =>
+        setupError(
+          "start",
+          "Could not clear saved Kiro API key credentials after sign-in. Try again.",
+        ),
+      ),
+    );
+    yield* options.onCredentialsChanged(null);
     yield* options.onAuthenticated;
     yield* lock.withPermits(1)(
       Effect.gen(function* () {
@@ -436,110 +449,125 @@ export const makeKiroAuth = Effect.fn("makeKiroAuth")(function* (options: KiroAu
 
   const respond: NonNullable<ProviderAuthController["respond"]> = Effect.fn("KiroAuth.respond")(
     function* (ownerSessionId, input) {
-      const result = yield* lock.withPermits(1)(
+      return yield* Effect.uninterruptibleMask((restore) =>
         Effect.gen(function* () {
-          const flow = activeFlow;
-          if (!flow || flow.id !== input.flowId || flow.ownerSessionId !== ownerSessionId) {
-            return yield* setupError(
-              "respond",
-              "This Kiro sign-in flow is no longer active. Start sign-in again.",
-            );
-          }
-          const now = yield* Clock.currentTimeMillis;
-          if (now >= flow.expiresAtMillis) {
-            const expiredFiber = flow.fiber;
-            activeFlow = undefined;
-            operation = "idle";
-            yield* publish(ownerSessionId, {
-              ...baseState,
-              phase: "failed",
-              credentialOwner: "t3",
-              message: "Kiro API key sign-in timed out. Start sign-in again.",
-            });
-            return { _tag: "expired" as const, fiber: expiredFiber };
-          }
-          if (input.interactionId !== flow.interactionId) {
-            return yield* setupError(
-              "respond",
-              "This sign-in prompt is no longer current. Start sign-in again.",
-            );
-          }
-          if (input.response.type !== "credentials") {
-            return yield* setupError("respond", "Unexpected response for this Kiro sign-in step.");
-          }
-          const apiKey = input.response.values[KIRO_API_KEY_FIELD]?.trim() ?? "";
-          if (!apiKey) {
-            return yield* setupError("respond", "Provide a non-empty KIRO_API_KEY.");
-          }
-          const stored: StoredKiroCredentials = { kiroApiKey: apiKey };
-          yield* publish(ownerSessionId, {
-            ...baseState,
-            phase: "verifying",
-            flowId: flow.id,
-            credentialOwner: "t3",
-            message: "Saving Kiro API key and verifying account.",
-          });
-          if (flow.stopSessions !== undefined) {
-            yield* flow.stopSessions.pipe(
-              Effect.tapError((error) =>
-                publish(ownerSessionId, makeApiKeyWaitingState(flow, error.detail)),
-              ),
-              Effect.onInterrupt(() => publish(ownerSessionId, makeApiKeyWaitingState(flow))),
-            );
-          }
-          yield* options.credentials
-            .set(new TextEncoder().encode(encodeStoredCredentials(stored)))
-            .pipe(
-              Effect.mapError(() =>
-                setupError("respond", "Could not save Kiro credentials securely."),
-              ),
-              Effect.tapError(() =>
-                publish(
-                  ownerSessionId,
-                  makeApiKeyWaitingState(
-                    flow,
-                    "Could not save Kiro credentials securely. Try again.",
+          const result = yield* lock.withPermits(1)(
+            Effect.gen(function* () {
+              const flow = activeFlow;
+              if (!flow || flow.id !== input.flowId || flow.ownerSessionId !== ownerSessionId) {
+                return yield* setupError(
+                  "respond",
+                  "This Kiro sign-in flow is no longer active. Start sign-in again.",
+                );
+              }
+              const now = yield* Clock.currentTimeMillis;
+              if (now >= flow.expiresAtMillis) {
+                const expiredFiber = flow.fiber;
+                activeFlow = undefined;
+                operation = "idle";
+                yield* publish(ownerSessionId, {
+                  ...baseState,
+                  phase: "failed",
+                  credentialOwner: "t3",
+                  message: "Kiro API key sign-in timed out. Start sign-in again.",
+                });
+                return { _tag: "expired" as const, fiber: expiredFiber };
+              }
+              if (input.interactionId !== flow.interactionId) {
+                return yield* setupError(
+                  "respond",
+                  "This sign-in prompt is no longer current. Start sign-in again.",
+                );
+              }
+              if (input.response.type !== "credentials") {
+                return yield* setupError(
+                  "respond",
+                  "Unexpected response for this Kiro sign-in step.",
+                );
+              }
+              const apiKey = input.response.values[KIRO_API_KEY_FIELD]?.trim() ?? "";
+              if (!apiKey) {
+                return yield* setupError("respond", "Provide a non-empty KIRO_API_KEY.");
+              }
+              const stored: StoredKiroCredentials = { kiroApiKey: apiKey };
+              yield* publish(ownerSessionId, {
+                ...baseState,
+                phase: "verifying",
+                flowId: flow.id,
+                credentialOwner: "t3",
+                message: "Saving Kiro API key and verifying account.",
+              });
+              if (flow.stopSessions !== undefined) {
+                yield* restore(flow.stopSessions).pipe(
+                  Effect.tapError((error) =>
+                    publish(ownerSessionId, makeApiKeyWaitingState(flow, error.detail)),
+                  ),
+                  Effect.onInterrupt(() => publish(ownerSessionId, makeApiKeyWaitingState(flow))),
+                );
+              }
+              yield* restore(
+                options.credentials.set(new TextEncoder().encode(encodeStoredCredentials(stored))),
+              ).pipe(
+                Effect.mapError(() =>
+                  setupError("respond", "Could not save Kiro credentials securely."),
+                ),
+                Effect.tapError(() =>
+                  publish(
+                    ownerSessionId,
+                    makeApiKeyWaitingState(
+                      flow,
+                      "Could not save Kiro credentials securely. Try again.",
+                    ),
                   ),
                 ),
-              ),
-              Effect.onInterrupt(() => publish(ownerSessionId, makeApiKeyWaitingState(flow))),
+                Effect.onInterrupt(() => publish(ownerSessionId, makeApiKeyWaitingState(flow))),
+              );
+              yield* options.onCredentialsChanged(stored);
+              const completedFiber = flow.fiber;
+              activeFlow = undefined;
+              operation = "idle";
+              return { _tag: "saved" as const, fiber: completedFiber, flowId: flow.id };
+            }),
+          );
+          if (result._tag === "expired") {
+            if (result.fiber) {
+              yield* restore(Fiber.interrupt(result.fiber));
+            }
+            return yield* setupError(
+              "respond",
+              "This Kiro sign-in flow expired. Start sign-in again.",
             );
-          yield* options.onCredentialsChanged(stored);
-          const completedFiber = flow.fiber;
-          activeFlow = undefined;
-          operation = "idle";
-          return { _tag: "saved" as const, fiber: completedFiber, flowId: flow.id };
+          }
+          const doneState: ProviderAuthState = {
+            ...baseState,
+            phase: "succeeded",
+            credentialOwner: "t3",
+            message: "Kiro API key saved.",
+          };
+          yield* Effect.gen(function* () {
+            if (result.fiber) {
+              yield* restore(Fiber.interrupt(result.fiber));
+            }
+            yield* restore(options.onAuthenticated);
+          }).pipe(
+            Effect.ensuring(
+              lock.withPermits(1)(
+                Effect.gen(function* () {
+                  const current = yield* SubscriptionRef.get(snapshot);
+                  if (
+                    operation === "idle" &&
+                    current.state.phase === "verifying" &&
+                    current.state.flowId === result.flowId
+                  ) {
+                    yield* publish(ownerSessionId, doneState);
+                  }
+                }),
+              ),
+            ),
+          );
+          return doneState;
         }),
       );
-      if (result.fiber) {
-        yield* Fiber.interrupt(result.fiber);
-      }
-      if (result._tag === "expired") {
-        return yield* setupError("respond", "This Kiro sign-in flow expired. Start sign-in again.");
-      }
-      const doneState: ProviderAuthState = {
-        ...baseState,
-        phase: "succeeded",
-        credentialOwner: "t3",
-        message: "Kiro API key saved.",
-      };
-      yield* options.onAuthenticated.pipe(
-        Effect.ensuring(
-          lock.withPermits(1)(
-            Effect.gen(function* () {
-              const current = yield* SubscriptionRef.get(snapshot);
-              if (
-                operation === "idle" &&
-                current.state.phase === "verifying" &&
-                current.state.flowId === result.flowId
-              ) {
-                yield* publish(ownerSessionId, doneState);
-              }
-            }),
-          ),
-        ),
-      );
-      return doneState;
     },
   );
 
@@ -697,8 +725,9 @@ export const makeKiroAuth = Effect.fn("makeKiroAuth")(function* (options: KiroAu
   return {
     loadStoredCredentials,
     controller: {
-      credentialBinding: options.credentials.binding,
+      credentialBinding: options.credentialBinding ?? options.credentials.binding,
       isChangingCredentials: Effect.sync(() => operation !== "idle"),
+      ...(options.onInvalidate ? { invalidate: options.onInvalidate } : {}),
       start,
       respond,
       complete,

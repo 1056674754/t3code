@@ -187,13 +187,24 @@ export class CodexInstallation extends Context.Service<
         baseDir: config.baseDir,
         ...(Option.isSome(serverSettings)
           ? {
-              readHarnessPolicy: serverSettings.value.getSettings.pipe(
-                Effect.map((settings) => ({
-                  autoUpdateManagedHarnesses: settings.autoUpdateManagedHarnesses,
+              readHarnessPolicy: Effect.gen(function* () {
+                const settings = yield* serverSettings.value.getSettings;
+                const unreadable = yield* (
+                  serverSettings.value.getUnreadableManagedHarnessVersions ??
+                  Effect.succeed({
+                    all: false,
+                    drivers: new Set<ProviderDriverKind>(),
+                  })
+                );
+                const hasUnreadablePin = unreadable.all || unreadable.drivers.has(DRIVER);
+                return {
+                  autoUpdateManagedHarnesses:
+                    settings.autoUpdateManagedHarnesses && !hasUnreadablePin,
                   pinnedVersion: settings.managedHarnessVersions[DRIVER] ?? null,
-                })),
+                };
+              }).pipe(
                 Effect.orElseSucceed(() => ({
-                  autoUpdateManagedHarnesses: true,
+                  autoUpdateManagedHarnesses: false,
                   pinnedVersion: null,
                 })),
               ),
@@ -206,10 +217,13 @@ export class CodexInstallation extends Context.Service<
 export interface CodexInstallationOptions {
   readonly baseDir: string;
   readonly releaseAsset?: CodexReleaseAsset | null;
-  readonly readHarnessPolicy?: Effect.Effect<{
-    readonly autoUpdateManagedHarnesses: boolean;
-    readonly pinnedVersion: string | null;
-  }>;
+  readonly readHarnessPolicy?: Effect.Effect<
+    {
+      readonly autoUpdateManagedHarnesses: boolean;
+      readonly pinnedVersion: string | null;
+    },
+    CodexInstallationError
+  >;
   readonly validate?: (
     executable: CodexExecutable,
     expectedVersion: string,
@@ -1160,7 +1174,7 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
     );
     const harnessPolicy = options.readHarnessPolicy
       ? yield* options.readHarnessPolicy.pipe(
-          Effect.orElseSucceed(() => ({ autoUpdateManagedHarnesses: true, pinnedVersion: null })),
+          Effect.orElseSucceed(() => ({ autoUpdateManagedHarnesses: false, pinnedVersion: null })),
         )
       : { autoUpdateManagedHarnesses: true, pinnedVersion: null };
     // A supported older runtime still resolves, so a raised pin needs its own update unless disabled or pinned.

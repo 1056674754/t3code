@@ -1,15 +1,30 @@
 import { assert, describe, it } from "@effect/vitest";
-import { ProviderInstanceId, ProviderSetupError } from "@t3tools/contracts";
+import {
+  DEFAULT_SERVER_SETTINGS,
+  ProviderInstanceId,
+  ProviderSetupError,
+} from "@t3tools/contracts";
+import { noCompatibilityPolicy } from "@t3tools/provider-core/server/compatibility";
 import { ProviderCredentialError } from "@t3tools/provider-core/server/errors";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
+import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import type { ProviderCredentials } from "@t3tools/provider-core/server/ProviderHost";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { makeKiroAuth } from "./auth.ts";
+import { KiroDriver } from "./driver.ts";
 import { kiroAuthFromWhoami } from "./status.ts";
 
 const encoder = new TextEncoder();
@@ -35,19 +50,25 @@ function makeCliHandle(output: {
   });
 }
 
-function makeMemoryCredentials(options: { readonly failRemove?: boolean } = {}): {
+function makeMemoryCredentials(
+  options: {
+    readonly failRemove?: boolean;
+    readonly initial?: Uint8Array;
+    readonly bindingKey?: string;
+  } = {},
+): {
   readonly credentials: ProviderCredentials;
   readonly writes: Array<Uint8Array>;
   readonly removes: () => number;
 } {
-  let stored: Uint8Array | undefined;
+  let stored: Uint8Array | undefined = options.initial;
   let removeCount = 0;
   const writes: Array<Uint8Array> = [];
   return {
     writes,
     removes: () => removeCount,
     credentials: {
-      binding: { owner: "t3", key: "kiro:test" },
+      binding: { owner: "t3", key: options.bindingKey ?? "kiro:test" },
       get: Effect.sync(() => Option.fromNullishOr(stored)),
       set: (value) =>
         Effect.sync(() => {
@@ -62,6 +83,60 @@ function makeMemoryCredentials(options: { readonly failRemove?: boolean } = {}):
           }),
     },
   };
+}
+
+function makeKiroDriverLayer(input: {
+  readonly spawner: ChildProcessSpawner.ChildProcessSpawner["Service"];
+  readonly credentialsByInstance?: ReadonlyMap<string, ProviderCredentials>;
+}) {
+  const stores = new Map<string, ProviderCredentials>(input.credentialsByInstance);
+  const host: ProviderHost.ProviderHost["Service"] = {
+    paths: {
+      cwd: "/tmp/kiro-test",
+      baseDir: "/tmp/kiro-test",
+      stateDir: "/tmp/kiro-test/state",
+      providerStatusCacheDir: "/tmp/kiro-test/cache",
+      attachmentsDir: "/tmp/kiro-test/attachments",
+    },
+    settings: {
+      get: Effect.succeed({
+        ...DEFAULT_SERVER_SETTINGS,
+        enableProviderUpdateChecks: false,
+      }),
+      withSnapshot: (use) =>
+        use({
+          ...DEFAULT_SERVER_SETTINGS,
+          enableProviderUpdateChecks: false,
+        }),
+      changes: Stream.empty,
+      subscribe: Effect.succeed(Stream.empty),
+    },
+    shouldRunBackgroundWork: () => Effect.succeed(false),
+    awaitServerReady: Effect.never,
+    resolveAttachmentPath: () => null,
+    credentials: (_namespace, bindingId) =>
+      Effect.sync(() => {
+        const existing = stores.get(bindingId);
+        if (existing) return existing;
+        const created = makeMemoryCredentials({ bindingKey: `kiro:${bindingId}` }).credentials;
+        stores.set(bindingId, created);
+        return created;
+      }),
+    compatibility: noCompatibilityPolicy,
+  };
+  return Layer.mergeAll(
+    SecureRandom.layerWebCrypto,
+    FileSystem.layerNoop({}),
+    Path.layer,
+    IdAllocator.layer,
+    McpProviderSessions.layer,
+    Layer.succeed(
+      ProviderEventLoggers.ProviderEventLoggers,
+      ProviderEventLoggers.NoOpProviderEventLoggers,
+    ),
+    Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, input.spawner),
+    Layer.succeed(ProviderHost.ProviderHost, host),
+  );
 }
 
 describe("KiroDriver", () => {
@@ -86,6 +161,161 @@ describe("KiroDriver", () => {
     });
     assert.deepEqual(kiroAuthFromWhoami(undefined, {}), { status: "unknown" });
   });
+
+  it.effect(
+    "preserves inherited KIRO_API_KEY without mutating host env and isolates instance and stored keys",
+    () => {
+      const hostEnv: NodeJS.ProcessEnv = {
+        PATH: "/usr/bin",
+        HOME: "/home/alice",
+        KIRO_API_KEY: "host-inherited-key",
+      };
+      return Effect.gen(function* () {
+        const whoamiApiKeys: Array<string | undefined> = [];
+        const spawner = ChildProcessSpawner.make((command) => {
+          const args = ChildProcess.isStandardCommand(command) ? command.args.join(" ") : "";
+          if (args === "--version") {
+            return Effect.succeed(makeCliHandle({ stdout: "kiro-cli 2.27.0\n", code: 0 }));
+          }
+          if (args === "whoami --format json") {
+            const rawApiKey = ChildProcess.isStandardCommand(command)
+              ? command.options.env?.KIRO_API_KEY
+              : undefined;
+            whoamiApiKeys.push(typeof rawApiKey === "string" ? rawApiKey : undefined);
+            return Effect.succeed(
+              makeCliHandle({ stdout: '{"accountType":"ApiKey","email":null}\n', code: 0 }),
+            );
+          }
+          if (args === "chat --list-models --format json") {
+            return Effect.succeed(makeCliHandle({ stdout: '{"models":[]}\n', code: 0 }));
+          }
+          return Effect.succeed(makeCliHandle({ code: 1 }));
+        });
+        const storedId = ProviderInstanceId.make("kiro-stored");
+        const storedStore = makeMemoryCredentials({
+          bindingKey: `kiro:${storedId}`,
+          initial: encoder.encode(JSON.stringify({ kiroApiKey: "stored-instance-key" })),
+        });
+        const layer = makeKiroDriverLayer({
+          spawner,
+          credentialsByInstance: new Map([[storedId, storedStore.credentials]]),
+        });
+
+        const context = yield* Layer.build(layer);
+
+        const inheritedInstance = yield* KiroDriver.create({
+          instanceId: ProviderInstanceId.make("kiro-inherited"),
+          displayName: "Kiro Inherited",
+          environment: [],
+          enabled: true,
+          config: KiroDriver.defaultConfig(),
+        }).pipe(Effect.provide(context));
+
+        const overrideInstance = yield* KiroDriver.create({
+          instanceId: ProviderInstanceId.make("kiro-override"),
+          displayName: "Kiro Override",
+          environment: [{ name: "KIRO_API_KEY", value: "instance-override-key", sensitive: true }],
+          enabled: true,
+          config: KiroDriver.defaultConfig(),
+        }).pipe(Effect.provide(context));
+
+        const storedInstance = yield* KiroDriver.create({
+          instanceId: storedId,
+          displayName: "Kiro Stored",
+          environment: [{ name: "KIRO_API_KEY", value: "ignored-by-stored", sensitive: true }],
+          enabled: true,
+          config: KiroDriver.defaultConfig(),
+        }).pipe(Effect.provide(context));
+
+        yield* inheritedInstance.snapshot.refresh;
+        yield* overrideInstance.snapshot.refresh;
+        yield* storedInstance.snapshot.refresh;
+        yield* inheritedInstance.snapshot.refresh;
+
+        assert.deepEqual(whoamiApiKeys, [
+          "host-inherited-key",
+          "instance-override-key",
+          "stored-instance-key",
+          "host-inherited-key",
+        ]);
+        assert.strictEqual(hostEnv.KIRO_API_KEY, "host-inherited-key");
+      }).pipe(
+        Effect.scoped,
+        Effect.provideService(HostProcess.Platform, "darwin"),
+        Effect.provideService(HostProcess.HomeDirectory, "/home/alice"),
+        Effect.provideService(HostProcess.Environment, hostEnv),
+      );
+    },
+  );
+
+  it.effect(
+    "shares native CLI credentialBinding across instances with the same store env and exposes invalidate",
+    () =>
+      Effect.gen(function* () {
+        let whoamiCount = 0;
+        const spawner = ChildProcessSpawner.make((command) => {
+          const args = ChildProcess.isStandardCommand(command) ? command.args.join(" ") : "";
+          if (args === "--version") {
+            return Effect.succeed(makeCliHandle({ stdout: "kiro-cli 2.27.0\n", code: 0 }));
+          }
+          if (args === "whoami --format json") {
+            whoamiCount++;
+            return Effect.succeed(
+              makeCliHandle({
+                stdout: '{"accountType":"BuilderId","email":"dev@example.com"}\n',
+                code: 0,
+              }),
+            );
+          }
+          if (args === "chat --list-models --format json") {
+            return Effect.succeed(makeCliHandle({ stdout: '{"models":[]}\n', code: 0 }));
+          }
+          return Effect.succeed(makeCliHandle({ code: 1 }));
+        });
+        const context = yield* Layer.build(makeKiroDriverLayer({ spawner }));
+
+        const first = yield* KiroDriver.create({
+          instanceId: ProviderInstanceId.make("kiro-a"),
+          displayName: "Kiro A",
+          environment: [],
+          enabled: true,
+          config: KiroDriver.defaultConfig(),
+        }).pipe(Effect.provide(context));
+        const second = yield* KiroDriver.create({
+          instanceId: ProviderInstanceId.make("kiro-b"),
+          displayName: "Kiro B",
+          environment: [],
+          enabled: true,
+          config: KiroDriver.defaultConfig(),
+        }).pipe(Effect.provide(context));
+        const isolated = yield* KiroDriver.create({
+          instanceId: ProviderInstanceId.make("kiro-isolated"),
+          displayName: "Kiro Isolated",
+          environment: [{ name: "XDG_DATA_HOME", value: "/tmp/kiro-other", sensitive: false }],
+          enabled: true,
+          config: KiroDriver.defaultConfig(),
+        }).pipe(Effect.provide(context));
+
+        assert.strictEqual(first.auth?.credentialBinding?.owner, "provider");
+        assert.deepEqual(first.auth?.credentialBinding, second.auth?.credentialBinding);
+        assert.notStrictEqual(
+          first.auth?.credentialBinding?.key,
+          isolated.auth?.credentialBinding?.key,
+        );
+        assert.isDefined(second.auth?.invalidate);
+        assert.strictEqual(whoamiCount, 0);
+        yield* second.auth!.invalidate!;
+        assert.strictEqual(whoamiCount, 1);
+      }).pipe(
+        Effect.scoped,
+        Effect.provideService(HostProcess.Platform, "darwin"),
+        Effect.provideService(HostProcess.HomeDirectory, "/home/alice"),
+        Effect.provideService(HostProcess.Environment, {
+          PATH: "/usr/bin",
+          HOME: "/home/alice",
+        }),
+      ),
+  );
 });
 
 describe("KiroAuth", () => {
@@ -275,5 +505,164 @@ describe("KiroAuth", () => {
       Effect.provide(SecureRandom.layerWebCrypto),
       Effect.provideService(HostProcess.Platform, "darwin"),
     ),
+  );
+
+  it.effect(
+    "clears saved API key credentials before onAuthenticated when device-code login succeeds",
+    () =>
+      Effect.gen(function* () {
+        const events: Array<string> = [];
+        let capturedEnv: ChildProcess.CommandOptions["env"];
+        const spawner = ChildProcessSpawner.make((command) => {
+          if (ChildProcess.isStandardCommand(command)) {
+            capturedEnv = command.options.env;
+          }
+          return Effect.succeed(
+            makeCliHandle({
+              stdout: "Open https://auth.kiro.dev/device and enter code: ABCD-EFGH\n",
+              code: 0,
+            }),
+          );
+        });
+        const store = makeMemoryCredentials({
+          initial: encoder.encode(JSON.stringify({ kiroApiKey: "stale-api-key" })),
+        });
+        const credentials: ProviderCredentials = {
+          ...store.credentials,
+          remove: Effect.sync(() => {
+            events.push("remove");
+          }).pipe(Effect.andThen(store.credentials.remove)),
+        };
+        const auth = yield* makeKiroAuth({
+          instanceId,
+          binaryPath: "kiro-cli",
+          readProcessEnv: Effect.succeed({ PATH: "/usr/bin", KIRO_API_KEY: "stale-api-key" }),
+          credentials,
+          onCredentialsChanged: (stored) =>
+            Effect.sync(() => {
+              events.push(`onCredentialsChanged:${stored === null ? "null" : "set"}`);
+            }),
+          onAuthenticated: Effect.sync(() => {
+            events.push("onAuthenticated");
+          }),
+          onSignedOut: Effect.void,
+        }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
+
+        yield* auth.controller.start(owner, Effect.void, "kiro-device-code");
+        const terminal = yield* auth.controller.subscribe(owner).pipe(
+          Stream.filter(
+            (state) =>
+              state.phase === "succeeded" ||
+              state.phase === "failed" ||
+              state.phase === "cancelled",
+          ),
+          Stream.runHead,
+          Effect.map(Option.getOrThrow),
+        );
+
+        assert.isUndefined(capturedEnv?.KIRO_API_KEY);
+        assert.strictEqual(terminal.phase, "succeeded");
+        assert.strictEqual(store.removes(), 1);
+        assert.deepEqual(events, ["remove", "onCredentialsChanged:null", "onAuthenticated"]);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(SecureRandom.layerWebCrypto),
+        Effect.provideService(HostProcess.Platform, "darwin"),
+      ),
+  );
+
+  it.effect(
+    "fails device-code login without calling onAuthenticated if clearing stored API key fails",
+    () =>
+      Effect.gen(function* () {
+        let cleared = false;
+        let authenticated = false;
+        const spawner = ChildProcessSpawner.make(() =>
+          Effect.succeed(
+            makeCliHandle({
+              stdout: "Open https://auth.kiro.dev/device and enter code: ABCD-EFGH\n",
+              code: 0,
+            }),
+          ),
+        );
+        const store = makeMemoryCredentials({ failRemove: true });
+        const auth = yield* makeKiroAuth({
+          instanceId,
+          binaryPath: "kiro-cli",
+          readProcessEnv: Effect.succeed({ PATH: "/usr/bin" }),
+          credentials: store.credentials,
+          onCredentialsChanged: () =>
+            Effect.sync(() => {
+              cleared = true;
+            }),
+          onAuthenticated: Effect.sync(() => {
+            authenticated = true;
+          }),
+          onSignedOut: Effect.void,
+        }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
+
+        yield* auth.controller.start(owner, Effect.void, "kiro-device-code");
+        const terminal = yield* auth.controller.subscribe(owner).pipe(
+          Stream.filter(
+            (state) =>
+              state.phase === "succeeded" ||
+              state.phase === "failed" ||
+              state.phase === "cancelled",
+          ),
+          Stream.runHead,
+          Effect.map(Option.getOrThrow),
+        );
+
+        assert.strictEqual(terminal.phase, "failed");
+        assert.isFalse(cleared);
+        assert.isFalse(authenticated);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(SecureRandom.layerWebCrypto),
+        Effect.provideService(HostProcess.Platform, "darwin"),
+      ),
+  );
+
+  it.effect(
+    "publishes succeeded state even if respond is interrupted during post-lock completion",
+    () =>
+      Effect.gen(function* () {
+        const spawner = ChildProcessSpawner.make(() => Effect.succeed(makeCliHandle({ code: 0 })));
+        const store = makeMemoryCredentials();
+        const onAuthenticatedStarted = yield* Deferred.make<void>();
+        const auth = yield* makeKiroAuth({
+          instanceId,
+          binaryPath: "kiro-cli",
+          readProcessEnv: Effect.succeed({ PATH: "/usr/bin" }),
+          credentials: store.credentials,
+          onCredentialsChanged: () => Effect.void,
+          onAuthenticated: Deferred.succeed(onAuthenticatedStarted, undefined).pipe(
+            Effect.andThen(Effect.never),
+          ),
+          onSignedOut: Effect.void,
+        }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
+
+        const started = yield* auth.controller.start(owner, Effect.void, "kiro-api-key");
+        const respondFiber = yield* Effect.forkChild(
+          auth.controller.respond!(owner, {
+            instanceId,
+            flowId: started.flowId!,
+            interactionId: started.interaction!.id,
+            response: { type: "credentials", values: { KIRO_API_KEY: "saved-key" } },
+          }),
+        );
+        yield* Deferred.await(onAuthenticatedStarted);
+        yield* Fiber.interrupt(respondFiber);
+
+        const settled = yield* auth.controller
+          .subscribe(owner)
+          .pipe(Stream.runHead, Effect.map(Option.getOrThrow));
+        assert.strictEqual(settled.phase, "succeeded");
+        assert.isFalse(yield* auth.controller.isChangingCredentials!);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(SecureRandom.layerWebCrypto),
+        Effect.provideService(HostProcess.Platform, "darwin"),
+      ),
   );
 });
