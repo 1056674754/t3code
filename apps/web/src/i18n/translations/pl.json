@@ -19160,29 +19160,33 @@
   "e23483a27292247a": "T3 Code uruchomi się ponownie i zacznie znowu prowadzić serwer na tym komputerze.",
   "ad4c0dc7cb149010": "Uruchom ponownie i wyłącz",
   "6cf55bab5d92fa90": "Uruchom ponownie i włącz",
-  "1bab7ca06639129f": "Managed harness operation failed.",
-  "b71d621525ea2ed6": "Enter a valid semantic version such as 1.2.3.",
-  "1e9bcfe7c93e0a90": ["Downloading ", ["downloaded"], " MB of ", ["total"], " MB"],
-  "6fe439f0cb798520": ["Downloading ", ["downloaded"], " MB"],
-  "949bec198b3698e5": "Extracting",
-  "8455fc924871e173": "Verifying",
+  "1bab7ca06639129f": "Operacja zarządzanego środowiska uruchomieniowego nie powiodła się.",
+  "b71d621525ea2ed6": "Wprowadź poprawną wersję semantyczną, np. 1.2.3.",
+  "1e9bcfe7c93e0a90": ["Pobieranie ", ["downloaded"], " MB z ", ["total"], " MB"],
+  "6fe439f0cb798520": ["Pobieranie ", ["downloaded"], " MB"],
+  "949bec198b3698e5": "Rozpakowywanie",
+  "8455fc924871e173": "Weryfikowanie",
   "2029bda2eb50edc2": "Zaktualizuj teraz",
   "a4678daede86a9b0": "Zainstaluj ponownie",
+  "c2111c0fac353b57": ["Postęp pobierania: ", ["harness"]],
   "a5b6021220234226": [
-    "Managed installation is not registered for ",
+    "Zarządzana instalacja dla ",
     ["harness"],
-    " on this server."
+    " nie jest zarejestrowana na tym serwerze."
   ],
-  "4396dbc23a939f86": ["Pinned to v", ["version"], ". Background auto-updates are paused."],
-  "79e6eb948c71b445": ["Tracks latest release (v", ["version"], ")."],
-  "a0db17bf8f9b029a": "Tracks latest release automatically.",
-  "c2111c0fac353b57": [["harness"], " download progress"],
-  "586eed2da49d050d": ["Pin ", ["harness"], " version"],
-  "97f85a58d668eea9": "e.g. 1.2.3",
-  "c2da29b846d09f4e": [["harness"], " version policy"],
-  "3f17b5b9bb50b122": ["Pinned v", ["version"]],
-  "d98005626fd34cac": "Latest (auto-update)",
-  "c53d3a4778bb0c21": "Managed runtime",
+  "4396dbc23a939f86": [
+    "Przypięto do v",
+    ["version"],
+    ". Automatyczne aktualizacje w tle są wstrzymane."
+  ],
+  "79e6eb948c71b445": ["Śledzi najnowsze wydanie (v", ["version"], ")."],
+  "a0db17bf8f9b029a": "Automatycznie śledzi najnowsze wydanie.",
+  "586eed2da49d050d": ["Przypnij wersję ", ["harness"]],
+  "97f85a58d668eea9": "np. 1.2.3",
+  "c2da29b846d09f4e": ["Polityka wersji ", ["harness"]],
+  "3f17b5b9bb50b122": ["Przypięta v", ["version"]],
+  "d98005626fd34cac": "Najnowsza (autoaktualizacja)",
+  "c53d3a4778bb0c21": "Zarządzane środowisko uruchomieniowe",
   "f1120a2f9cb12d84": [
     "v",
     {
@@ -19190,24 +19194,24 @@
       "v": "v"
     }
   ],
-  "a9a80d7e4fb398b9": "Not installed",
+  "a9a80d7e4fb398b9": "Niezainstalowane",
   "1b6f53a3f920192f": [
-    "Update v",
+    "Aktualizacja v",
     {
       "i": 1,
       "v": "v"
     }
   ],
   "3fda1241b3e13a95": [
-    "Pinned v",
+    "Przypięta v",
     {
       "i": 1,
       "v": "v"
     }
   ],
   "9f20632581a1de90": "Przypnij",
-  "f5ff2e682d8faec7": "Latest (auto-update)",
-  "b2e10b8858882a4a": "Pin specific version…",
+  "f5ff2e682d8faec7": "Najnowsza (autoaktualizacja)",
+  "b2e10b8858882a4a": "Przypnij konkretną wersję…",
   "46d479d1b152442f": ["Zapisano ", ["server"]],
   "d4a54e392cc7b9aa": ["Dodano ", ["server"]],
   "f59c4eab59b5c8dd": "Dodaj serwer MCP",
@@ -19848,9 +19852,9 @@
   "8c1ea46356f640a8": "Zmniejsz interwał sprawdzania kondycji dostawcy",
   "a36126c542953a4f": "Interwał sprawdzania kondycji dostawcy w sekundach",
   "0992fd545f355637": "Zwiększ interwał sprawdzania kondycji dostawcy",
-  "9cafc9d261369993": "Automatically update managed CLI runtimes in the background when idle. Pinned versions stay locked.",
-  "5f04aea1960d7ad6": "Reset auto-update managed harnesses to default",
-  "d29c5f99ec877976": "Auto-update managed harnesses",
+  "9cafc9d261369993": "Automatycznie aktualizuj zarządzane środowiska uruchomieniowe CLI w tle w czasie bezczynności. Przypięte wersje pozostają zablokowane.",
+  "5f04aea1960d7ad6": "Przywróć domyślne ustawienie automatycznej aktualizacji zarządzanych środowisk",
+  "d29c5f99ec877976": "Automatycznie aktualizuj zarządzane środowiska",
   "dafdcff7a36c60ef": "Konto Grok Build",
   "5c1087e4c251fd0e": "Używa CURSOR_API_KEY. Usuń go ze środowiska tego dostawcy, aby użyć logowania przez przeglądarkę.",
   "8692642720160391": ["Przywróć domyślne ustawienia dostawcy ", ["provider"]],
@@ -19878,7 +19882,15 @@
     ["environment"],
     "? Logowanie Google i historia wątków zostaną zachowane."
   ],
+  "23f83747b27b66c5": [
+    "Usunąć pobrane środowisko uruchomieniowe ",
+    ["name"],
+    " z ",
+    ["environment"],
+    "? Logowanie i historia wątków zostaną zachowane."
+  ],
   "f4bdaf05eef27e2a": "Usuwanie środowiska uruchomieniowego",
+  "d7e47f109b65f645": "Usuń pobrane środowisko uruchomieniowe",
   "5238c68d252eb7bf": ["Instaluj i zarządzaj ", ["name"], "."],
   "eacca1311c486942": ["Pobieranie ", ["name"]],
   "0f617530b2649b5d": "Anulowanie instalacji",
@@ -19888,11 +19900,10 @@
   "60e3ffec40c4e36a": "Ponów instalację",
   "d0fc32ed0bc10add": "Zainstaluj zarządzane środowisko uruchomieniowe",
   "b262e505f1757e67": ["Zainstaluj ", ["name"]],
-  "d7e47f109b65f645": "Usuń pobrane środowisko uruchomieniowe",
   "38ba1e4df20cf7d1": "Używa niestandardowej ścieżki pliku binarnego poniżej. Instalacja zachowuje tę ścieżkę.",
   "562e6d8722eaec1e": "Instalacja automatyczna jest niedostępna. Ustaw ścieżkę pliku binarnego albo użyj innego środowiska.",
-  "b66d68c080ce9070": "Anuluj instalację",
   "5970e844f127f37f": "Usuń pobrane środowisko uruchomieniowe",
+  "b66d68c080ce9070": "Anuluj instalację",
   "b539d9ac22f1d10e": "Ponów sprawdzanie statusu konfiguracji",
   "47707c446d5d4f6b": "Pomiń na razie",
   "b745d481a18e6108": "Wył.",
@@ -22874,7 +22885,7 @@
   "f4746c09bca05263": "kolejka steruj uruchomione tura wyślij domyślne zachowanie composer",
   "638e14382e89a758": "podagent czat boczny powiązany wątek kliknięcie prawy panel panel boczny widok główny komenda ctrl środkowe kliknięcie",
   "dc537c6650e2c7b3": "zainstalowane wersje cli nowsza dostępna codex claude cursor grok fx kiro opencode",
-  "917b148031288863": "managed harnesses cli runtimes auto update background idle pin version codex antigravity opencode claude code fx latest install update",
+  "917b148031288863": "zarządzane środowiska uruchomieniowe cli harnesses automatyczna aktualizacja w tle bezczynność przypnij wersję codex antigravity opencode claude code fx najnowsza zainstaluj aktualizuj",
   "e53f6cbec5550e10": "wznów uruchomione aktywne przerwane praca restart ponowne uruchomienie maszyna awaria pulpit aktualizacja automatycznie",
   "613eaeb9848690c9": "caffeinate uśpienie zapobiegaj nie usypiaj zasilanie laptop pokrywa blokuj",
   "97da9f198299a802": "zrównoważony wydajność oszczędzanie baterii zaawansowane git fetch dostawca zdrowie odśwież host zasilanie monitor bezczynność zasady",

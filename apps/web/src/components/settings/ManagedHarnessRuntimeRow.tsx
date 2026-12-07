@@ -13,7 +13,7 @@ import {
 } from "@t3tools/contracts";
 import { compareSemverVersions } from "@t3tools/shared/semver";
 import { T, useGT, useMessages, Var } from "gt-react";
-import { useRef, useState } from "react";
+import { useRef, useState, type ReactNode } from "react";
 
 import { m } from "~/i18n/messages";
 import { useEnvironmentQuery } from "../../state/query";
@@ -51,6 +51,12 @@ export function ManagedHarnessRuntimeRow({
   pinnedVersion,
   readOnly,
   onPinVersion,
+  title,
+  disabled = false,
+  canInstall = true,
+  statusNote,
+  leadingAction,
+  className,
 }: {
   readonly environmentId: EnvironmentId;
   readonly instanceId: ProviderInstanceId;
@@ -60,6 +66,12 @@ export function ManagedHarnessRuntimeRow({
   readonly pinnedVersion: string | null;
   readonly readOnly: boolean;
   readonly onPinVersion: (version: string | null) => void;
+  readonly title?: string | undefined;
+  readonly disabled?: boolean | undefined;
+  readonly canInstall?: boolean | undefined;
+  readonly statusNote?: ReactNode | undefined;
+  readonly leadingAction?: ReactNode | undefined;
+  readonly className?: string | undefined;
 }) {
   const gt = useGT();
   const messages = useMessages();
@@ -181,7 +193,7 @@ export function ManagedHarnessRuntimeRow({
           ? gt`Verifying`
           : null;
 
-  const canMutate = !readOnly && canStartInstall && !isUnavailable;
+  const canMutate = !readOnly && canStartInstall && !isUnavailable && canInstall;
   const actionLabel =
     installedVersion === null
       ? gt`Install`
@@ -189,13 +201,45 @@ export function ManagedHarnessRuntimeRow({
         ? gt`Update now`
         : gt`Reinstall`;
 
+  const primaryStatus =
+    isActive &&
+    installation?.phase === "downloading" &&
+    installation.totalBytes !== null &&
+    installation.totalBytes > 0 ? (
+      <progress
+        aria-label={gt`${{ harness: label }} download progress`}
+        className="block h-1 w-full appearance-none overflow-hidden rounded-full bg-muted forced-colors:border [&::-moz-progress-bar]:rounded-full [&::-moz-progress-bar]:bg-primary forced-colors:[&::-moz-progress-bar]:bg-[Highlight] [&::-webkit-progress-bar]:rounded-full [&::-webkit-progress-bar]:bg-muted [&::-webkit-progress-value]:rounded-full [&::-webkit-progress-value]:bg-primary forced-colors:[&::-webkit-progress-value]:bg-[Highlight]"
+        value={installation.downloadedBytes}
+        max={installation.totalBytes}
+      />
+    ) : error ? (
+      <p role="alert" className="text-destructive [overflow-wrap:anywhere]">
+        {error}
+      </p>
+    ) : installation?.phase === "failed" && installation.message ? (
+      <p className="text-muted-foreground [overflow-wrap:anywhere]">{installation.message}</p>
+    ) : null;
+
+  const statusContent =
+    primaryStatus || statusNote ? (
+      <div className="space-y-2">
+        {primaryStatus}
+        {statusNote}
+      </div>
+    ) : undefined;
+
   return (
     <SettingsRow
+      className={className}
       title={
         <span className="inline-flex flex-wrap items-center gap-1.5">
-          <span>
-            <T>Managed runtime</T>
-          </span>
+          {title ? (
+            <span>{title}</span>
+          ) : (
+            <span>
+              <T>Managed runtime</T>
+            </span>
+          )}
           {installedVersion ? (
             <Badge size="sm" variant="secondary">
               <T>
@@ -236,25 +280,7 @@ export function ManagedHarnessRuntimeRow({
           gt`Tracks latest release automatically.`
         )
       }
-      status={
-        isActive &&
-        installation?.phase === "downloading" &&
-        installation.totalBytes !== null &&
-        installation.totalBytes > 0 ? (
-          <progress
-            aria-label={gt`${{ harness: label }} download progress`}
-            className="block h-1 w-full appearance-none overflow-hidden rounded-full bg-muted [&::-moz-progress-bar]:rounded-full [&::-moz-progress-bar]:bg-primary [&::-webkit-progress-bar]:rounded-full [&::-webkit-progress-bar]:bg-muted [&::-webkit-progress-value]:rounded-full [&::-webkit-progress-value]:bg-primary"
-            value={installation.downloadedBytes}
-            max={installation.totalBytes}
-          />
-        ) : error ? (
-          <p role="alert" className="text-destructive [overflow-wrap:anywhere]">
-            {error}
-          </p>
-        ) : installation?.phase === "failed" && installation.message ? (
-          <p className="text-muted-foreground [overflow-wrap:anywhere]">{installation.message}</p>
-        ) : undefined
-      }
+      status={statusContent}
       control={
         <div className="flex flex-wrap items-center justify-end gap-2">
           {editingCustomPin ? (
@@ -277,7 +303,12 @@ export function ManagedHarnessRuntimeRow({
                   }
                 }}
               />
-              <Button size="sm" variant="outline" disabled={readOnly} onClick={commitCustomPin}>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={readOnly || disabled}
+                onClick={commitCustomPin}
+              >
                 <T>Pin</T>
               </Button>
               <Button
@@ -294,7 +325,7 @@ export function ManagedHarnessRuntimeRow({
           ) : (
             <Select
               value={effectivePin ?? ""}
-              disabled={readOnly || isActive}
+              disabled={readOnly || isActive || disabled}
               onValueChange={handleVersionSelect}
             >
               <SelectTrigger
@@ -323,42 +354,45 @@ export function ManagedHarnessRuntimeRow({
               </SelectPopup>
             </Select>
           )}
-          <div className="flex min-w-24 justify-end">
-            {isActive && installation?.operationId ? (
-              <Button
-                size="sm"
-                variant="outline"
-                disabled={pending || !canCancelInstall}
-                onClick={() => {
-                  const operationId = installation.operationId;
-                  if (!operationId) return;
-                  void runCommand(() =>
-                    cancelInstall({ environmentId, input: { instanceId, operationId } }),
-                  );
-                }}
-              >
-                <T>Cancel</T>
-              </Button>
-            ) : (
-              <Button
-                size="sm"
-                variant={updateAvailable || pinMismatch ? "default" : "outline"}
-                disabled={pending || !canMutate}
-                onClick={() =>
-                  void runCommand(() =>
-                    startInstall({
-                      environmentId,
-                      input: {
-                        instanceId,
-                        ...(effectivePin ? { version: effectivePin } : {}),
-                      },
-                    }),
-                  )
-                }
-              >
-                {actionLabel}
-              </Button>
-            )}
+          <div className="flex items-center justify-end gap-1.5">
+            {leadingAction}
+            <div className="flex min-w-24 justify-end">
+              {isActive && installation?.operationId ? (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={pending || !canCancelInstall}
+                  onClick={() => {
+                    const operationId = installation.operationId;
+                    if (!operationId) return;
+                    void runCommand(() =>
+                      cancelInstall({ environmentId, input: { instanceId, operationId } }),
+                    );
+                  }}
+                >
+                  <T>Cancel</T>
+                </Button>
+              ) : (
+                <Button
+                  size="sm"
+                  variant={updateAvailable || pinMismatch ? "default" : "outline"}
+                  disabled={pending || !canMutate || disabled}
+                  onClick={() =>
+                    void runCommand(() =>
+                      startInstall({
+                        environmentId,
+                        input: {
+                          instanceId,
+                          ...(effectivePin ? { version: effectivePin } : {}),
+                        },
+                      }),
+                    )
+                  }
+                >
+                  {actionLabel}
+                </Button>
+              )}
+            </div>
           </div>
         </div>
       }

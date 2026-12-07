@@ -103,7 +103,7 @@ import { AddProviderInstanceDialog } from "./AddProviderInstanceDialog";
 import { useManagedPolicy } from "~/state/managedPolicy";
 import { ExpandableText } from "./ExpandableText";
 import { IntervalSecondsField } from "./IntervalSecondsField";
-import { MANAGED_HARNESS_DRIVERS } from "./ManagedHarnessRuntimeRow";
+import { isManagedHarnessDriver, MANAGED_HARNESS_DRIVERS } from "./ManagedHarnessRuntimeRow";
 import { ProviderInstanceCard } from "./ProviderInstanceCard";
 import { useSecretSources } from "./SecretSourceInput";
 import { TextGeneratorsSettings } from "./TextGeneratorsSettings";
@@ -1428,6 +1428,21 @@ function ProviderInstanceRow({
       }
     : undefined;
   const codexSetupMode = driver === "codex" ? readCodexSetupMode(instance.config) : null;
+  const managedHarness =
+    mode === "editor" && isManagedHarnessDriver(driver)
+      ? {
+          driver,
+          pinnedVersion: managedHarnessPinnedVersion,
+          onPinVersion: (version: string | null) =>
+            actions.pinManagedHarnessVersion(driver, version),
+        }
+      : undefined;
+  const setupRendersManagedHarness =
+    managedHarness !== undefined &&
+    !readOnly &&
+    (driver === "antigravity"
+      ? liveProvider?.setup !== undefined
+      : codexSetupMode !== "managed" && Boolean(liveProvider?.setup?.canInstall));
   const recommendedVersion = liveProvider?.compatibilityAdvisory?.recommendedVersion;
   const canInstallRecommended =
     !readOnly &&
@@ -1464,7 +1479,7 @@ function ProviderInstanceRow({
       }
       managedHarnessPinnedVersion={managedHarnessPinnedVersion}
       onPinManagedHarnessVersion={
-        mode === "editor"
+        mode === "editor" && !setupRendersManagedHarness
           ? (version) => actions.pinManagedHarnessVersion(driver, version)
           : undefined
       }
@@ -1483,6 +1498,7 @@ function ProviderInstanceRow({
             onEnable={() => actions.enableInstance(instanceId, { ...instance, enabled: true })}
             displayName={driverOption?.label ?? "Antigravity"}
             managedRuntime
+            managedHarness={managedHarness}
           />
         ) : mode === "editor" && codexSetupMode === "managed" ? (
           <CodexSetupSection
@@ -1517,6 +1533,7 @@ function ProviderInstanceRow({
             readOnly={readOnly}
             onEnable={() => actions.enableInstance(instanceId, { ...instance, enabled: true })}
             displayName={driverOption?.label ?? liveProvider.displayName ?? String(driver)}
+            managedHarness={managedHarness}
           />
         ) : mode === "editor" &&
           !readOnly &&
