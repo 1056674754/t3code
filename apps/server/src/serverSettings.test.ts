@@ -1922,7 +1922,111 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
       const unreadable = yield* serverSettings.getUnreadableManagedHarnessVersions!;
       assert.isTrue(unreadable.all);
       assert.equal(yield* fileSystem.readFileString(serverConfig.settingsPath), raw);
+
+      yield* serverSettings.updateSettings({ defaultAutoPull: false });
+      assert.isTrue((yield* serverSettings.getUnreadableManagedHarnessVersions!).all);
+      assert.deepEqual(
+        JSON.parse(yield* fileSystem.readFileString(serverConfig.settingsPath))
+          .managedHarnessVersions,
+        "invalid",
+      );
+
+      yield* serverSettings.updateSettings({
+        managedHarnessVersions: { [ProviderDriverKind.make("codex")]: "1.2.3" },
+      });
+      const cleared = yield* serverSettings.getUnreadableManagedHarnessVersions!;
+      assert.isFalse(cleared.all);
+      assert.equal(cleared.drivers.size, 0);
+      assert.deepEqual(
+        JSON.parse(yield* fileSystem.readFileString(serverConfig.settingsPath))
+          .managedHarnessVersions,
+        { codex: "1.2.3" },
+      );
     }).pipe(Effect.provide(layerServerSettings())),
+  );
+
+  it.effect(
+    "preserves unreadable managedHarnessVersions entries across unrelated updates until explicitly patched",
+    () =>
+      Effect.gen(function* () {
+        const serverConfig = yield* ServerConfig.ServerConfig;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const serverSettings = yield* ServerSettingsModule.ServerSettingsService;
+        const codexDriver = ProviderDriverKind.make("codex");
+        const kiroDriver = ProviderDriverKind.make("kiro");
+        const claudeDriver = ProviderDriverKind.make("claudeAgent");
+        yield* fileSystem.writeFileString(
+          serverConfig.settingsPath,
+          JSON.stringify({
+            defaultAutoPull: true,
+            managedHarnessVersions: {
+              codex: "not-a-semver",
+              kiro: "bad-pin",
+              claudeAgent: "2.1.0",
+            },
+          }),
+        );
+
+        const afterUnrelated = yield* serverSettings.updateSettings({ defaultAutoPull: false });
+        assert.isFalse(afterUnrelated.defaultAutoPull);
+        assert.deepEqual(afterUnrelated.managedHarnessVersions, {
+          [claudeDriver]: "2.1.0",
+        });
+        const unreadableAfterUnrelated = yield* serverSettings.getUnreadableManagedHarnessVersions!;
+        assert.isFalse(unreadableAfterUnrelated.all);
+        assert.isTrue(unreadableAfterUnrelated.drivers.has(codexDriver));
+        assert.isTrue(unreadableAfterUnrelated.drivers.has(kiroDriver));
+        assert.isFalse(unreadableAfterUnrelated.drivers.has(claudeDriver));
+        assert.deepEqual(
+          JSON.parse(yield* fileSystem.readFileString(serverConfig.settingsPath))
+            .managedHarnessVersions,
+          {
+            codex: "not-a-semver",
+            kiro: "bad-pin",
+            claudeAgent: "2.1.0",
+          },
+        );
+
+        const afterRepair = yield* serverSettings.updateSettings({
+          managedHarnessVersions: { [codexDriver]: "1.2.3" },
+        });
+        assert.deepEqual(afterRepair.managedHarnessVersions, {
+          [claudeDriver]: "2.1.0",
+          [codexDriver]: "1.2.3",
+        });
+        const unreadableAfterRepair = yield* serverSettings.getUnreadableManagedHarnessVersions!;
+        assert.isFalse(unreadableAfterRepair.all);
+        assert.isFalse(unreadableAfterRepair.drivers.has(codexDriver));
+        assert.isTrue(unreadableAfterRepair.drivers.has(kiroDriver));
+        assert.deepEqual(
+          JSON.parse(yield* fileSystem.readFileString(serverConfig.settingsPath))
+            .managedHarnessVersions,
+          {
+            codex: "1.2.3",
+            kiro: "bad-pin",
+            claudeAgent: "2.1.0",
+          },
+        );
+
+        const afterClear = yield* serverSettings.updateSettings({
+          managedHarnessVersions: { [kiroDriver]: null },
+        });
+        assert.deepEqual(afterClear.managedHarnessVersions, {
+          [claudeDriver]: "2.1.0",
+          [codexDriver]: "1.2.3",
+        });
+        const unreadableAfterClear = yield* serverSettings.getUnreadableManagedHarnessVersions!;
+        assert.isFalse(unreadableAfterClear.all);
+        assert.equal(unreadableAfterClear.drivers.size, 0);
+        assert.deepEqual(
+          JSON.parse(yield* fileSystem.readFileString(serverConfig.settingsPath))
+            .managedHarnessVersions,
+          {
+            codex: "1.2.3",
+            claudeAgent: "2.1.0",
+          },
+        );
+      }).pipe(Effect.provide(layerServerSettings())),
   );
 });
 

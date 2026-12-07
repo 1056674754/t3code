@@ -87,6 +87,7 @@ export interface KiroAuthOptions {
   readonly instanceId: ProviderInstanceId;
   readonly binaryPath: string;
   readonly readProcessEnv: Effect.Effect<NodeJS.ProcessEnv>;
+  readonly hasConfiguredApiKey?: Effect.Effect<boolean>;
   readonly credentials: ProviderCredentials;
   readonly credentialBinding?: NonNullable<ProviderAuthController["credentialBinding"]>;
   readonly onCredentialsChanged: (stored: StoredKiroCredentials | null) => Effect.Effect<void>;
@@ -171,6 +172,7 @@ export const makeKiroAuth = Effect.fn("makeKiroAuth")(function* (options: KiroAu
     SubscriptionRef.set(snapshot, { ownerSessionId, state });
 
   const loadStoredCredentials = loadStoredKiroCredentials(options.credentials);
+  const hasConfiguredApiKey = options.hasConfiguredApiKey ?? Effect.succeed(false);
 
   const makeApiKeyWaitingState = (
     flow: AuthFlow,
@@ -340,6 +342,14 @@ export const makeKiroAuth = Effect.fn("makeKiroAuth")(function* (options: KiroAu
             "This Kiro instance was reconfigured. Try signing in again.",
           );
         }
+        const selectedMethod =
+          methodId === API_KEY_METHOD_ID ? API_KEY_METHOD_ID : DEVICE_CODE_METHOD_ID;
+        if (selectedMethod === DEVICE_CODE_METHOD_ID && (yield* hasConfiguredApiKey)) {
+          return yield* setupError(
+            "start",
+            "Remove KIRO_API_KEY from this provider's environment before signing in with a Kiro account.",
+          );
+        }
         const now = yield* Clock.currentTimeMillis;
         let expiredFiber: Fiber.Fiber<void> | undefined;
         if (operation === "auth" && activeFlow !== undefined && now >= activeFlow.expiresAtMillis) {
@@ -353,8 +363,6 @@ export const makeKiroAuth = Effect.fn("makeKiroAuth")(function* (options: KiroAu
             "Kiro sign-in or sign-out is already in progress. Finish or cancel it first.",
           );
         }
-        const selectedMethod =
-          methodId === API_KEY_METHOD_ID ? API_KEY_METHOD_ID : DEVICE_CODE_METHOD_ID;
         const flowId = yield* random.uuidV4();
         const interactionId = yield* random.uuidV4();
         const expiresAtMillis = now + AUTH_TIMEOUT_MS;
@@ -612,12 +620,32 @@ export const makeKiroAuth = Effect.fn("makeKiroAuth")(function* (options: KiroAu
           if (operation === "closed") {
             return yield* setupError("logout", "This Kiro instance was reconfigured. Try again.");
           }
+          if (yield* hasConfiguredApiKey) {
+            return yield* setupError(
+              "logout",
+              "Kiro is authenticated via KIRO_API_KEY in the environment. Remove KIRO_API_KEY to sign out.",
+            );
+          }
           if (operation === "logout") {
             return yield* setupError("logout", "Kiro sign-out is already in progress.");
           }
-          const fiber = activeFlow?.fiber;
+          const retiredFlow = activeFlow;
+          const fiber = retiredFlow?.fiber;
           activeFlow = undefined;
           operation = "logout";
+          if (retiredFlow !== undefined) {
+            yield* publish(retiredFlow.ownerSessionId, {
+              ...baseState,
+              phase: "cancelled",
+              message: "Kiro sign-in was cancelled.",
+            });
+          } else if ((yield* SubscriptionRef.get(snapshot)).state.phase === "verifying") {
+            yield* publish(null, {
+              ...baseState,
+              phase: "idle",
+              message: null,
+            });
+          }
           return fiber;
         }),
       );

@@ -92,6 +92,8 @@ export {
 
 const encodeServerSettings = Schema.encodeEffect(ServerSettings);
 const encodeServerSettingsJson = Schema.encodeUnknownEffect(fromJsonStringPretty(ServerSettings));
+const decodeJsonUnknown = Schema.decodeEffect(Schema.fromJsonString(Schema.Unknown));
+const encodeJsonUnknownPretty = Schema.encodeEffect(fromJsonStringPretty(Schema.Unknown));
 const decodeServerSettings = Schema.decodeUnknownEffect(ServerSettings);
 
 const textEncoder = new TextEncoder();
@@ -622,6 +624,13 @@ interface UnreadableManagedHarnessVersions {
   readonly drivers: ReadonlySet<ProviderDriverKind>;
 }
 
+type PreservedManagedHarnessVersions =
+  | { readonly kind: "raw"; readonly value: unknown }
+  | {
+      readonly kind: "entries";
+      readonly entries: Readonly<Record<string, unknown>>;
+    };
+
 const EMPTY_UNREADABLE_MANAGED_HARNESS_VERSIONS: UnreadableManagedHarnessVersions = {
   all: false,
   drivers: new Set(),
@@ -639,12 +648,14 @@ function sanitizeManagedHarnessVersions(file: unknown): {
   readonly file: unknown;
   readonly invalidEntries: ReadonlyArray<{ readonly driver: string; readonly value: unknown }>;
   readonly unreadable: UnreadableManagedHarnessVersions;
+  readonly preserved: PreservedManagedHarnessVersions | undefined;
 } {
   if (!Predicate.isObject(file) || !Object.hasOwn(file, "managedHarnessVersions")) {
     return {
       file,
       invalidEntries: [],
       unreadable: EMPTY_UNREADABLE_MANAGED_HARNESS_VERSIONS,
+      preserved: undefined,
     };
   }
   const raw = file.managedHarnessVersions;
@@ -653,6 +664,7 @@ function sanitizeManagedHarnessVersions(file: unknown): {
       file,
       invalidEntries: [],
       unreadable: EMPTY_UNREADABLE_MANAGED_HARNESS_VERSIONS,
+      preserved: undefined,
     };
   }
   if (!Predicate.isObject(raw)) {
@@ -661,10 +673,12 @@ function sanitizeManagedHarnessVersions(file: unknown): {
       file: rest,
       invalidEntries: [{ driver: "*", value: raw }],
       unreadable: ALL_UNREADABLE_MANAGED_HARNESS_VERSIONS,
+      preserved: { kind: "raw", value: raw },
     };
   }
   const valid: Record<string, string> = {};
   const invalidEntries: Array<{ readonly driver: string; readonly value: unknown }> = [];
+  const preservedEntries: Array<readonly [string, unknown]> = [];
   const unreadableDrivers = new Set<ProviderDriverKind>();
   for (const [driver, value] of Object.entries(raw)) {
     const decodedVersion = decodeManagedHarnessVersionOption(value);
@@ -672,6 +686,7 @@ function sanitizeManagedHarnessVersions(file: unknown): {
       valid[driver] = decodedVersion.value;
     } else {
       invalidEntries.push({ driver, value });
+      preservedEntries.push([driver, value]);
       if (isProviderDriverKind(driver)) {
         unreadableDrivers.add(driver);
       }
@@ -682,6 +697,7 @@ function sanitizeManagedHarnessVersions(file: unknown): {
       file,
       invalidEntries,
       unreadable: EMPTY_UNREADABLE_MANAGED_HARNESS_VERSIONS,
+      preserved: undefined,
     };
   }
   return {
@@ -690,6 +706,89 @@ function sanitizeManagedHarnessVersions(file: unknown): {
     unreadable: {
       all: false,
       drivers: unreadableDrivers,
+    },
+    preserved: {
+      kind: "entries",
+      entries: Object.fromEntries(preservedEntries),
+    },
+  };
+}
+
+function resolveRemainingManagedHarnessVersions(
+  unreadable: UnreadableManagedHarnessVersions,
+  preserved: PreservedManagedHarnessVersions | undefined,
+  patch: ServerSettingsPatch["managedHarnessVersions"],
+): {
+  readonly unreadable: UnreadableManagedHarnessVersions;
+  readonly preserved: PreservedManagedHarnessVersions | undefined;
+} {
+  if (preserved === undefined) {
+    return {
+      unreadable: EMPTY_UNREADABLE_MANAGED_HARNESS_VERSIONS,
+      preserved: undefined,
+    };
+  }
+  if (preserved.kind === "raw") {
+    if (patch !== undefined) {
+      return {
+        unreadable: EMPTY_UNREADABLE_MANAGED_HARNESS_VERSIONS,
+        preserved: undefined,
+      };
+    }
+    return {
+      unreadable: unreadable.all ? unreadable : ALL_UNREADABLE_MANAGED_HARNESS_VERSIONS,
+      preserved,
+    };
+  }
+  const patchedDrivers = new Set(
+    patch === undefined
+      ? []
+      : Object.entries(patch)
+          .filter(([, value]) => value !== undefined)
+          .map(([driver]) => driver),
+  );
+  const remainingEntries: Array<readonly [string, unknown]> = [];
+  const remainingDrivers = new Set<ProviderDriverKind>();
+  for (const [driver, value] of Object.entries(preserved.entries)) {
+    if (patchedDrivers.has(driver)) continue;
+    remainingEntries.push([driver, value]);
+    if (isProviderDriverKind(driver)) {
+      remainingDrivers.add(driver);
+    }
+  }
+  return {
+    unreadable:
+      remainingDrivers.size > 0
+        ? { all: false, drivers: remainingDrivers }
+        : EMPTY_UNREADABLE_MANAGED_HARNESS_VERSIONS,
+    preserved:
+      remainingEntries.length > 0
+        ? { kind: "entries", entries: Object.fromEntries(remainingEntries) }
+        : undefined,
+  };
+}
+
+function withPreservedRawManagedHarnessVersions(
+  encodedSettings: unknown,
+  preserved: PreservedManagedHarnessVersions,
+): unknown {
+  if (!Predicate.isObject(encodedSettings)) {
+    return encodedSettings;
+  }
+  if (preserved.kind === "raw") {
+    return {
+      ...encodedSettings,
+      managedHarnessVersions: preserved.value,
+    };
+  }
+  const existing = Predicate.isObject(encodedSettings.managedHarnessVersions)
+    ? encodedSettings.managedHarnessVersions
+    : {};
+  return {
+    ...encodedSettings,
+    managedHarnessVersions: {
+      ...preserved.entries,
+      ...existing,
     },
   };
 }
@@ -708,6 +807,7 @@ function decodeSettingsFile(
         file: undefined,
         invalidEntries: [],
         unreadable: ALL_UNREADABLE_MANAGED_HARNESS_VERSIONS,
+        preserved: undefined,
       }
     : sanitizeManagedHarnessVersions(parsed.value);
   const decoded = Exit.isFailure(parsed)
@@ -744,6 +844,7 @@ function decodeSettingsFile(
     invalidManagedHarnessVersions: sanitized.invalidEntries,
     unreadableManagedHarnessVersions:
       failure !== undefined ? ALL_UNREADABLE_MANAGED_HARNESS_VERSIONS : sanitized.unreadable,
+    preservedManagedHarnessVersions: failure !== undefined ? undefined : sanitized.preserved,
   };
 }
 
@@ -1084,15 +1185,27 @@ const make = Effect.gen(function* () {
   });
 
   const writeSettingsAtomically = Effect.fnUntraced(
-    function* (settings: ServerSettings) {
+    function* (
+      settings: ServerSettings,
+      preservedManagedHarnessVersions?: PreservedManagedHarnessVersions | undefined,
+    ) {
       const stripped = stripDefaultServerSettings(settings, managed.defaults) ?? {};
-      const sparseSettingsJson = yield* encodeServerSettingsJson(
+      const encodedSettingsJson = yield* encodeServerSettingsJson(
         managed.keepStored === undefined
           ? stripped
           : managed.keepStored(stripped, settings, yield* readStoredSettings, (key) =>
               ATOMIC_SETTINGS_KEYS.has(key),
             ),
       );
+      const sparseSettingsJson =
+        preservedManagedHarnessVersions === undefined
+          ? encodedSettingsJson
+          : yield* decodeJsonUnknown(encodedSettingsJson).pipe(
+              Effect.map((parsed) =>
+                withPreservedRawManagedHarnessVersions(parsed, preservedManagedHarnessVersions),
+              ),
+              Effect.flatMap(encodeJsonUnknownPretty),
+            );
 
       return yield* writeFileStringAtomically({
         filePath: settingsPath,
@@ -1165,6 +1278,7 @@ const make = Effect.gen(function* () {
     let legacySourceControl: Parameters<typeof migrateLegacySourceControlSettings>[1] = {};
     let parseFailure = Option.none<unknown>();
     let unreadableManagedHarnessVersions = EMPTY_UNREADABLE_MANAGED_HARNESS_VERSIONS;
+    let preservedManagedHarnessVersions: PreservedManagedHarnessVersions | undefined;
     let hasInvalidManagedHarnessVersions = false;
 
     if (yield* readConfigExists) {
@@ -1175,6 +1289,7 @@ const make = Effect.gen(function* () {
       }
       settings = file.settings;
       unreadableManagedHarnessVersions = file.unreadableManagedHarnessVersions;
+      preservedManagedHarnessVersions = file.preservedManagedHarnessVersions;
       hasInvalidManagedHarnessVersions = file.invalidManagedHarnessVersions.length > 0;
       if (file.invalidManagedHarnessVersions.length > 0) {
         yield* Effect.logWarning(
@@ -1300,7 +1415,12 @@ const make = Effect.gen(function* () {
         yield* secretStore.remove(move.from).pipe(Effect.ignore);
       }
     }
-    return { settings: migrated, parseFailure, unreadableManagedHarnessVersions };
+    return {
+      settings: migrated,
+      parseFailure,
+      unreadableManagedHarnessVersions,
+      preservedManagedHarnessVersions,
+    };
   });
 
   const settingsCache = yield* Cache.makeWith((_key: typeof cacheKey) => loadSettingsFromDisk, {
@@ -1609,7 +1729,12 @@ const make = Effect.gen(function* () {
   ): Effect.Effect<ServerSettings, ServerSettingsError> =>
     writeSemaphore.withPermits(1)(
       Effect.gen(function* () {
-        const { settings: current, parseFailure } = yield* reloadSettings;
+        const {
+          settings: current,
+          parseFailure,
+          unreadableManagedHarnessVersions,
+          preservedManagedHarnessVersions,
+        } = yield* reloadSettings;
         if (Option.isSome(parseFailure)) {
           return yield* new ServerSettingsError({
             settingsPath,
@@ -1660,6 +1785,11 @@ const make = Effect.gen(function* () {
           withoutRemovedSecretProviderReferences(current, vettedProviders.settings),
         );
         const next = yield* normalizeServerSettings(persisted.settings);
+        const remainingManagedHarnessVersions = resolveRemainingManagedHarnessVersions(
+          unreadableManagedHarnessVersions,
+          preservedManagedHarnessVersions,
+          patch.managedHarnessVersions,
+        );
         const resolved = yield* Effect.uninterruptibleMask(() =>
           Effect.gen(function* () {
             yield* bumpSecretWriteGeneration;
@@ -1669,7 +1799,9 @@ const make = Effect.gen(function* () {
               yield* rollbackSecretChanges;
               return yield* Effect.failCause(materializedExit.cause);
             }
-            const writeExit = yield* Effect.exit(writeSettingsAtomically(next));
+            const writeExit = yield* Effect.exit(
+              writeSettingsAtomically(next, remainingManagedHarnessVersions.preserved),
+            );
             if (Exit.isFailure(writeExit)) {
               yield* rollbackSecretChanges;
               return yield* Effect.failCause(writeExit.cause);
@@ -1677,7 +1809,8 @@ const make = Effect.gen(function* () {
             yield* Cache.set(settingsCache, cacheKey, {
               settings: next,
               parseFailure: Option.none(),
-              unreadableManagedHarnessVersions: EMPTY_UNREADABLE_MANAGED_HARNESS_VERSIONS,
+              unreadableManagedHarnessVersions: remainingManagedHarnessVersions.unreadable,
+              preservedManagedHarnessVersions: remainingManagedHarnessVersions.preserved,
             });
             materialized = { source: next, value: toEffective(materializedExit.value) };
             return materialized.value;

@@ -337,6 +337,123 @@ describe("KiroDriver", () => {
         }),
       ),
   );
+
+  it.effect(
+    "blocks device-code sign-in and logout when KIRO_API_KEY is configured in instance or host env while allowing API-key sign-in",
+    () =>
+      Effect.gen(function* () {
+        const spawnedAuthCommands: Array<string> = [];
+        const spawner = ChildProcessSpawner.make((command) => {
+          const args = ChildProcess.isStandardCommand(command) ? command.args.join(" ") : "";
+          if (args.startsWith("login") || args === "logout") {
+            spawnedAuthCommands.push(args);
+            return Effect.succeed(makeCliHandle({ stdout: "ok\n", code: 0 }));
+          }
+          if (args === "--version") {
+            return Effect.succeed(makeCliHandle({ stdout: "kiro-cli 2.27.0\n", code: 0 }));
+          }
+          if (args === "whoami --format json") {
+            return Effect.succeed(makeCliHandle({ stdout: '{"account":null}\n', code: 1 }));
+          }
+          if (args === "chat --list-models --format json") {
+            return Effect.succeed(makeCliHandle({ stdout: '{"models":[]}\n', code: 0 }));
+          }
+          return Effect.succeed(makeCliHandle({ code: 1 }));
+        });
+        const context = yield* Layer.build(makeKiroDriverLayer({ spawner }));
+
+        const instanceEnvConfigured = yield* KiroDriver.create({
+          instanceId: ProviderInstanceId.make("kiro-instance-env"),
+          displayName: "Kiro Instance Env",
+          environment: [{ name: "KIRO_API_KEY", value: "instance-env-key", sensitive: true }],
+          enabled: true,
+          config: KiroDriver.defaultConfig(),
+        }).pipe(
+          Effect.provide(context),
+          Effect.provideService(HostProcess.Environment, {
+            PATH: "/usr/bin",
+            HOME: "/home/alice",
+          }),
+        );
+
+        const deviceCodeError = yield* Effect.flip(
+          instanceEnvConfigured.auth!.start("session-1", Effect.void, "kiro-device-code"),
+        );
+        assert.strictEqual(deviceCodeError.operation, "start");
+        assert.include(deviceCodeError.detail, "KIRO_API_KEY");
+
+        const defaultMethodError = yield* Effect.flip(
+          instanceEnvConfigured.auth!.start("session-1", Effect.void),
+        );
+        assert.strictEqual(defaultMethodError.operation, "start");
+
+        const instanceLogoutError = yield* Effect.flip(
+          instanceEnvConfigured.auth!.logout(Effect.void),
+        );
+        assert.strictEqual(instanceLogoutError.operation, "logout");
+        assert.include(instanceLogoutError.detail, "KIRO_API_KEY");
+
+        const apiKeyFlow = yield* instanceEnvConfigured.auth!.start(
+          "session-1",
+          Effect.void,
+          "kiro-api-key",
+        );
+        assert.strictEqual(apiKeyFlow.phase, "waiting");
+        assert.strictEqual(apiKeyFlow.credentialOwner, "t3");
+        // Rejected logout must not cancel the active API-key flow.
+        yield* Effect.flip(instanceEnvConfigured.auth!.logout(Effect.void));
+        const stillWaiting = yield* instanceEnvConfigured
+          .auth!.subscribe("session-1")
+          .pipe(Stream.runHead, Effect.map(Option.getOrThrow));
+        assert.strictEqual(stillWaiting.phase, "waiting");
+        assert.strictEqual(stillWaiting.flowId, apiKeyFlow.flowId);
+
+        const hostEnv = {
+          PATH: "/usr/bin",
+          HOME: "/home/alice",
+          KIRO_API_KEY: "host-env-key",
+        };
+        const hostEnvInherited = yield* KiroDriver.create({
+          instanceId: ProviderInstanceId.make("kiro-host-env"),
+          displayName: "Kiro Host Env",
+          environment: [],
+          enabled: true,
+          config: KiroDriver.defaultConfig(),
+        }).pipe(Effect.provide(context), Effect.provideService(HostProcess.Environment, hostEnv));
+
+        const hostDeviceCodeError = yield* Effect.flip(
+          hostEnvInherited.auth!.start("session-1", Effect.void, "kiro-device-code"),
+        ).pipe(Effect.provideService(HostProcess.Environment, hostEnv));
+        assert.strictEqual(hostDeviceCodeError.operation, "start");
+
+        const hostLogoutError = yield* Effect.flip(hostEnvInherited.auth!.logout(Effect.void)).pipe(
+          Effect.provideService(HostProcess.Environment, hostEnv),
+        );
+        assert.strictEqual(hostLogoutError.operation, "logout");
+
+        const clearedEnvInstance = yield* KiroDriver.create({
+          instanceId: ProviderInstanceId.make("kiro-cleared-env"),
+          displayName: "Kiro Cleared Env",
+          environment: [{ name: "KIRO_API_KEY", value: "", sensitive: true }],
+          enabled: true,
+          config: KiroDriver.defaultConfig(),
+        }).pipe(Effect.provide(context), Effect.provideService(HostProcess.Environment, hostEnv));
+
+        const loggedOut = yield* clearedEnvInstance
+          .auth!.logout(Effect.void)
+          .pipe(Effect.provideService(HostProcess.Environment, hostEnv));
+        assert.strictEqual(loggedOut.phase, "idle");
+        assert.deepEqual(spawnedAuthCommands, ["logout"]);
+      }).pipe(
+        Effect.scoped,
+        Effect.provideService(HostProcess.Platform, "darwin"),
+        Effect.provideService(HostProcess.HomeDirectory, "/home/alice"),
+        Effect.provideService(HostProcess.Environment, {
+          PATH: "/usr/bin",
+          HOME: "/home/alice",
+        }),
+      ),
+  );
 });
 
 describe("KiroAuth", () => {
@@ -679,6 +796,107 @@ describe("KiroAuth", () => {
           .subscribe(owner)
           .pipe(Stream.runHead, Effect.map(Option.getOrThrow));
         assert.strictEqual(settled.phase, "succeeded");
+        assert.isFalse(yield* auth.controller.isChangingCredentials!);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(SecureRandom.layerWebCrypto),
+        Effect.provideService(HostProcess.Platform, "darwin"),
+      ),
+  );
+
+  it.effect(
+    "publishes cancelled state when logout retires an active sign-in flow and then fails",
+    () =>
+      Effect.gen(function* () {
+        const spawner = ChildProcessSpawner.make(() => Effect.succeed(makeCliHandle({ code: 0 })));
+        const store = makeMemoryCredentials({ failRemove: true });
+        const auth = yield* makeKiroAuth({
+          instanceId,
+          binaryPath: "kiro-cli",
+          readProcessEnv: Effect.succeed({ PATH: "/usr/bin" }),
+          credentials: store.credentials,
+          onCredentialsChanged: () => Effect.void,
+          onAuthenticated: Effect.void,
+          onSignedOut: Effect.void,
+        }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
+
+        const started = yield* auth.controller.start(owner, Effect.void, "kiro-api-key");
+        assert.strictEqual(started.phase, "waiting");
+        assert.isNotNull(started.flowId);
+
+        const error = yield* Effect.flip(auth.controller.logout(Effect.void));
+        assert.strictEqual(error.operation, "logout");
+
+        const settled = yield* auth.controller
+          .subscribe(owner)
+          .pipe(Stream.runHead, Effect.map(Option.getOrThrow));
+        assert.strictEqual(settled.phase, "cancelled");
+        assert.isNull(settled.flowId);
+        assert.isNull(settled.interaction);
+        assert.strictEqual(settled.message, "Kiro sign-in was cancelled.");
+        assert.isFalse(yield* auth.controller.isChangingCredentials!);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(SecureRandom.layerWebCrypto),
+        Effect.provideService(HostProcess.Platform, "darwin"),
+      ),
+  );
+
+  it.effect(
+    "clears verifying state to idle when logout starts during post-lock respond verification and fails",
+    () =>
+      Effect.gen(function* () {
+        const spawner = ChildProcessSpawner.make(() => Effect.succeed(makeCliHandle({ code: 0 })));
+        const store = makeMemoryCredentials({ failRemove: true });
+        const onAuthenticatedStarted = yield* Deferred.make<void>();
+        const releaseOnAuthenticated = yield* Deferred.make<void>();
+        const auth = yield* makeKiroAuth({
+          instanceId,
+          binaryPath: "kiro-cli",
+          readProcessEnv: Effect.succeed({ PATH: "/usr/bin" }),
+          credentials: store.credentials,
+          onCredentialsChanged: () => Effect.void,
+          onAuthenticated: Deferred.succeed(onAuthenticatedStarted, undefined).pipe(
+            Effect.andThen(Deferred.await(releaseOnAuthenticated)),
+          ),
+          onSignedOut: Effect.void,
+        }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
+
+        const started = yield* auth.controller.start(owner, Effect.void, "kiro-api-key");
+        const respondFiber = yield* Effect.forkChild(
+          auth.controller.respond!(owner, {
+            instanceId,
+            flowId: started.flowId!,
+            interactionId: started.interaction!.id,
+            response: { type: "credentials", values: { KIRO_API_KEY: "saved-key" } },
+          }),
+        );
+        yield* Deferred.await(onAuthenticatedStarted);
+
+        const verifying = yield* auth.controller
+          .subscribe(owner)
+          .pipe(Stream.runHead, Effect.map(Option.getOrThrow));
+        assert.strictEqual(verifying.phase, "verifying");
+
+        const error = yield* Effect.flip(auth.controller.logout(Effect.void));
+        assert.strictEqual(error.operation, "logout");
+
+        const afterFailedLogout = yield* auth.controller
+          .subscribe(owner)
+          .pipe(Stream.runHead, Effect.map(Option.getOrThrow));
+        assert.strictEqual(afterFailedLogout.phase, "idle");
+        assert.isNull(afterFailedLogout.flowId);
+        assert.isNull(afterFailedLogout.message);
+
+        yield* Deferred.succeed(releaseOnAuthenticated, undefined);
+        yield* Fiber.await(respondFiber);
+
+        const afterRespond = yield* auth.controller
+          .subscribe(owner)
+          .pipe(Stream.runHead, Effect.map(Option.getOrThrow));
+        assert.strictEqual(afterRespond.phase, "idle");
+        assert.isNull(afterRespond.flowId);
+        assert.isNull(afterRespond.message);
         assert.isFalse(yield* auth.controller.isChangingCredentials!);
       }).pipe(
         Effect.scoped,
