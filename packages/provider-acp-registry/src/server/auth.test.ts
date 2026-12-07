@@ -92,6 +92,7 @@ const makeHarness = (
     readonly hasSavedEnvVars?: Effect.Effect<boolean>;
     readonly logoutError?: AcpRequestError;
     readonly resolveWithEnv?: boolean;
+    readonly elicitOnStart?: boolean;
   },
 ) =>
   Effect.gen(function* () {
@@ -100,6 +101,7 @@ const makeHarness = (
     const closed: number[] = [];
     const authenticated: string[] = [];
     const started: number[] = [];
+    const startElicitationResults: AcpSchema.CreateElicitationResponse[] = [];
     const runtimeSpawns: AcpSessionRuntime.AcpSpawnInput[] = [];
     let runtimes = 0;
     let version = "1.0.0";
@@ -170,6 +172,20 @@ const makeHarness = (
             start: () =>
               Effect.gen(function* () {
                 started.push(id);
+                if (extra?.elicitOnStart && elicitation) {
+                  startElicitationResults.push(
+                    yield* elicitation(
+                      {
+                        mode: "url",
+                        url: "https://example.com/late-login",
+                        elicitationId: "late-consent",
+                        requestId: "late-login",
+                        message: "Sign in during session/new",
+                      },
+                      { requestId: "late-login", method: "elicitation/create" },
+                    ),
+                  );
+                }
                 yield* Deferred.await(verify);
                 if (failVerification)
                   return yield* new AcpRequestError({
@@ -255,6 +271,7 @@ const makeHarness = (
       closed,
       authenticated,
       started,
+      startElicitationResults,
       runtimeSpawns,
       phase,
       state,
@@ -630,6 +647,12 @@ it.effect(
             }),
         }),
       );
+      const readOutcome = yield* store.readState.pipe(Effect.result);
+      assert.strictEqual(readOutcome._tag, "Failure");
+      const readVarsOutcome = yield* store.read.pipe(Effect.result);
+      assert.strictEqual(readVarsOutcome._tag, "Failure");
+      const hasStoredOutcome = yield* store.hasStored.pipe(Effect.result);
+      assert.strictEqual(hasStoredOutcome._tag, "Failure");
       const outcome = yield* store.mergeAndSave({ NEW_KEY: "new-value" }).pipe(Effect.result);
       assert.strictEqual(outcome._tag, "Failure");
       assert.strictEqual(setCalls, 0);
@@ -753,6 +776,9 @@ it.effect(
         Effect.provideService(ProviderHost.ProviderHost, customHost),
         Effect.provideService(HostProcess.Platform, "win32"),
       );
+      assert.strictEqual((yield* store.readState.pipe(Effect.result))._tag, "Failure");
+      assert.strictEqual((yield* store.read.pipe(Effect.result))._tag, "Failure");
+      assert.strictEqual((yield* store.hasStored.pipe(Effect.result))._tag, "Failure");
       const corruptSave = yield* store.mergeAndSave({ API_KEY: "v1" }).pipe(Effect.result);
       assert.strictEqual(corruptSave._tag, "Failure");
       assert.strictEqual(setCalls, 0);
@@ -760,6 +786,7 @@ it.effect(
       // Clear recovers from corrupt bytes so logout is never blocked.
       yield* store.clear;
       assert.isUndefined(stored);
+      assert.deepEqual(yield* store.readState, { vars: {}, cleared: [] });
 
       // Windows case-collision deduplication and post-logout cleared suppression.
       yield* store.mergeAndSave({ API_KEY: "old" });
@@ -797,4 +824,31 @@ it.effect(
         ),
       ),
     ),
+);
+
+it.effect(
+  "declines URL elicitation raised during session verification instead of stalling sign-in",
+  () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness(
+        browserMethod,
+        false,
+        decodeSettings({ agentId: "test-agent" }),
+        instanceId,
+        undefined,
+        { elicitOnStart: true },
+      );
+      const flow = yield* h.controller.start("owner", Effect.void, "browser");
+      yield* h.phase("waiting");
+      yield* h.controller.respond!("owner", {
+        instanceId,
+        flowId: flow.flowId!,
+        interactionId: "consent",
+        response: { type: "browser", action: "accept" },
+      });
+      yield* h.phase("verifying");
+      yield* Deferred.succeed(h.verify, undefined);
+      yield* h.phase("succeeded");
+      assert.deepEqual(h.startElicitationResults, [{ action: "decline" }]);
+    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );

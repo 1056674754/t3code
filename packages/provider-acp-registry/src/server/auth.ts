@@ -87,16 +87,16 @@ export const makeAcpRegistryAuth = Effect.fn("makeAcpRegistryAuth")(function* (o
   readonly settings: AcpRegistrySettings;
   readonly cwd: string;
   readonly environment: NodeJS.ProcessEnv;
-  readonly getEnvironment?: Effect.Effect<NodeJS.ProcessEnv>;
+  readonly getEnvironment?: Effect.Effect<NodeJS.ProcessEnv, ProviderSetupError>;
   readonly getEnvironmentWithVars?: (
     vars: Readonly<Record<string, string>>,
-  ) => Effect.Effect<NodeJS.ProcessEnv>;
+  ) => Effect.Effect<NodeJS.ProcessEnv, ProviderSetupError>;
   readonly instanceEnvironment?: ProviderInstanceEnvironment;
   readonly saveEnvVars?: (
     vars: Readonly<Record<string, string>>,
   ) => Effect.Effect<void, ProviderSetupError>;
   readonly clearEnvVars?: Effect.Effect<void, ProviderSetupError>;
-  readonly hasSavedEnvVars?: Effect.Effect<boolean>;
+  readonly hasSavedEnvVars?: Effect.Effect<boolean, ProviderSetupError>;
   readonly onChanged: (authenticated: boolean) => Effect.Effect<void>;
   readonly makeRuntime?: (
     spawn: AcpSessionRuntime.AcpSpawnInput,
@@ -353,13 +353,14 @@ export const makeAcpRegistryAuth = Effect.fn("makeAcpRegistryAuth")(function* (o
             const id = request.elicitationId.trim();
             if (!url || !id || id.length > 128) return { action: "decline" } as const;
             const consent = yield* Deferred.make<boolean>();
-            yield* context.setInteraction(
+            const published = yield* context.setInteraction(
               { type: "browser", id, url, requiresConsent: true },
               (response) =>
                 response.type === "browser"
                   ? Deferred.succeed(consent, response.action === "accept").pipe(Effect.asVoid)
                   : Effect.void,
             );
+            if (!published) return { action: "decline" } as const;
             return (yield* Deferred.await(consent))
               ? ({ action: "accept" } as const)
               : ({ action: "decline" } as const);

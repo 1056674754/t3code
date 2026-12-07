@@ -32,7 +32,7 @@ export interface ProviderAuthFlowContext {
     interaction: ProviderAuthInteraction,
     respond?: (response: ProviderAuthResponse) => Effect.Effect<void, ProviderSetupError>,
     complete?: (callbackUrl: string) => Effect.Effect<void, ProviderSetupError>,
-  ) => Effect.Effect<void>;
+  ) => Effect.Effect<boolean>;
   readonly verifying: Effect.Effect<void>;
   readonly markCredentialsChanged: Effect.Effect<void>;
 }
@@ -108,7 +108,7 @@ export const make = Effect.fn("ProviderAuthFlow.make")(function* (options: {
         Exit.isFailure(stopResult)
           ? Effect.logWarning("Could not stop existing provider sessions after sign-in changed.", {
               instanceId: options.instanceId,
-              cause: stopResult.cause,
+              failureKind: Cause.hasDies(stopResult.cause) ? "defect" : "error",
             })
           : Effect.void,
       ),
@@ -374,7 +374,9 @@ export const make = Effect.fn("ProviderAuthFlow.make")(function* (options: {
               ...(callbackMode ? { callbackMode } : {}),
               // Terminal sign-in updates this for every output chunk within the auth operation.
               setInteraction: Effect.fnUntraced(function* (interaction, respond, complete) {
-                if (active !== flow || operation !== "auth" || flow.stage === "verifying") return;
+                if (active !== flow || operation !== "auth" || flow.stage === "verifying") {
+                  return false;
+                }
                 flow.stage = "waiting";
                 flow.respond = respond;
                 flow.complete = complete;
@@ -387,6 +389,7 @@ export const make = Effect.fn("ProviderAuthFlow.make")(function* (options: {
                       : null,
                   message: "Complete sign-in to continue.",
                 });
+                return true;
               }),
               verifying: Effect.gen(function* () {
                 if (active !== flow || operation !== "auth") return;
@@ -425,17 +428,22 @@ export const make = Effect.fn("ProviderAuthFlow.make")(function* (options: {
               Effect.gen(function* () {
                 const finishing = yield* lock.withPermit(
                   Effect.sync(() => {
-                    if (active !== flow) return false;
+                    if (active !== flow) return undefined;
                     operation = "stopping";
-                    return true;
+                    return { responseFiber: flow.responseFiber };
                   }),
                 );
                 if (!finishing) return;
-                if (flow.responseFiber) {
+                if (finishing.responseFiber) {
                   if (timedOut) {
-                    yield* Fiber.interrupt(flow.responseFiber);
+                    yield* Fiber.interrupt(finishing.responseFiber);
                   } else {
-                    yield* Fiber.await(flow.responseFiber);
+                    const settled = yield* Fiber.await(finishing.responseFiber).pipe(
+                      Effect.timeoutOption("5 seconds"),
+                    );
+                    if (Option.isNone(settled)) {
+                      yield* Fiber.interrupt(finishing.responseFiber);
+                    }
                   }
                 }
                 const shouldStopSessions = Exit.isSuccess(result) || flow.credentialsMutated;

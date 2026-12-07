@@ -15,7 +15,7 @@ import type {
 } from "@t3tools/contracts";
 import { msg, T, useGT, useMessages, Var } from "gt-react";
 import * as Option from "effect/Option";
-import { lazy, Suspense, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { CopyIcon } from "lucide-react";
 
 import { writeTextToClipboard } from "../../hooks/useCopyToClipboard";
@@ -66,6 +66,14 @@ export function ProviderAuthenticationSection({
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
   const pendingRef = useRef(false);
+  const mountedRef = useRef(true);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- prevents opening a browser or starting a desktop callback listener after unmount
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const localEnvironment = isLocalConnection(
     Option.getOrNull(usePreparedConnection(environmentId)),
   );
@@ -185,6 +193,10 @@ export function ProviderAuthenticationSection({
         pending?.close();
         return;
       }
+      if (!mountedRef.current) {
+        pending?.close();
+        return;
+      }
       if (pending) pending.location.href = url;
       else if (
         usesDesktopRemoteCallback &&
@@ -192,6 +204,7 @@ export function ProviderAuthenticationSection({
         window.desktopBridge?.receiveProviderAuthCallback
       ) {
         const outcome = await desktopCallback.receive(url);
+        if (!mountedRef.current) return;
         if (outcome.status === "reopened" || outcome.status === "cancelled") return;
         if (outcome.status === "failed") {
           setError(gt`Could not finish sign-in on this computer. Try again.`);
@@ -211,10 +224,12 @@ export function ProviderAuthenticationSection({
       } else {
         await ensureLocalApi().shell.openExternal(url);
       }
-      setError(null);
+      if (mountedRef.current) setError(null);
     } catch {
       pending?.close();
-      setError(gt`Could not open the sign-in page. Copy the link and open it in your browser.`);
+      if (mountedRef.current) {
+        setError(gt`Could not open the sign-in page. Copy the link and open it in your browser.`);
+      }
     }
   }
 

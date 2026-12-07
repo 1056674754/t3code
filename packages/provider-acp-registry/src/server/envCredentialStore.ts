@@ -31,9 +31,9 @@ export interface AcpRegistryStoredEnvState {
 const EMPTY_STATE: AcpRegistryStoredEnvState = { vars: {}, cleared: [] };
 
 interface AcpRegistryEnvCredentialStore {
-  readonly read: Effect.Effect<Readonly<Record<string, string>>>;
-  readonly readState: Effect.Effect<AcpRegistryStoredEnvState>;
-  readonly hasStored: Effect.Effect<boolean>;
+  readonly read: Effect.Effect<Readonly<Record<string, string>>, ProviderSetupError>;
+  readonly readState: Effect.Effect<AcpRegistryStoredEnvState, ProviderSetupError>;
+  readonly hasStored: Effect.Effect<boolean, ProviderSetupError>;
   readonly mergeAndSave: (
     vars: Readonly<Record<string, string>>,
   ) => Effect.Effect<void, ProviderSetupError>;
@@ -132,15 +132,27 @@ export const makeAcpRegistryEnvCredentialStore = Effect.fn("makeAcpRegistryEnvCr
       }),
     );
 
-    const readState: Effect.Effect<AcpRegistryStoredEnvState> = readStateOrFail.pipe(
-      Effect.orElseSucceed(() => EMPTY_STATE),
-    );
+    const readState: Effect.Effect<AcpRegistryStoredEnvState, ProviderSetupError> =
+      readStateOrFail.pipe(
+        Effect.mapError(
+          (cause) =>
+            new ProviderSetupError({
+              instanceId,
+              operation: "read",
+              detail: "Could not read saved credentials. Try again.",
+              cause,
+            }),
+        ),
+      );
 
-    const read: Effect.Effect<Readonly<Record<string, string>>> = readState.pipe(
-      Effect.map((state) => state.vars),
-    );
+    const read: Effect.Effect<
+      Readonly<Record<string, string>>,
+      ProviderSetupError
+    > = readState.pipe(Effect.map((state) => state.vars));
 
-    const hasStored = read.pipe(Effect.map((vars) => Object.keys(vars).length > 0));
+    const hasStored: Effect.Effect<boolean, ProviderSetupError> = read.pipe(
+      Effect.map((vars) => Object.keys(vars).length > 0),
+    );
 
     const writeState = Effect.fn("AcpRegistryEnvCredentialStore.writeState")(function* (
       state: AcpRegistryStoredEnvState,

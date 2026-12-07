@@ -1834,6 +1834,50 @@ it.effect(
           assert.strictEqual(reused.accessToken, "already-rotated-access");
           assert.strictEqual(extraTokenCalls, 0);
 
+          // Deduped forced refresh still returns an unexpired replacement even within the renewal margin.
+          yield* store.set(
+            new TextEncoder().encode(
+              JSON.stringify({
+                clientId: "oaiapp_edge",
+                subject: "edge-user",
+                email: "edge@example.com",
+                accessToken: "short-lived-rotated-access",
+                refreshToken: "keep-refresh",
+                expiresAt: now + 60_000,
+                earliestRefreshAt: null,
+                scopes: ["chatgpt.tokens.use.direct"],
+              }),
+            ),
+          );
+          const reusedNearExpiry = yield* auth.refresh({ staleAccessToken: "old-401-access" });
+          assert.strictEqual(reusedNearExpiry.accessToken, "short-lived-rotated-access");
+          assert.strictEqual(extraTokenCalls, 0);
+
+          // Forced refresh respects earliestRefreshAt without calling /oauth/token or clearing credentials.
+          yield* store.set(
+            new TextEncoder().encode(
+              JSON.stringify({
+                clientId: "oaiapp_edge",
+                subject: "edge-user",
+                email: "edge@example.com",
+                accessToken: "gated-forced-access",
+                refreshToken: "keep-refresh",
+                expiresAt: now + 3_600_000,
+                earliestRefreshAt: now + 60_000,
+                scopes: ["chatgpt.tokens.use.direct"],
+              }),
+            ),
+          );
+          const gatedFailure = yield* Effect.flip(
+            auth.refresh({ staleAccessToken: "gated-forced-access" }),
+          );
+          assert.strictEqual(gatedFailure.operation, "refresh");
+          assert.strictEqual(extraTokenCalls, 0);
+          assert.strictEqual(
+            Option.getOrThrow(yield* auth.read).accessToken,
+            "gated-forced-access",
+          );
+
           yield* store.set(
             new TextEncoder().encode(
               JSON.stringify({
@@ -1862,4 +1906,102 @@ it.effect(
         );
       }),
     ),
+);
+
+it.effect("expires cached OAuth discovery metadata after 1 hour and clears it on HTTP 404", () =>
+  provideBroker(
+    Effect.gen(function* () {
+      const instanceId = ProviderInstanceId.make("codex-discovery-ttl");
+      const environmentId = EnvironmentId.make("00000000-0000-4000-8000-000000000003");
+      let discoveryCalls = 0;
+      let tokenEndpoint = "https://auth.openai.com/token-v1";
+      const tokenUrls: string[] = [];
+      let return404ForV1 = false;
+
+      const http = HttpClient.make((request) =>
+        Effect.sync(() => {
+          if (request.url.endsWith("openid-configuration")) {
+            discoveryCalls += 1;
+            return HttpClientResponse.fromWeb(
+              request,
+              Response.json({
+                issuer: "https://auth.openai.com",
+                authorization_endpoint: "https://auth.openai.com/authorize",
+                token_endpoint: tokenEndpoint,
+                jwks_uri: "https://auth.openai.com/jwks",
+              }),
+            );
+          }
+          tokenUrls.push(request.url);
+          if (return404ForV1 && request.url === "https://auth.openai.com/token-v1") {
+            return HttpClientResponse.fromWeb(request, new Response("Not Found", { status: 404 }));
+          }
+          return HttpClientResponse.fromWeb(
+            request,
+            Response.json({
+              access_token: `access-${tokenUrls.length}`,
+              refresh_token: `refresh-${tokenUrls.length}`,
+              expires_in: 3600,
+              token_type: "Bearer",
+              scope: "chatgpt.tokens.use.direct",
+            }),
+          );
+        }),
+      );
+
+      yield* Effect.gen(function* () {
+        const store = yield* ProviderCredentialStore.make("codex-chatgpt", instanceId);
+        const auth = yield* makeCodexChatGptAuth({ instanceId });
+        const seed = (accessToken: string) =>
+          store.set(
+            new TextEncoder().encode(
+              JSON.stringify({
+                clientId: "oaiapp_ttl",
+                subject: "ttl-user",
+                email: null,
+                accessToken,
+                refreshToken: "refresh-0",
+                expiresAt: 0,
+                earliestRefreshAt: null,
+                scopes: ["chatgpt.tokens.use.direct"],
+              }),
+            ),
+          );
+
+        yield* seed("expired-1");
+        yield* auth.access;
+        assert.strictEqual(discoveryCalls, 1);
+        assert.deepEqual(tokenUrls, ["https://auth.openai.com/token-v1"]);
+
+        // Within 1 hour, HTTP 404 on token_endpoint invalidates discovery cache so the retry picks up v2.
+        return404ForV1 = true;
+        tokenEndpoint = "https://auth.openai.com/token-v2";
+        yield* seed("expired-2");
+        const notFound = yield* Effect.flip(auth.access);
+        assert.strictEqual(notFound.operation, "refresh");
+        assert.strictEqual(discoveryCalls, 1);
+
+        yield* auth.access;
+        assert.strictEqual(discoveryCalls, 2);
+        assert.deepEqual(tokenUrls, [
+          "https://auth.openai.com/token-v1",
+          "https://auth.openai.com/token-v1",
+          "https://auth.openai.com/token-v2",
+        ]);
+
+        // After 1 hour, discovery TTL expires and refreshes token_endpoint to v3.
+        tokenEndpoint = "https://auth.openai.com/token-v3";
+        yield* TestClock.adjust("1 hour");
+        yield* auth.access;
+        assert.strictEqual(discoveryCalls, 3);
+        assert.strictEqual(tokenUrls.at(-1), "https://auth.openai.com/token-v3");
+      }).pipe(
+        Effect.provide(ServerSecretStore.layer),
+        Effect.provideService(HttpClient.HttpClient, http),
+        Effect.provideService(ServerEnvironment.ServerEnvironmentIdentity, {
+          getEnvironmentId: Effect.succeed(environmentId),
+        }),
+      );
+    }),
+  ),
 );

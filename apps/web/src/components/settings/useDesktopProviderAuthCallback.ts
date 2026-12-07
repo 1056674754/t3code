@@ -53,6 +53,7 @@ export function useDesktopProviderAuthCallback({
 }) {
   const stateRef = useRef<DesktopCallbackState>({ phase: "idle" });
   const attemptSequenceRef = useRef(0);
+  const mountedRef = useRef(true);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- cancels the desktop loopback callback listener when the active URL changes or unmounts
   useEffect(() => {
@@ -63,19 +64,21 @@ export function useDesktopProviderAuthCallback({
     };
   }, [active, url]);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- cancels an in-flight desktop loopback callback listener on unmount even before the url prop commits
-  useEffect(
-    () => () => {
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tracks mount lifetime and cancels an in-flight desktop loopback callback listener on unmount even before the url prop commits
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
       const current = stateRef.current;
       if (current.phase !== "receiving") return;
       const receivingUrl = current.url;
       stateRef.current = { phase: "idle" };
       void window.desktopBridge?.cancelProviderAuthCallback(receivingUrl).catch(() => undefined);
-    },
-    [],
-  );
+    };
+  }, []);
 
   const receive = async (authorizationUrl: string): Promise<DesktopCallbackOutcome> => {
+    if (!mountedRef.current) return { status: "cancelled" };
     const bridgeReceive = window.desktopBridge?.receiveProviderAuthCallback;
     if (!bridgeReceive) return { status: "failed" };
     if (stateRef.current.phase === "receiving" && stateRef.current.url === authorizationUrl) {
@@ -90,7 +93,11 @@ export function useDesktopProviderAuthCallback({
     });
     try {
       const callbackUrl = await bridgeReceive(authorizationUrl);
-      if (stateRef.current.phase !== "receiving" || stateRef.current.attemptId !== attemptId) {
+      if (
+        !mountedRef.current ||
+        stateRef.current.phase !== "receiving" ||
+        stateRef.current.attemptId !== attemptId
+      ) {
         return { status: "cancelled" };
       }
       stateRef.current = transitionDesktopCallback(stateRef.current, {
@@ -99,7 +106,11 @@ export function useDesktopProviderAuthCallback({
       });
       return { status: "received", callbackUrl };
     } catch {
-      if (stateRef.current.phase !== "receiving" || stateRef.current.attemptId !== attemptId) {
+      if (
+        !mountedRef.current ||
+        stateRef.current.phase !== "receiving" ||
+        stateRef.current.attemptId !== attemptId
+      ) {
         return { status: "cancelled" };
       }
       stateRef.current = transitionDesktopCallback(stateRef.current, {

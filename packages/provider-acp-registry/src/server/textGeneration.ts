@@ -1,4 +1,4 @@
-import { TextGenerationError } from "@t3tools/contracts";
+import { TextGenerationError, type ProviderSetupError } from "@t3tools/contracts";
 import { readCustomModelEntries } from "@t3tools/shared/model";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as FileSystem from "effect/FileSystem";
@@ -23,7 +23,7 @@ const isTextGenerationError = Schema.is(TextGenerationError);
 
 export const makeAcpRegistryTextGeneration = Effect.fn("AcpRegistryTextGeneration.make")(function* (
   input: Omit<AcpRegistryConfigurationProbeInput, "cwd"> & {
-    readonly getEnvironment?: Effect.Effect<NodeJS.ProcessEnv>;
+    readonly getEnvironment?: Effect.Effect<NodeJS.ProcessEnv, ProviderSetupError>;
   },
 ) {
   const catalog = yield* AcpRegistrySupport.AcpRegistryCatalog;

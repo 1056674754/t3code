@@ -16,6 +16,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as ProviderAuthFlow from "./providerAuthFlow.ts";
 
@@ -733,5 +734,80 @@ it.effect(
         Effect.map(Option.getOrThrow),
       );
       assert.strictEqual(failed.message, "Rejected immediately.");
+    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.effect(
+  "reports whether setInteraction published and bounds awaiting a hung response callback",
+  () =>
+    Effect.gen(function* () {
+      const results: boolean[] = [];
+      const entered = yield* Deferred.make<void>();
+      const interrupted = yield* Deferred.make<void>();
+      const releaseAuth = yield* Deferred.make<void>();
+      const authEnded = yield* Deferred.make<void>();
+      const controller = yield* ProviderAuthFlow.make({
+        instanceId,
+        credentialBinding: { owner: "provider", key: "bounded-response" },
+        methods: Effect.succeed([method]),
+        authenticate: (_, context) =>
+          Effect.gen(function* () {
+            results.push(
+              yield* context.setInteraction(
+                {
+                  type: "browser",
+                  id: "consent",
+                  url: "https://example.com/login",
+                  requiresConsent: true,
+                },
+                () =>
+                  Deferred.succeed(entered, undefined).pipe(
+                    Effect.andThen(Effect.never),
+                    Effect.onInterrupt(() =>
+                      Deferred.succeed(interrupted, undefined).pipe(Effect.asVoid),
+                    ),
+                  ),
+              ),
+            );
+            yield* Deferred.await(releaseAuth);
+            yield* context.verifying;
+            results.push(
+              yield* context.setInteraction({
+                type: "browser",
+                id: "late-consent",
+                url: "https://example.com/late",
+                requiresConsent: true,
+              }),
+            );
+            yield* Deferred.succeed(authEnded, undefined);
+          }),
+        logout: Effect.void,
+      });
+      const start = yield* controller.start("owner");
+      yield* controller.subscribe("owner").pipe(
+        Stream.filter((state) => state.phase === "waiting"),
+        Stream.runHead,
+      );
+      const responding = yield* controller.respond!("owner", {
+        instanceId,
+        flowId: start.flowId!,
+        interactionId: "consent",
+        response: { type: "browser", action: "accept" },
+      }).pipe(Effect.exit, Effect.forkChild);
+      yield* Deferred.await(entered);
+      yield* Deferred.succeed(releaseAuth, undefined);
+      yield* Deferred.await(authEnded);
+      yield* TestClock.adjust(0);
+      yield* TestClock.adjust("5 seconds");
+      yield* Deferred.await(interrupted);
+      const succeeded = yield* controller.subscribe("owner").pipe(
+        Stream.filter((state) => state.phase === "succeeded"),
+        Stream.runHead,
+        Effect.map(Option.getOrThrow),
+      );
+      assert.strictEqual(succeeded.phase, "succeeded");
+      assert.isTrue(Exit.isFailure(yield* Fiber.join(responding)));
+      assert.isFalse(yield* controller.isChangingCredentials!);
+      assert.deepEqual(results, [true, false]);
     }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );

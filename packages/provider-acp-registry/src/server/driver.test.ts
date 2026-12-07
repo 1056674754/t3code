@@ -9,7 +9,10 @@ import {
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
+import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
+import { ProviderCredentialError } from "@t3tools/provider-core/server/errors";
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { AcpRegistrySettings } from "../settings.ts";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
@@ -23,6 +26,7 @@ import * as Stream from "effect/Stream";
 
 import * as AcpRegistryRuntimeCoordinator from "./AcpRegistryRuntimeCoordinator.ts";
 import * as AcpRegistrySupport from "./AcpRegistrySupport.ts";
+import { AcpRegistryAdapterV2Driver } from "./adapter.ts";
 import {
   AcpRegistryDriver,
   applyAcpRegistryLiveConfiguration,
@@ -1118,6 +1122,152 @@ it.layer(driverLayer, { excludeTestServices: true })("AcpRegistryDriver", (it) =
         expect(yield* envStore.hasStored).toBe(true);
         yield* instance.acpSessionManagement!.logout(directory);
         expect(yield* envStore.hasStored).toBe(false);
+      }),
+  );
+
+  it.effect(
+    "fails closed instead of re-exposing ambient host env when saved env credentials cannot be read",
+    () =>
+      Effect.gen(function* () {
+        const baseHost = yield* ProviderHost.ProviderHost;
+        let stored: Uint8Array | undefined = new TextEncoder().encode(
+          JSON.stringify({ version: 2, vars: {}, cleared: ["SECRET_API_KEY"] }),
+        );
+        let failReads = true;
+        let allowReady = true;
+        const customHost = {
+          ...baseHost,
+          credentials: () =>
+            Effect.succeed({
+              binding: { owner: "t3" as const, key: "acp-registry-env:fail-closed-test" },
+              get: Effect.suspend(() =>
+                failReads
+                  ? Effect.fail(
+                      new ProviderCredentialError({
+                        operation: "get",
+                        cause: new Error("storage unavailable"),
+                      }),
+                    )
+                  : Effect.succeed(Option.fromUndefinedOr(stored)),
+              ),
+              set: (bytes: Uint8Array) =>
+                Effect.sync(() => {
+                  stored = bytes;
+                }),
+              remove: Effect.sync(() => {
+                stored = undefined;
+              }),
+            }),
+        };
+        const instanceId = ProviderInstanceId.make("acpRegistry_fail_closed");
+        const inspectedEnvs: Array<NodeJS.ProcessEnv | undefined> = [];
+        const resolvedEnvs: Array<NodeJS.ProcessEnv | undefined> = [];
+        const catalog: AcpRegistrySupport.AcpRegistryCatalog["Service"] = {
+          ...catalogWithInspection({
+            status: "ready",
+            agentId: "test-agent",
+            version: "1.0.0",
+            distribution: "npx",
+          }),
+          inspect: (_settings, env) =>
+            Effect.sync(() => {
+              inspectedEnvs.push(env);
+              return allowReady
+                ? {
+                    status: "ready" as const,
+                    agentId: "test-agent",
+                    version: "1.0.0",
+                    distribution: "npx" as const,
+                  }
+                : {
+                    status: "unprepared" as const,
+                    agentId: "test-agent",
+                    version: "1.0.0",
+                    distribution: "binary" as const,
+                  };
+            }),
+          resolve: (_settings, _cwd, env) =>
+            Effect.sync(() => {
+              resolvedEnvs.push(env);
+            }).pipe(
+              Effect.andThen(
+                Effect.fail(
+                  new AcpRegistrySupport.AcpRegistryError({
+                    reason: "probe_failed",
+                    detail: "Unexpected resolve during fail-closed test.",
+                  }),
+                ),
+              ),
+            ),
+        };
+        const hostEnv = { PATH: "/usr/bin", SECRET_API_KEY: "ambient-host-secret" };
+
+        const createFailed = yield* AcpRegistryDriver.create({
+          instanceId,
+          displayName: identity.displayName,
+          enabled: true,
+          environment: [],
+          config: decodeSettings({ agentId: "test-agent" }),
+        }).pipe(
+          Effect.provideService(ProviderHost.ProviderHost, customHost),
+          Effect.provideService(HostProcess.Environment, hostEnv),
+          Effect.provideService(AcpRegistrySupport.AcpRegistryCatalog, catalog),
+          Effect.result,
+        );
+        expect(createFailed._tag).toBe("Failure");
+        if (createFailed._tag === "Failure") {
+          expect(createFailed.failure._tag).toBe("ProviderDriverError");
+        }
+
+        const adapterCreateFailed = yield* AcpRegistryAdapterV2Driver.create({
+          instanceId,
+          displayName: identity.displayName,
+          enabled: true,
+          environment: [],
+          config: decodeSettings({ agentId: "test-agent" }),
+        }).pipe(
+          Effect.provideService(ProviderHost.ProviderHost, customHost),
+          Effect.provideService(HostProcess.Environment, hostEnv),
+          Effect.provideService(AcpRegistrySupport.AcpRegistryCatalog, catalog),
+          Effect.result,
+        );
+        expect(adapterCreateFailed._tag).toBe("Failure");
+        if (adapterCreateFailed._tag === "Failure") {
+          expect(adapterCreateFailed.failure._tag).toBe("ProviderAdapterDriverCreateError");
+        }
+
+        // Create succeeds while readable, then fails closed if storage breaks later.
+        failReads = false;
+        allowReady = false;
+        const instance = yield* AcpRegistryDriver.create({
+          instanceId,
+          displayName: identity.displayName,
+          enabled: true,
+          environment: [],
+          config: decodeSettings({ agentId: "test-agent" }),
+        }).pipe(
+          Effect.provideService(ProviderHost.ProviderHost, customHost),
+          Effect.provideService(HostProcess.Environment, hostEnv),
+          Effect.provideService(AcpRegistrySupport.AcpRegistryCatalog, catalog),
+        );
+
+        failReads = true;
+        allowReady = true;
+        yield* instance.snapshot.refresh;
+        const failedSnapshot = yield* instance.snapshot.getSnapshot;
+        expect(failedSnapshot.status).toBe("error");
+        expect(failedSnapshot.installed).toBe(false);
+        expect(inspectedEnvs.some((env) => env?.SECRET_API_KEY !== undefined)).toBe(false);
+        expect(resolvedEnvs).toEqual([]);
+
+        const listResult = yield* instance
+          .acpSessionManagement!.listSessions({ cwd: process.cwd() })
+          .pipe(Effect.result);
+        expect(listResult._tag).toBe("Failure");
+        if (listResult._tag === "Failure") {
+          expect(listResult.failure.reason).toBe("probe_failed");
+        }
+        expect(resolvedEnvs).toEqual([]);
       }),
   );
 });

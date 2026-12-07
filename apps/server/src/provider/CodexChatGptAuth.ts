@@ -104,6 +104,7 @@ const Discovery = Schema.Struct({
 });
 const OAuthError = Schema.Struct({ error: Schema.String });
 const JWKS_CACHE_TTL_MS = 10 * 60 * 1000;
+const DISCOVERY_CACHE_TTL_MS = 60 * 60 * 1000;
 const IdTokenClaims = Schema.Struct({
   sub: Schema.String,
   nonce: Schema.optionalKey(Schema.Unknown),
@@ -141,9 +142,14 @@ const makeCodexChatGptCore = Effect.fn("makeCodexChatGptCore")(function* (option
   const resource = options.resource ?? RESOURCE;
   const failure = (operation: string, detail: string) =>
     new ProviderSetupError({ instanceId: options.instanceId, operation, detail });
-  let metadata: typeof Discovery.Type | undefined;
+  let metadata:
+    | { readonly endpoints: typeof Discovery.Type; readonly expiresAt: number }
+    | undefined;
   const discoverEndpoints = Effect.gen(function* () {
-    if (metadata) return metadata;
+    const cached = metadata;
+    if (cached !== undefined && cached.expiresAt > (yield* Clock.currentTimeMillis)) {
+      return cached.endpoints;
+    }
     const response = yield* http.get(options.discoveryUrl ?? DISCOVERY).pipe(
       Effect.mapError(
         () =>
@@ -174,7 +180,10 @@ const makeCodexChatGptCore = Effect.fn("makeCodexChatGptCore")(function* (option
         ].some((url) => new URL(url).origin !== result.issuer))
     )
       return yield* failure("verify", "ChatGPT sign-in configuration could not be verified.");
-    metadata = result;
+    metadata = {
+      endpoints: result,
+      expiresAt: (yield* Clock.currentTimeMillis) + DISCOVERY_CACHE_TTL_MS,
+    };
     return result;
   });
   const discover = discoverEndpoints.pipe(
@@ -316,6 +325,9 @@ const makeCodexChatGptCore = Effect.fn("makeCodexChatGptCore")(function* (option
             }),
         ),
       );
+    if (httpResponse.status === 404 && metadata?.endpoints === endpoints) {
+      metadata = undefined;
+    }
     const ok = httpResponse.status >= 200 && httpResponse.status < 300;
     const parsedBody = yield* httpResponse.json.pipe(Effect.result);
     if (parsedBody._tag === "Failure") {
@@ -421,14 +433,20 @@ const makeCodexChatGptCore = Effect.fn("makeCodexChatGptCore")(function* (option
         (accessOptions.staleAccessToken === undefined ||
           record.accessToken === accessOptions.staleAccessToken);
       if (!shouldForceRefresh) {
-        if (record.expiresAt - now > TOKEN_RENEWAL_MARGIN_MS) return record;
-        if (record.earliestRefreshAt !== null && record.earliestRefreshAt > now) {
-          if (record.expiresAt > now) return record;
-          return yield* failure(
-            "refresh",
-            "ChatGPT cannot renew this connection yet. Try again shortly.",
-          );
+        if (
+          accessOptions.forceRefresh === true
+            ? record.expiresAt > now
+            : record.expiresAt - now > TOKEN_RENEWAL_MARGIN_MS
+        ) {
+          return record;
         }
+      }
+      if (record.earliestRefreshAt !== null && record.earliestRefreshAt > now) {
+        if (!shouldForceRefresh && record.expiresAt > now) return record;
+        return yield* failure(
+          "refresh",
+          "ChatGPT cannot renew this connection yet. Try again shortly.",
+        );
       }
       if (!record.refreshToken) {
         if (record.expiresAt > now) {

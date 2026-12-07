@@ -20,7 +20,11 @@ import {
   makeCopilotSubagentRouting,
 } from "./copilotAcp.ts";
 import { prefersHttpMcpTransport } from "./mcpTransport.ts";
-import { defaultInstanceIdForDriver, ProviderDriverKind } from "@t3tools/contracts";
+import {
+  defaultInstanceIdForDriver,
+  ProviderDriverKind,
+  type ProviderSetupError,
+} from "@t3tools/contracts";
 import { readCustomModelEntries } from "@t3tools/shared/model";
 import { AcpRegistrySettings } from "../settings.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -81,7 +85,7 @@ export interface AcpRegistryAdapterV2Options {
   readonly instanceId: Parameters<typeof makeAcpAdapterV2>[0]["instanceId"];
   readonly settings: AcpRegistrySettings;
   readonly environment: NodeJS.ProcessEnv;
-  readonly getEnvironment?: Effect.Effect<NodeJS.ProcessEnv>;
+  readonly getEnvironment?: Effect.Effect<NodeJS.ProcessEnv, ProviderSetupError>;
   readonly selfInvocation: SelfInvocation;
   readonly nativeLogging?: Parameters<typeof makeAcpAdapterV2>[0]["nativeLogging"];
   readonly makeRuntime?: (
@@ -156,7 +160,15 @@ function makeAcpRegistryRuntime(
     Effect.gen(function* () {
       const { processEnvironment, ...runtimeInput } = input;
       const baseEnvironment = options.getEnvironment
-        ? yield* options.getEnvironment
+        ? yield* options.getEnvironment.pipe(
+            Effect.mapError(
+              (cause) =>
+                new EffectAcpErrors.AcpSpawnError({
+                  command: options.settings.agentId || ACP_REGISTRY_PROVIDER,
+                  cause,
+                }),
+            ),
+          )
         : options.environment;
       const resolved = yield* catalog.resolve(options.settings, input.cwd, baseEnvironment).pipe(
         Effect.mapError(
