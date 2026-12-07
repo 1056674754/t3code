@@ -249,22 +249,32 @@ describe("KiroDriver", () => {
   );
 
   it.effect(
-    "shares native CLI credentialBinding across instances with the same store env and exposes invalidate",
+    "shares native CLI credentialBinding across instances, invalidates in memory, and refreshes siblings after native logout",
     () =>
       Effect.gen(function* () {
-        let whoamiCount = 0;
+        let loggedOut = false;
+        const whoamiCalls: Array<string> = [];
         const spawner = ChildProcessSpawner.make((command) => {
           const args = ChildProcess.isStandardCommand(command) ? command.args.join(" ") : "";
+          const xdg = ChildProcess.isStandardCommand(command)
+            ? command.options.env?.XDG_DATA_HOME
+            : undefined;
           if (args === "--version") {
             return Effect.succeed(makeCliHandle({ stdout: "kiro-cli 2.27.0\n", code: 0 }));
           }
+          if (args === "logout") {
+            loggedOut = true;
+            return Effect.succeed(makeCliHandle({ stdout: "Signed out.\n", code: 0 }));
+          }
           if (args === "whoami --format json") {
-            whoamiCount++;
+            whoamiCalls.push(typeof xdg === "string" ? xdg : "default");
             return Effect.succeed(
-              makeCliHandle({
-                stdout: '{"accountType":"BuilderId","email":"dev@example.com"}\n',
-                code: 0,
-              }),
+              loggedOut
+                ? makeCliHandle({ stdout: '{"account":null}\n', code: 1 })
+                : makeCliHandle({
+                    stdout: '{"accountType":"BuilderId","email":"dev@example.com"}\n',
+                    code: 0,
+                  }),
             );
           }
           if (args === "chat --list-models --format json") {
@@ -303,9 +313,20 @@ describe("KiroDriver", () => {
           isolated.auth?.credentialBinding?.key,
         );
         assert.isDefined(second.auth?.invalidate);
-        assert.strictEqual(whoamiCount, 0);
+        // Pre-mutation invalidate stays purely in-memory without spawning CLI probes.
         yield* second.auth!.invalidate!;
-        assert.strictEqual(whoamiCount, 1);
+        assert.deepEqual(whoamiCalls, []);
+        const invalidatedState = yield* second
+          .auth!.subscribe("session-1")
+          .pipe(Stream.runHead, Effect.map(Option.getOrThrow));
+        assert.strictEqual(invalidatedState.phase, "idle");
+        assert.strictEqual(invalidatedState.message, "This provider's shared sign-in changed.");
+
+        // After native logout completes, siblings sharing the binding refresh post-mutation.
+        yield* first.auth!.logout(Effect.void);
+        assert.deepEqual(whoamiCalls, ["default", "default"]);
+        assert.strictEqual((yield* first.snapshot.getSnapshot).auth.status, "unauthenticated");
+        assert.strictEqual((yield* second.snapshot.getSnapshot).auth.status, "unauthenticated");
       }).pipe(
         Effect.scoped,
         Effect.provideService(HostProcess.Platform, "darwin"),

@@ -91,8 +91,8 @@ export interface KiroAuthOptions {
   readonly credentialBinding?: NonNullable<ProviderAuthController["credentialBinding"]>;
   readonly onCredentialsChanged: (stored: StoredKiroCredentials | null) => Effect.Effect<void>;
   readonly onAuthenticated: Effect.Effect<void>;
+  readonly onNativeAuthenticated?: Effect.Effect<void>;
   readonly onSignedOut: Effect.Effect<void>;
-  readonly onInvalidate?: Effect.Effect<void>;
 }
 
 export interface KiroAuth {
@@ -312,7 +312,7 @@ export const makeKiroAuth = Effect.fn("makeKiroAuth")(function* (options: KiroAu
       ),
     );
     yield* options.onCredentialsChanged(null);
-    yield* options.onAuthenticated;
+    yield* options.onNativeAuthenticated ?? options.onAuthenticated;
     yield* lock.withPermits(1)(
       Effect.gen(function* () {
         if (activeFlow !== flow) return;
@@ -703,6 +703,16 @@ export const makeKiroAuth = Effect.fn("makeKiroAuth")(function* (options: KiroAu
     },
   );
 
+  const invalidate = lock.withPermits(1)(
+    Effect.gen(function* () {
+      if (operation !== "idle") return;
+      yield* publish(null, {
+        ...baseState,
+        message: "This provider's shared sign-in changed.",
+      });
+    }),
+  );
+
   const subscribe: ProviderAuthController["subscribe"] = (ownerSessionId) =>
     SubscriptionRef.changes(snapshot).pipe(
       Stream.interruptWhen(Deferred.await(closed)),
@@ -727,7 +737,7 @@ export const makeKiroAuth = Effect.fn("makeKiroAuth")(function* (options: KiroAu
     controller: {
       credentialBinding: options.credentialBinding ?? options.credentials.binding,
       isChangingCredentials: Effect.sync(() => operation !== "idle"),
-      ...(options.onInvalidate ? { invalidate: options.onInvalidate } : {}),
+      invalidate,
       start,
       respond,
       complete,

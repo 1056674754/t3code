@@ -4,6 +4,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
@@ -42,6 +43,11 @@ const KIRO_STORE_ENV_KEYS = [
   "LOCALAPPDATA",
   "APPDATA",
 ] as const;
+
+const sharedNativeStoreRefreshersByHost = new WeakMap<
+  ProviderHost.ProviderHost["Service"],
+  Map<string, Set<Effect.Effect<void>>>
+>();
 
 function readEnvValue(
   env: NodeJS.ProcessEnv,
@@ -100,6 +106,7 @@ export const KiroDriver: ProviderDriver<KiroSettings, KiroDriverEnv> = {
     enabled,
     config,
   }) {
+    const scope = yield* Scope.Scope;
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
     const crypto = yield* SecureRandom.SecureRandom;
     const host = yield* ProviderHost.ProviderHost;
@@ -212,6 +219,40 @@ export const KiroDriver: ProviderDriver<KiroSettings, KiroDriverEnv> = {
       );
 
     const refreshAfterAuthChange = snapshot.refresh.pipe(Effect.ignore);
+    const bindingRefreshers = (() => {
+      let byBinding = sharedNativeStoreRefreshersByHost.get(host);
+      if (byBinding === undefined) {
+        byBinding = new Map();
+        sharedNativeStoreRefreshersByHost.set(host, byBinding);
+      }
+      let set = byBinding.get(credentialBinding.key);
+      if (set === undefined) {
+        set = new Set();
+        byBinding.set(credentialBinding.key, set);
+      }
+      set.add(refreshAfterAuthChange);
+      return { byBinding, set };
+    })();
+    yield* Scope.addFinalizer(
+      scope,
+      Effect.sync(() => {
+        bindingRefreshers.set.delete(refreshAfterAuthChange);
+        if (bindingRefreshers.set.size === 0) {
+          bindingRefreshers.byBinding.delete(credentialBinding.key);
+        }
+      }),
+    );
+    const refreshSharedAfterNativeAuthChange = Effect.suspend(() => {
+      const peers = Array.from(
+        sharedNativeStoreRefreshersByHost.get(host)?.get(credentialBinding.key) ?? [
+          refreshAfterAuthChange,
+        ],
+      );
+      return Effect.forEach(peers, (refresh) => refresh, {
+        concurrency: "unbounded",
+        discard: true,
+      });
+    });
     const kiroAuth = yield* makeKiroAuth({
       instanceId,
       binaryPath: effectiveConfig.binaryPath,
@@ -223,8 +264,8 @@ export const KiroDriver: ProviderDriver<KiroSettings, KiroDriverEnv> = {
           storedCredentials = stored;
         }),
       onAuthenticated: refreshAfterAuthChange,
-      onSignedOut: refreshAfterAuthChange,
-      onInvalidate: refreshAfterAuthChange,
+      onNativeAuthenticated: refreshSharedAfterNativeAuthChange,
+      onSignedOut: refreshSharedAfterNativeAuthChange,
     });
 
     return {
