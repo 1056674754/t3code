@@ -443,14 +443,16 @@ const startup = Effect.gen(function* () {
   );
   // Defer non-critical background services past backend start so they never block window creation.
   yield* previewPasskeys.configure.pipe(
-    Effect.catchCause((cause) =>
-      logStartupError("preview passkeys configuration failed", { cause }),
+    Effect.catchCauseIf(
+      (cause) => !Cause.hasInterruptsOnly(cause),
+      (cause) => logStartupError("preview passkeys configuration failed", { cause }),
     ),
     Effect.forkScoped,
   );
   yield* applicationMenu.configure.pipe(
-    Effect.catchCause((cause) =>
-      logStartupError("application menu configuration failed", { cause }),
+    Effect.catchCauseIf(
+      (cause) => !Cause.hasInterruptsOnly(cause),
+      (cause) => logStartupError("application menu configuration failed", { cause }),
     ),
     Effect.forkScoped,
   );

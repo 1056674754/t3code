@@ -33,6 +33,7 @@ export type ComposerSessionPrewarmState =
       readonly key: string;
       readonly attemptId: number;
       readonly stage: "debouncing" | "requesting";
+      readonly priorFailures: number;
     }
   | {
       readonly phase: "warmed";
@@ -44,6 +45,7 @@ export type ComposerSessionPrewarmState =
       readonly phase: "failed";
       readonly key: string;
       readonly retryAfterMs: number;
+      readonly failureCount: number;
       readonly nextAttemptId: number;
     };
 
@@ -163,6 +165,8 @@ function transitionComposerSessionPrewarm(
           return { state, effects: [] };
         }
       }
+      const priorFailures =
+        state.key === event.target.key && state.phase === "failed" ? state.failureCount : 0;
       const attemptId = nextAttemptIdOf(state);
       const effects: Array<ComposerSessionPrewarmEffect> =
         state.phase === "pending" ? [{ type: "clear-timer" }] : [];
@@ -178,6 +182,7 @@ function transitionComposerSessionPrewarm(
           key: event.target.key,
           attemptId,
           stage: "debouncing",
+          priorFailures,
         },
         effects,
       };
@@ -197,6 +202,7 @@ function transitionComposerSessionPrewarm(
           key: state.key,
           attemptId: state.attemptId,
           stage: "requesting",
+          priorFailures: state.priorFailures,
         },
         effects: [{ type: "request-prewarm", attemptId: state.attemptId, target: event.target }],
       };
@@ -220,11 +226,17 @@ function transitionComposerSessionPrewarm(
           effects: [],
         };
       }
+      const failureCount = state.priorFailures + 1;
+      const backoffMs = Math.min(
+        COMPOSER_PREWARM_WARMED_COOLDOWN_MS,
+        COMPOSER_PREWARM_FAILURE_BACKOFF_MS * 2 ** (failureCount - 1),
+      );
       return {
         state: {
           phase: "failed",
           key: state.key,
-          retryAfterMs: event.nowMs + COMPOSER_PREWARM_FAILURE_BACKOFF_MS,
+          retryAfterMs: event.nowMs + backoffMs,
+          failureCount,
           nextAttemptId: state.attemptId + 1,
         },
         effects: [],

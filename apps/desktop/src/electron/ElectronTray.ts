@@ -71,20 +71,27 @@ export const make = Effect.sync(() => {
             ? rawIcon.resize({ width: 16, height: 16 })
             : rawIcon;
         const tray = new Electron.Tray(icon);
-        tray.setToolTip(config.tooltip);
-        if (typeof Electron.Menu?.buildFromTemplate === "function") {
-          tray.setContextMenu(
-            Electron.Menu.buildFromTemplate(
-              config.menu.map((item) => ({
-                ...(item.type === undefined ? {} : { type: item.type }),
-                ...(item.label === undefined ? {} : { label: item.label }),
-                ...(item.enabled === undefined ? {} : { enabled: item.enabled }),
-                ...(item.click === undefined ? {} : { click: item.click }),
-              })),
-            ),
-          );
+        try {
+          tray.setToolTip(config.tooltip);
+          if (typeof Electron.Menu?.buildFromTemplate === "function") {
+            tray.setContextMenu(
+              Electron.Menu.buildFromTemplate(
+                config.menu.map((item) => ({
+                  ...(item.type === undefined ? {} : { type: item.type }),
+                  ...(item.label === undefined ? {} : { label: item.label }),
+                  ...(item.enabled === undefined ? {} : { enabled: item.enabled }),
+                  ...(item.click === undefined ? {} : { click: item.click }),
+                })),
+              ),
+            );
+          }
+          tray.on("click", config.onClick);
+        } catch (error) {
+          if (!tray.isDestroyed()) {
+            tray.destroy();
+          }
+          throw error;
         }
-        tray.on("click", config.onClick);
         activeTray = tray;
       },
       catch: (cause) => new ElectronTrayError({ cause }),

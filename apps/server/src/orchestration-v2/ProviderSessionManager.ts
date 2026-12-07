@@ -3945,7 +3945,7 @@ export const layerWithOptions = (
         const key = sessionKey(providerSessionId);
         if ((yield* Ref.get(sessions)).has(key)) {
           yield* touchActivity(providerSessionId).pipe(Effect.ignore);
-          return { warmed: false };
+          return { warmed: true };
         }
         if (prewarmingSessions.has(key)) {
           return { warmed: false };
@@ -3986,7 +3986,8 @@ export const layerWithOptions = (
             return { warmed: false };
           }
           if ((yield* Ref.get(sessions)).has(key)) {
-            return { warmed: false };
+            yield* touchActivity(providerSessionId).pipe(Effect.ignore);
+            return { warmed: true };
           }
           const existingSession = providerSessions.find(
             (session) => session.id === providerSessionId,

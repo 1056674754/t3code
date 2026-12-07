@@ -503,17 +503,27 @@ function collectServedImageBlocks(value: unknown): ReadonlySet<unknown> {
   return blocks.length === 0 ? new Set() : new Set(blocks);
 }
 
-function omittedServedImageJsonBytes(block: unknown): number {
+function omitServedImagePayload(block: unknown): unknown {
+  if (typeof block !== "object" || block === null || Array.isArray(block)) return block;
+  const record = block as Record<string, unknown>;
+  if (typeof record.data === "string") {
+    return { ...record, data: "" };
+  }
+  if (
+    typeof record.source === "object" &&
+    record.source !== null &&
+    !Array.isArray(record.source) &&
+    typeof (record.source as Record<string, unknown>).data === "string"
+  ) {
+    return { ...record, source: { ...(record.source as Record<string, unknown>), data: "" } };
+  }
   const image = readToolOutputImage(block);
-  return image === null
-    ? 0
-    : Buffer.byteLength(JSON.stringify({ type: "image", mimeType: image.mimeType }), "utf8");
+  return image === null ? block : { type: "image", mimeType: image.mimeType };
 }
 
 function omitServedImageBlock(block: unknown, servedImages: ReadonlySet<unknown>): unknown {
   if (!servedImages.has(block)) return block;
-  const image = readToolOutputImage(block);
-  return image === null ? block : { type: "image", mimeType: image.mimeType };
+  return omitServedImagePayload(block);
 }
 
 function omitServedImagesForMeasurement(
@@ -570,7 +580,15 @@ function measureAndCollectLargeStrings(
   if (typeof value === "boolean") return value ? 4 : 5;
   if (typeof value === "number") return Number.isFinite(value) ? String(value).length : 4;
   if (typeof value !== "object") return budget + 1;
-  if (servedImages.has(value)) return omittedServedImageJsonBytes(value);
+  if (servedImages.has(value)) {
+    return measureAndCollectLargeStrings(
+      omitServedImagePayload(value),
+      new Set(),
+      largeStrings,
+      depth,
+      budget,
+    );
+  }
   if (typeof (value as { toJSON?: unknown }).toJSON === "function") return budget + 1;
   if (Array.isArray(value)) {
     let total = 2;
@@ -613,7 +631,52 @@ function capStringsInToolOutput(
   if (typeof value === "string") {
     return truncateToolOutputTextForJson(value, perStringBudget);
   }
-  if (typeof value !== "object" || servedImages.has(value)) return value;
+  if (typeof value !== "object") return value;
+  if (servedImages.has(value)) {
+    if (Array.isArray(value)) return value;
+    const record = value as Record<string, unknown>;
+    const hasTopLevelData = typeof record.data === "string";
+    const sourceRecord =
+      !hasTopLevelData &&
+      typeof record.source === "object" &&
+      record.source !== null &&
+      !Array.isArray(record.source) &&
+      typeof (record.source as Record<string, unknown>).data === "string"
+        ? (record.source as Record<string, unknown>)
+        : undefined;
+    let next: Record<string, unknown> | undefined;
+    for (const key in record) {
+      if (!Object.hasOwn(record, key)) continue;
+      if (hasTopLevelData && key === "data") continue;
+      const entry = record[key];
+      let capped: unknown;
+      if (sourceRecord !== undefined && key === "source") {
+        let nextSource: Record<string, unknown> | undefined;
+        for (const sourceKey in sourceRecord) {
+          if (!Object.hasOwn(sourceRecord, sourceKey) || sourceKey === "data") continue;
+          const sourceEntry = sourceRecord[sourceKey];
+          const cappedSource = capStringsInToolOutput(
+            sourceEntry,
+            servedImages,
+            perStringBudget,
+            depth + 2,
+          );
+          if (cappedSource !== sourceEntry) {
+            nextSource ??= { ...sourceRecord };
+            nextSource[sourceKey] = cappedSource;
+          }
+        }
+        capped = nextSource ?? entry;
+      } else {
+        capped = capStringsInToolOutput(entry, servedImages, perStringBudget, depth + 1);
+      }
+      if (capped !== entry) {
+        next ??= { ...record };
+        next[key] = capped;
+      }
+    }
+    return next ?? record;
+  }
   if (Array.isArray(value)) {
     let next: Array<unknown> | undefined;
     for (let index = 0; index < value.length; index += 1) {
