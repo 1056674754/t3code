@@ -1,3 +1,4 @@
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { GitPreparePullRequestThreadInput, GitRunStackedActionInput } from "./git.ts";
 import {
@@ -120,7 +121,21 @@ export type ClientGuardedRpcTag = keyof typeof CLIENT_GUARDED_RPC_SCOPES;
 const decodePrepareThread = Schema.decodeUnknownSync(GitPreparePullRequestThreadInput);
 const decodeStackedAction = Schema.decodeUnknownSync(GitRunStackedActionInput);
 const decodeLinkPairing = Schema.decodeUnknownSync(PeerLinkLinkPairingInput);
-const decodeScheduledTaskUpsert = Schema.decodeUnknownSync(ScheduledTaskUpsertInput);
+const decodeScheduledTaskUpsert = Schema.decodeUnknownOption(ScheduledTaskUpsertInput);
+
+function hasScheduledTaskGateScript(input: unknown): boolean {
+  const decoded = decodeScheduledTaskUpsert(input);
+  if (Option.isSome(decoded)) {
+    return decoded.value.gateScript != null;
+  }
+  // Even when another field fails validation (e.g. out-of-range timeout), fail closed if gateScript is set.
+  return (
+    typeof input === "object" &&
+    input !== null &&
+    "gateScript" in input &&
+    (input as { readonly gateScript?: unknown }).gateScript != null
+  );
+}
 
 export function clientRpcRequiredScopes(
   method: string,
@@ -153,8 +168,7 @@ export function clientRpcRequiredScopes(
   }
   // A gate script runs shell commands on the server, as a terminal does.
   if (method === WS_METHODS.scheduledTasksUpsert && input !== undefined) {
-    const payload = decodeScheduledTaskUpsert(input);
-    if (payload.gateScript != null) {
+    if (hasScheduledTaskGateScript(input)) {
       return [AuthOrchestrationOperateScope, AuthTerminalOperateScope];
     }
   }

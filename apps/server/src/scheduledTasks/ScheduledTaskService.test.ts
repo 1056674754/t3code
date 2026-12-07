@@ -16,9 +16,11 @@ import {
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as SqlClient from "effect/sql/SqlClient";
 
@@ -1316,18 +1318,42 @@ it.effect(
         assert.include(missingCwd.message, "workspace directory");
         assert.equal(yield* Ref.get(launched), 0);
 
-        // Symlinked T3_GATE_STATE_FILE is ignored safely and does not persist target contents.
+        // Symlinked T3_GATE_STATE_FILE is ignored safely even when its target holds valid JSON.
         yield* Ref.set(workspaceRootRef, process.cwd());
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const fileSystem = yield* FileSystem.FileSystem;
+            const path = yield* Path.Path;
+            const tempDir = yield* fileSystem.makeTempDirectoryScoped({
+              prefix: "t3-gate-symlink-test-",
+            });
+            const targetFile = path.join(tempDir, "target.json");
+            yield* fileSystem.writeFileString(targetFile, '{"leaked":true}');
+            const escapedTarget = targetFile.replace(/'/g, "'\\''");
+            yield* service.upsert({
+              ...baseInput,
+              gateScript: `rm -f "$T3_GATE_STATE_FILE" && ln -s '${escapedTarget}' "$T3_GATE_STATE_FILE"`,
+            });
+            const symlinkSkip = yield* service.runNow({ id: task.id });
+            assert.equal(symlinkSkip.task.lastGateOutcome, "skipped");
+            const [stateRow] = yield* sql<{ gate_state_json: string | null }>`
+              SELECT gate_state_json FROM scheduled_tasks WHERE task_id = ${task.id}
+            `;
+            assert.isNull(stateRow?.gate_state_json ?? null);
+          }),
+        ).pipe(Effect.provide(NodeServices.layer));
+
+        // Valid JSON state preserves 64-bit integer cursors verbatim without float64 rounding.
         yield* service.upsert({
           ...baseInput,
-          gateScript: `rm -f "$T3_GATE_STATE_FILE" && ln -s /etc/hosts "$T3_GATE_STATE_FILE"`,
+          gateScript: `printf '{"cursor":9007199254740993}\\n' > "$T3_GATE_STATE_FILE"`,
         });
-        const symlinkSkip = yield* service.runNow({ id: task.id });
-        assert.equal(symlinkSkip.task.lastGateOutcome, "skipped");
-        const [stateRow] = yield* sql<{ gate_state_json: string | null }>`
+        const cursorSkip = yield* service.runNow({ id: task.id });
+        assert.equal(cursorSkip.task.lastGateOutcome, "skipped");
+        const [cursorRow] = yield* sql<{ gate_state_json: string | null }>`
           SELECT gate_state_json FROM scheduled_tasks WHERE task_id = ${task.id}
         `;
-        assert.isNull(stateRow?.gate_state_json ?? null);
+        assert.equal(cursorRow?.gate_state_json, '{"cursor":9007199254740993}');
       }).pipe(Effect.provide(openLayer));
 
       // 2. ManagedPolicy denying full-access blocks upsert, setEnabled, and runNow on existing gated tasks.
@@ -1473,6 +1499,116 @@ it.effect(
         const rejected = yield* Fiber.join(running);
         assert.include(rejected.message, "modified while the gate script was running");
         assert.equal(yield* Ref.get(launched), 0);
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect(
+  "rejects stale gate dispatch atomically when moveThreadTasks updates project_id before markRunning",
+  () =>
+    Effect.gen(function* () {
+      const sent = yield* Ref.make(0);
+      const gateStarted = yield* Deferred.make<void>();
+      const releaseGate = yield* Deferred.make<void>();
+      const movedOnce = yield* Ref.make(false);
+      const serviceRef = yield* Ref.make<
+        ScheduledTaskService.ScheduledTaskService["Service"] | null
+      >(null);
+      const projectId = ProjectId.make("project:gate-move-origin");
+      const movedProjectId = ProjectId.make("project:gate-move-dest");
+      const boundThreadId = ThreadId.make("thread:gate-move");
+      const layer = ScheduledTaskService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            ManagedPolicy.layerTest(),
+            NodeServices.layer,
+            NodeCrypto.layer,
+            Scheduler.layer,
+            Layer.mock(ProjectStore.ProjectStoreV2)({
+              get: () => Effect.succeedSome({ workspaceRoot: process.cwd() } as never),
+            }),
+            Layer.mock(ChildProcessSpawner.ChildProcessSpawner)({
+              spawn: () =>
+                Deferred.succeed(gateStarted, undefined).pipe(
+                  Effect.as({
+                    // pid 0 is rejected by signalProcessGroup (ESRCH), never touching real processes.
+                    pid: 0,
+                    stdout: Stream.fromEffect(
+                      Deferred.await(releaseGate).pipe(
+                        Effect.as(new TextEncoder().encode("alert\n")),
+                      ),
+                    ),
+                    stderr: Stream.empty,
+                    exitCode: Deferred.await(releaseGate).pipe(Effect.as(0)),
+                  } as never),
+                ),
+            }),
+            Layer.mock(ThreadLaunchService.ThreadLaunchService)({
+              launch: () => Effect.die("bound gated task must not launch a fresh thread"),
+              isNonGitProject: () => Effect.succeed(false),
+            }),
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              getThreadShell: (id) =>
+                Effect.gen(function* () {
+                  // Race moveThreadTasks during post-gate bound-thread check (after findTask, before markRunning).
+                  if (id === boundThreadId && (yield* Deferred.isDone(releaseGate))) {
+                    const shouldMove = yield* Ref.modify(movedOnce, (done) =>
+                      done ? ([false, true] as const) : ([true, true] as const),
+                    );
+                    const service = yield* Ref.get(serviceRef);
+                    if (shouldMove && service !== null) {
+                      yield* service
+                        .moveThreadTasks({ threadIds: [boundThreadId], projectId: movedProjectId })
+                        .pipe(Effect.orDie);
+                    }
+                  }
+                  return id === boundThreadId
+                    ? ({
+                        projectId,
+                        archivedAt: null,
+                        deletedAt: null,
+                        runtimeMode: "full-access",
+                        interactionMode: "default",
+                      } as never)
+                    : null;
+                }),
+              sendToThread: () => Ref.update(sent, (n) => n + 1).pipe(Effect.as({} as never)),
+            }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+              namedProjectsRoot: "/projects",
+              isScratchProject: () => Effect.succeed(false),
+            }),
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        yield* Ref.set(serviceRef, service);
+        const { task } = yield* service.upsert({
+          id: ScheduledTaskId.make("task:gate-move-stale"),
+          title: "Watch bound",
+          prompt: "Investigate.",
+          enabled: true,
+          schedule: { type: "interval", everyMs: 60_000 },
+          projectId,
+          threadId: boundThreadId,
+          threadMode: "continue",
+          workspaceStrategy: { type: "root" },
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          gateScript: "echo alert",
+        });
+
+        const running = yield* Effect.forkChild(service.runNow({ id: task.id }).pipe(Effect.flip));
+        yield* Deferred.await(gateStarted);
+        yield* Deferred.succeed(releaseGate, undefined);
+
+        const rejected = yield* Fiber.join(running);
+        assert.isTrue(yield* Ref.get(movedOnce));
+        assert.include(rejected.message, "modified while the gate script was running");
+        assert.equal(yield* Ref.get(sent), 0);
       }).pipe(Effect.provide(layer));
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );

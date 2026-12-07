@@ -19,6 +19,7 @@ import {
   AuthSourceControlWriteScope,
   AuthTerminalReadScope,
   AuthTerminalOperateScope,
+  clientRpcRequiredScopes,
   CommandId,
   MessageId,
   ORCHESTRATION_V2_WS_METHODS,
@@ -972,5 +973,20 @@ it.effect("requires terminal operate scope when scheduledTasks.upsert sets a gat
       gateScript: "echo alert",
     });
     expect(handled).toBe(3);
+
+    // Malformed payloads must not throw during scope inspection, and still fail closed when gateScript is set.
+    expect(
+      clientRpcRequiredScopes(WS_METHODS.scheduledTasksUpsert, {
+        ...baseInput,
+        gateTimeoutSeconds: 301,
+      }),
+    ).toEqual([AuthOrchestrationOperateScope]);
+    expect(
+      clientRpcRequiredScopes(WS_METHODS.scheduledTasksUpsert, {
+        ...baseInput,
+        gateScript: "echo alert",
+        gateTimeoutSeconds: 301,
+      }),
+    ).toEqual([AuthOrchestrationOperateScope, AuthTerminalOperateScope]);
   }).pipe(Effect.scoped),
 );

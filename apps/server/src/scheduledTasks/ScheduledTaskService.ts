@@ -979,6 +979,7 @@ export const layer = Layer.effect(
       gateGuard?: {
         readonly createdAt: string;
         readonly updatedAt: string;
+        readonly projectId: ProjectId;
         readonly gateScript: string;
       },
     ) {
@@ -997,6 +998,7 @@ export const layer = Layer.effect(
               ? sql``
               : sql`AND created_at = ${gateGuard.createdAt}
                   AND updated_at = ${gateGuard.updatedAt}
+                  AND project_id = ${gateGuard.projectId}
                   AND gate_script IS ${gateGuard.gateScript}`
           }
         RETURNING task_id
@@ -1296,10 +1298,12 @@ export const layer = Layer.effect(
       },
       slot?: DateTime.DateTime,
       canOperateTerminal = true,
+      deferDueGate?: (task: ScheduledTask, slot: DateTime.DateTime) => Effect.Effect<void>,
     ) {
       // Read before reserving: nothing between the reservation and its release may fail.
       const startedAt = yield* localNow;
       const startedAtIso = iso(startedAt);
+      const deferredDueGate = yield* Ref.make<ScheduledTask | undefined>(undefined);
       const run = Effect.gen(function* () {
         // Re-read stale poll snapshots so deleted, paused or postponed tasks cannot fire.
         const active = yield* findTask(task.id);
@@ -1340,6 +1344,10 @@ export const layer = Layer.effect(
             (slot !== undefined &&
               DateTime.toEpochMillis(slot) > DateTime.toEpochMillis(startedAt)))
         ) {
+          return { task: active, threadId: null, dispatchFailed: false, gateSkipped: false };
+        }
+        if (deferDueGate !== undefined && active.gateScript != null && slot !== undefined) {
+          yield* Ref.set(deferredDueGate, active);
           return { task: active, threadId: null, dispatchFailed: false, gateSkipped: false };
         }
         // A thread that stays busy would otherwise collect one copy of the
@@ -1431,6 +1439,7 @@ export const layer = Layer.effect(
               WHERE task_id = ${active.id}
                 AND created_at = ${active.createdAt}
                 AND updated_at = ${active.updatedAt}
+                AND project_id = ${active.projectId}
                 AND gate_script IS ${gateScriptValue}
               RETURNING task_id
             `;
@@ -1512,6 +1521,7 @@ export const layer = Layer.effect(
           | {
               readonly createdAt: string;
               readonly updatedAt: string;
+              readonly projectId: ProjectId;
               readonly gateScript: string;
             }
           | undefined = undefined;
@@ -1589,7 +1599,7 @@ export const layer = Layer.effect(
             if (gateResult.diagnostics !== null) {
               yield* Effect.logDebug("Scheduled task gate script skipped with stderr diagnostics", {
                 taskId: active.id,
-                diagnostics: gateResult.diagnostics,
+                stderrBytes: Buffer.byteLength(gateResult.diagnostics, "utf8"),
               });
             }
             const skippedAt = yield* localNow;
@@ -1637,6 +1647,7 @@ export const layer = Layer.effect(
                 WHERE task_id = ${active.id}
                   AND created_at = ${active.createdAt}
                   AND updated_at = ${active.updatedAt}
+                  AND project_id = ${active.projectId}
                   AND gate_script IS ${gateScript}
                 RETURNING task_id
               `;
@@ -1699,6 +1710,7 @@ export const layer = Layer.effect(
           gateGuard = {
             createdAt: active.createdAt,
             updatedAt: active.updatedAt,
+            projectId: active.projectId,
             gateScript,
           };
           prompt = formatted.prompt;
@@ -1918,7 +1930,7 @@ export const layer = Layer.effect(
       );
 
       // Reserve and release as one bracket so an interrupt cannot leave the task marked busy.
-      return yield* Effect.acquireUseRelease(
+      const result = yield* Effect.acquireUseRelease(
         Ref.modify(activeRuns, (active) => {
           if (active.has(task.id)) return [false, active] as const;
           const next = new Set(active);
@@ -1940,6 +1952,11 @@ export const layer = Layer.effect(
               })
             : Effect.void,
       );
+      const deferred = yield* Ref.get(deferredDueGate);
+      if (deferred !== undefined && deferDueGate !== undefined && slot !== undefined) {
+        yield* deferDueGate(deferred, slot);
+      }
+      return result;
     });
 
     const rescheduleMissedRun = Effect.fn("ScheduledTaskService.rescheduleMissedRun")(function* (
@@ -2070,7 +2087,7 @@ export const layer = Layer.effect(
               }
               return task.gateScript != null
                 ? forkDueGatedTask(task, slot)
-                : runTask(task, "scheduled", undefined, slot);
+                : runTask(task, "scheduled", undefined, slot, true, forkDueGatedTask);
             }).pipe(
               Effect.catch((cause) =>
                 Effect.logWarning("Scheduled task run failed", { taskId: task.id, cause }),

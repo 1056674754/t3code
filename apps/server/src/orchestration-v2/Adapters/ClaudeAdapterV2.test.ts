@@ -9431,6 +9431,269 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       ),
   );
 
+  it.effect(
+    "rekeys device instruction and SubagentStart hook latches when init adopts a new native session id",
+    () =>
+      Effect.gen(function* () {
+        const now = yield* DateTime.now;
+        const runSubagentHook = (
+          options: ClaudeAdapterV2.ClaudeAgentSdkQueryOptions | undefined,
+          sessionId: string,
+        ) =>
+          Effect.promise(() =>
+            Promise.all(
+              (options?.hooks?.SubagentStart ?? []).flatMap((matcher) =>
+                matcher.hooks.map((hook) =>
+                  hook(
+                    {
+                      hook_event_name: "SubagentStart",
+                      agent_id: "agent-adopted-device",
+                      agent_type: "general-purpose",
+                      session_id: sessionId,
+                      transcript_path: "/transcript.jsonl",
+                      cwd: "/workspace",
+                    },
+                    undefined,
+                    { signal: new AbortController().signal },
+                  ),
+                ),
+              ),
+            ),
+          );
+
+        // 1. Root thread: adopts a new session id before a follow-up device turn latches the hook,
+        // then adopts a second id and keeps the latched hook active.
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const rootHarness = yield* makeWakeHarnessWithOptions({
+              freshQueueOnReopen: true,
+              close: Queue.shutdown,
+            });
+            yield* (yield* McpProviderSessions.McpProviderSessions).set({
+              environmentId: EnvironmentId.make("environment-claude-adopted-device-root"),
+              threadId: rootHarness.threadId,
+              providerSessionId: "mcp-session-claude-adopted-device-root",
+              providerInstanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
+              endpoint: "http://127.0.0.1:43123/mcp",
+              authorizationHeader: "Bearer secret-claude-token",
+              browserToolsAvailable: true,
+              capabilities: new Set(["device"]),
+            });
+
+            yield* rootHarness.runtime.startTurn(
+              makeClaudeTestTurnInput({
+                threadId: rootHarness.threadId,
+                providerThread: rootHarness.providerThread,
+                now,
+                attemptId: RunAttemptId.make("attempt-adopted-device-root-1"),
+                providerTurnOrdinal: 1,
+                title: "Auth cleanup",
+                text: "Fix the auth unit test.",
+                attachments: [],
+              }),
+            );
+            yield* rootHarness.offerAndWait(
+              claudeSdkFrame({
+                type: "system",
+                subtype: "init",
+                session_id: "adopted-device-root-1",
+                uuid: "00000000-0000-4000-8000-000000000711",
+              }),
+            );
+            const rootOptions = rootHarness.getOpenedOptions();
+            assert.deepEqual(yield* runSubagentHook(rootOptions, "adopted-device-root-1"), [{}]);
+            yield* Queue.offer(
+              rootHarness.processQueues[0]!,
+              makeResultFrame({
+                uuid: "00000000-0000-4000-8000-000000000712",
+                result: "Fixed.",
+              }),
+            );
+            assert.equal((yield* Queue.take(rootHarness.terminalReceipts)).status, "completed");
+            const adoptedRootThread = rootHarness.events.findLast(
+              (
+                event,
+              ): event is Extract<
+                (typeof rootHarness.events)[number],
+                { type: "provider_thread.updated" }
+              > =>
+                event.type === "provider_thread.updated" &&
+                event.providerThread.nativeThreadRef?.nativeId === "adopted-device-root-1",
+            )?.providerThread;
+            assert.isDefined(adoptedRootThread);
+
+            yield* rootHarness.runtime.startTurn(
+              makeClaudeTestTurnInput({
+                threadId: rootHarness.threadId,
+                providerThread: adoptedRootThread!,
+                now,
+                attemptId: RunAttemptId.make("attempt-adopted-device-root-2"),
+                providerTurnOrdinal: 2,
+                title: "Auth cleanup",
+                text: "Now check the layout in the iOS simulator.",
+                attachments: [],
+              }),
+            );
+            assert.lengthOf(rootHarness.processQueues, 1);
+            assert.deepEqual(yield* runSubagentHook(rootOptions, "adopted-device-root-1"), [
+              {
+                hookSpecificOutput: {
+                  hookEventName: "SubagentStart",
+                  additionalContext: T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH,
+                },
+              },
+            ]);
+            yield* rootHarness.offerAndWait(
+              claudeSdkFrame({
+                type: "system",
+                subtype: "init",
+                session_id: "adopted-device-root-2",
+                uuid: "00000000-0000-4000-8000-000000000713",
+              }),
+            );
+            assert.deepEqual(yield* runSubagentHook(rootOptions, "adopted-device-root-2"), [
+              {
+                hookSpecificOutput: {
+                  hookEventName: "SubagentStart",
+                  additionalContext: T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH,
+                },
+              },
+            ]);
+            yield* Queue.offer(
+              rootHarness.processQueues[0]!,
+              makeResultFrame({
+                uuid: "00000000-0000-4000-8000-000000000714",
+                result: "Checked.",
+              }),
+            );
+            assert.equal((yield* Queue.take(rootHarness.terminalReceipts)).status, "completed");
+          }),
+        );
+
+        // 2. Delegated subagent: latches both sets on turn 1, adopts a new session id, and stays
+        // latched on a non-device follow-up turn without reopening the process.
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const subagentHarness = yield* makeWakeHarnessWithOptions({
+              freshQueueOnReopen: true,
+              close: Queue.shutdown,
+            });
+            yield* (yield* McpProviderSessions.McpProviderSessions).set({
+              environmentId: EnvironmentId.make("environment-claude-adopted-device-subagent"),
+              threadId: subagentHarness.threadId,
+              providerSessionId: "mcp-session-claude-adopted-device-subagent",
+              providerInstanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
+              endpoint: "http://127.0.0.1:43123/mcp",
+              authorizationHeader: "Bearer secret-claude-token",
+              browserToolsAvailable: true,
+              capabilities: new Set(["device"]),
+            });
+            const parentThreadId = ThreadId.make("thread-claude-adopted-device-parent");
+            const subagentTurn = (
+              providerThread: OrchestrationV2ProviderThread,
+              attemptId: string,
+              providerTurnOrdinal: number,
+              text: string,
+            ) => {
+              const base = makeClaudeTestTurnInput({
+                threadId: subagentHarness.threadId,
+                providerThread,
+                now,
+                attemptId: RunAttemptId.make(attemptId),
+                providerTurnOrdinal,
+                title: "Auth cleanup",
+                text,
+                attachments: [],
+              });
+              return {
+                ...base,
+                appThread: {
+                  ...base.appThread,
+                  lineage: {
+                    parentThreadId,
+                    relationshipToParent: "subagent" as const,
+                    rootThreadId: parentThreadId,
+                  },
+                },
+              };
+            };
+
+            yield* subagentHarness.runtime.startTurn(
+              subagentTurn(
+                subagentHarness.providerThread,
+                "attempt-adopted-device-subagent-1",
+                1,
+                "Check the layout in the iOS simulator.",
+              ),
+            );
+            yield* subagentHarness.offerAndWait(
+              claudeSdkFrame({
+                type: "system",
+                subtype: "init",
+                session_id: "adopted-device-subagent-1",
+                uuid: "00000000-0000-4000-8000-000000000715",
+              }),
+            );
+            const subagentOptions = subagentHarness.getOpenedOptions();
+            yield* Queue.offer(
+              subagentHarness.processQueues[0]!,
+              makeResultFrame({
+                uuid: "00000000-0000-4000-8000-000000000716",
+                result: "Checked.",
+              }),
+            );
+            assert.equal((yield* Queue.take(subagentHarness.terminalReceipts)).status, "completed");
+            const adoptedSubagentThread = subagentHarness.events.findLast(
+              (
+                event,
+              ): event is Extract<
+                (typeof subagentHarness.events)[number],
+                { type: "provider_thread.updated" }
+              > =>
+                event.type === "provider_thread.updated" &&
+                event.providerThread.nativeThreadRef?.nativeId === "adopted-device-subagent-1",
+            )?.providerThread;
+            assert.isDefined(adoptedSubagentThread);
+
+            yield* subagentHarness.runtime.startTurn(
+              subagentTurn(
+                adoptedSubagentThread!,
+                "attempt-adopted-device-subagent-2",
+                2,
+                "Summarize the changes.",
+              ),
+            );
+            assert.lengthOf(subagentHarness.processQueues, 1);
+            assert.deepEqual(yield* runSubagentHook(subagentOptions, "adopted-device-subagent-1"), [
+              {
+                hookSpecificOutput: {
+                  hookEventName: "SubagentStart",
+                  additionalContext: T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH,
+                },
+              },
+            ]);
+            yield* Queue.offer(
+              subagentHarness.processQueues[0]!,
+              makeResultFrame({
+                uuid: "00000000-0000-4000-8000-000000000717",
+                result: "Done.",
+              }),
+            );
+            assert.equal((yield* Queue.take(subagentHarness.terminalReceipts)).status, "completed");
+          }),
+        );
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
+
   it.effect("merges cumulative stream usage into the message_start counts", () =>
     Effect.gen(function* () {
       const harness = yield* makeWakeHarnessWithOptions({

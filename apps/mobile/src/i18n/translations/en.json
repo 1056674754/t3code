@@ -2819,6 +2819,8 @@
   "a401b88ac0ef40f3": "Invalid filter",
   "29b296900c01419b": "Invalid webhook settings",
   "01df4954e6f6ed98": "Each dedupe key must contain a valid request placeholder. The coalesce window must be whole seconds from 10 to 3600, or blank.",
+  "99123ce67e918294": "Gate script unavailable",
+  "f0cf071f1f02147e": "Clear the gate script or switch permissions to Full access before saving.",
   "594ebd2dd5148571": "Invalid gate timeout",
   "e378d039aff3e652": [
     "Enter whole seconds from ",

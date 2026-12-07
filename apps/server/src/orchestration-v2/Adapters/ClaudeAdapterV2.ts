@@ -7389,6 +7389,12 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           if (possibleEarlyWakeNativeThreads.delete(fromId)) {
             possibleEarlyWakeNativeThreads.add(toId);
           }
+          if (deviceInstructionsLatchedThreads.delete(fromId)) {
+            deviceInstructionsLatchedThreads.add(toId);
+          }
+          if (subagentDeviceHookLatchedThreads.delete(fromId)) {
+            subagentDeviceHookLatchedThreads.add(toId);
+          }
           const signInPrefix = mcpSignInKey(fromId, "");
           const rekeyedSignIns: Array<string> = [];
           for (const key of announcedMcpSignIns) {
@@ -15044,6 +15050,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               : claudeSdkLaunchArgSettings(launchArgSettings),
             mcpOverrides.sdkSettings,
           );
+          let liveContext: ClaudeLiveQueryContext | undefined;
           const queryOptions = makeClaudeQueryOptions({
             agentFeedback: turnInput.agentFeedback ?? "off",
             modelSelection: turnInput.modelSelection,
@@ -15079,7 +15086,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               : { mcpServers: mcpOverrides.mcpServers }),
             deviceToolsAvailable,
             includeSubagentDeviceInstructions: () =>
-              subagentDeviceHookLatchedThreads.has(nativeThreadId),
+              subagentDeviceHookLatchedThreads.has(liveContext?.nativeThreadId ?? nativeThreadId),
             permissionMode: queryPolicy.permissionMode,
             ...(queryPolicy.allowDangerouslySkipPermissions === undefined
               ? {}
@@ -15193,6 +15200,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             emittedMessageUuids: new Set(),
             transcriptPath: undefined,
           };
+          liveContext = context;
           // One step, so the replaced process cannot exit between the install and the handoff.
           yield* Ref.update(queryContext, (replaced) => {
             if (replaced !== null) {

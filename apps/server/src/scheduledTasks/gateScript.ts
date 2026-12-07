@@ -93,13 +93,13 @@ function buildOutputPreview(output: string): string | null {
 }
 
 function normalizeGateStateJson(raw: string): string | null {
-  if (raw.trim().length === 0 || Buffer.byteLength(raw, "utf8") > MAX_GATE_STATE_BYTES) {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || Buffer.byteLength(raw, "utf8") > MAX_GATE_STATE_BYTES) {
     return null;
   }
   try {
-    const parsed: unknown = JSON.parse(raw);
-    const normalized = JSON.stringify(parsed);
-    return normalized ?? null;
+    JSON.parse(trimmed);
+    return trimmed;
   } catch {
     return null;
   }

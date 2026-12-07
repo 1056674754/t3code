@@ -2858,6 +2858,8 @@
   "a401b88ac0ef40f3": "Filtro no válido",
   "29b296900c01419b": "Ajustes de webhook no válidos",
   "01df4954e6f6ed98": "Cada clave de deduplicación debe contener un marcador de solicitud válido. La ventana de agrupación debe ser de segundos enteros entre 10 y 3600, o quedar en blanco.",
+  "99123ce67e918294": "Script de filtro no disponible",
+  "f0cf071f1f02147e": "Borra el script de filtro o cambia los permisos a Acceso completo antes de guardar.",
   "594ebd2dd5148571": "Tiempo de espera del filtro no válido",
   "e378d039aff3e652": [
     "Introduce segundos enteros del ",

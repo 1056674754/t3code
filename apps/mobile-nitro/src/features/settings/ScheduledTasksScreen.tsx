@@ -714,6 +714,19 @@ function ScheduledTaskEditor(props: {
       fullAccessDenial === undefined &&
       currentRuntimeMode === "full-access" &&
       effectiveInteractionMode === "default";
+    if (
+      offersGateScripts &&
+      !canSubmitGateScript &&
+      trimmedGateScript !== "" &&
+      trimmedGateScript !== (task?.gateScript ?? "").trim()
+    ) {
+      void showAlert(
+        m(msg("Gate script unavailable")),
+        fullAccessDenial ??
+          m(msg("Clear the gate script or switch permissions to Full access before saving.")),
+      );
+      return;
+    }
     const gateTimeoutSeconds = canSubmitGateScript
       ? parseScheduledTaskGateTimeout(trimmedGateScript, currentDraft.gateTimeoutSeconds)
       : null;

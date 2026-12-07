@@ -881,10 +881,18 @@ const registerPreviewSnapshot = Effect.fn("McpHttpServer.registerPreviewSnapshot
                 ...(screenshotPath === undefined ? {} : { screenshotPath }),
               };
               const bounded = boundSnapshotMetadata(metadata);
-              // Include providerSessionId so a fresh context or provider switch always receives a full baseline.
+              const activeProviderThreadId =
+                invocation.thread !== undefined
+                  ? yield* threads.getThreadShell(invocation.thread.threadId).pipe(
+                      Effect.map((shell) => shell?.activeProviderThreadId ?? null),
+                      Effect.orElseSucceed(() => null),
+                    )
+                  : null;
+              // Include providerSessionId and activeProviderThreadId so a fresh context
+              // (including multi-thread sessions like Codex) or provider switch gets a full baseline.
               const sessionScope =
                 invocation.thread !== undefined
-                  ? `${invocation.thread.threadId}:${invocation.thread.providerSessionId}`
+                  ? `${invocation.thread.threadId}:${invocation.thread.providerSessionId}:${activeProviderThreadId ?? ""}`
                   : invocation.requestNamespace;
               const cacheKey = `${sessionScope}:${typeof payload?.tabId === "string" ? payload.tabId : "default"}`;
               const previous = lastSnapshots.get(cacheKey);

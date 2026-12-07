@@ -2828,6 +2828,8 @@
   "a401b88ac0ef40f3": "Ungültiger Filter",
   "29b296900c01419b": "Ungültige Webhook-Einstellungen",
   "01df4954e6f6ed98": "Jeder Deduplizierungsschlüssel muss einen gültigen Anfrage-Platzhalter enthalten. Das Zusammenfassungsfenster muss in ganzen Sekunden von 10 bis 3600 angegeben werden oder leer sein.",
+  "99123ce67e918294": "Gate-Skript nicht verfügbar",
+  "f0cf071f1f02147e": "Lösche das Gate-Skript oder stelle die Berechtigungen vor dem Speichern auf Vollzugriff um.",
   "594ebd2dd5148571": "Ungültiges Gate-Zeitlimit",
   "e378d039aff3e652": [
     "Gib ganze Sekunden von ",

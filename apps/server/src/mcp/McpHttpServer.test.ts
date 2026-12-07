@@ -14,6 +14,7 @@ import {
   ProjectId,
   ProviderInstanceId,
   ProviderInteractionMode,
+  ProviderThreadId,
   RuntimeMode,
   ThreadId,
 } from "@t3tools/contracts";
@@ -24,6 +25,7 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
+import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as Tracer from "effect/Tracer";
@@ -2325,4 +2327,86 @@ it.effect(
         });
       }),
     ).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "isolates preview_snapshot diff baselines across activeProviderThreadId changes on the same providerSessionId",
+  () =>
+    Effect.gen(function* () {
+      const activeProviderThreadId = yield* Ref.make(ProviderThreadId.make("provider-thread-1"));
+      const threadsLayer = Layer.mock(ThreadManagementService.ThreadManagementService)({
+        getThreadShell: (id) =>
+          Ref.get(activeProviderThreadId).pipe(
+            Effect.map((providerThreadId) => ({
+              ...McpToolAccessTestkit.liveThreadShell(id),
+              activeProviderThreadId: providerThreadId,
+            })),
+          ),
+      });
+      const customLayer = McpHttpServer.layerPreviewToolkit.pipe(
+        Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+        Layer.provideMerge(threadsLayer),
+        Layer.provideMerge(PreviewAutomationBroker.layer),
+        Layer.provideMerge(
+          ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-http-server-fresh-ctx-" }),
+        ),
+        Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+      );
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const server = yield* McpServer.McpServer;
+          const broker = yield* PreviewAutomationBroker.PreviewAutomationBroker;
+          const connected = yield* Deferred.make<void>();
+          const png =
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=";
+          const snapshot = {
+            ...snapshotResult,
+            title: "Dashboard",
+            visibleText: "Item 0",
+            accessibilityTree: '- button "Item 0" [ref=t3-abcd1234-1-e1]',
+            screenshot: { mimeType: "image/png", data: png, width: 1, height: 1 },
+          };
+          const events = yield* broker.connect({ clientId: "mcp-fresh-ctx-client", environmentId });
+          yield* Stream.runForEach(events, (event) => {
+            if (event.type === "connected") return Deferred.succeed(connected, undefined);
+            return broker.respond({
+              clientId: "mcp-fresh-ctx-client",
+              connectionId: event.connectionId,
+              requestId: event.request.requestId,
+              ok: true,
+              result: snapshot,
+            });
+          }).pipe(Effect.forkScoped);
+          yield* Deferred.await(connected);
+
+          const callCodexSnapshot = () =>
+            server
+              .callTool({ name: "preview_snapshot", arguments: { tabId: alternateTabId } })
+              .pipe(
+                Effect.provideService(McpInvocationContext.McpInvocationContext, {
+                  ...invocation,
+                  thread: { ...invocation.thread, providerSessionId: "codex-shared-session" },
+                }),
+                Effect.provideService(McpSchema.McpServerClient, client),
+              );
+
+          const first = yield* callCodexSnapshot();
+          expect(first.structuredContent).toMatchObject({
+            accessibilityTree: expect.stringContaining("[ref=t3-abcd1234-1-e1]"),
+          });
+
+          const second = yield* callCodexSnapshot();
+          expect(second.structuredContent).toMatchObject({ unchanged: true });
+
+          // Fresh context (/clear or fresh_session) creates a new ProviderThread on the same Codex session.
+          yield* Ref.set(activeProviderThreadId, ProviderThreadId.make("provider-thread-2"));
+          const freshContext = yield* callCodexSnapshot();
+          expect(freshContext.structuredContent).not.toHaveProperty("unchanged");
+          expect(freshContext.structuredContent).not.toHaveProperty("diff");
+          expect(freshContext.structuredContent).toMatchObject({
+            accessibilityTree: expect.stringContaining("[ref=t3-abcd1234-1-e1]"),
+          });
+        }),
+      ).pipe(Effect.provide(customLayer));
+    }),
 );

@@ -2988,6 +2988,8 @@
   "a401b88ac0ef40f3": "Nieprawidłowy filtr",
   "29b296900c01419b": "Nieprawidłowe ustawienia webhooka",
   "01df4954e6f6ed98": "Każdy klucz dedupe musi zawierać prawidłowy placeholder żądania. Okno scalania musi być pełnymi sekundami od 10 do 3600 albo puste.",
+  "99123ce67e918294": "Skrypt bramki niedostępny",
+  "f0cf071f1f02147e": "Przed zapisaniem wyczyść skrypt bramki lub przełącz uprawnienia na Pełny dostęp.",
   "594ebd2dd5148571": "Nieprawidłowy limit czasu bramki",
   "e378d039aff3e652": ["Podaj pełne sekundy od ", ["min"], " do ", ["max"], " albo zostaw puste."],
   "cc96c451cbd93a5f": "Niekompletne zadanie",

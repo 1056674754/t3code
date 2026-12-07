@@ -2875,6 +2875,8 @@
   "a401b88ac0ef40f3": "Filtre non valide",
   "29b296900c01419b": "Paramètres du webhook non valides",
   "01df4954e6f6ed98": "Chaque clé de déduplication doit contenir un espace réservé de requête valide. La fenêtre de regroupement doit être un nombre entier de secondes entre 10 et 3600, ou vide.",
+  "99123ce67e918294": "Script de contrôle indisponible",
+  "f0cf071f1f02147e": "Effacez le script de contrôle ou passez les autorisations sur Accès complet avant d'enregistrer.",
   "594ebd2dd5148571": "Délai du contrôle invalide",
   "e378d039aff3e652": [
     "Saisissez un nombre entier de secondes entre ",

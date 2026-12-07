@@ -2828,6 +2828,8 @@
   "a401b88ac0ef40f3": "Ogiltigt filter",
   "29b296900c01419b": "Ogiltiga webhook-inställningar",
   "01df4954e6f6ed98": "Varje dedupliceringsnyckel måste innehålla en giltig platshållare för begäran. Sammanslagningsfönstret måste vara hela sekunder från 10 till 3600, eller tomt.",
+  "99123ce67e918294": "Spärrskript inte tillgängligt",
+  "f0cf071f1f02147e": "Rensa spärrskriptet eller ändra behörigheter till Full åtkomst innan du sparar.",
   "594ebd2dd5148571": "Ogiltig tidsgräns för spärr",
   "e378d039aff3e652": [
     "Ange hela sekunder från ",
