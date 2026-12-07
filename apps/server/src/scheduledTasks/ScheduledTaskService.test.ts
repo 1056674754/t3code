@@ -7,7 +7,9 @@ import { assert, it } from "@effect/vitest";
 import {
   AuthTerminalOperateScope,
   ProjectId,
+  type ProviderInteractionMode,
   ProviderInstanceId,
+  type RuntimeMode,
   ScheduledTaskError,
   ScheduledTaskId,
   type ScheduledTaskUpsertInput,
@@ -45,8 +47,21 @@ const isScheduledTaskError = Schema.is(ScheduledTaskError);
 
 const threadShell = (
   projectId: ProjectId,
-  state: { archivedAt?: string | null; deletedAt?: string | null } = {},
-) => ({ projectId, archivedAt: null, deletedAt: null, ...state }) as never;
+  state: {
+    archivedAt?: string | null;
+    deletedAt?: string | null;
+    runtimeMode?: RuntimeMode;
+    interactionMode?: ProviderInteractionMode;
+  } = {},
+) =>
+  ({
+    projectId,
+    archivedAt: null,
+    deletedAt: null,
+    runtimeMode: "full-access" as const,
+    interactionMode: "default" as const,
+    ...state,
+  }) as never;
 
 const insertRow = (
   sql: SqlClient.SqlClient,
@@ -1618,7 +1633,7 @@ it.effect(
   () =>
     Effect.gen(function* () {
       const launched = yield* Ref.make(0);
-      const failShellLookup = yield* Ref.make(false);
+      const boundShellState = yield* Ref.make<"ok" | "error" | "missing" | "deleted">("ok");
       const projectId = ProjectId.make("project:gate-auth-scope");
       const boundThreadId = ThreadId.make("thread:gate-bound");
       const layer = ScheduledTaskService.layer.pipe(
@@ -1640,12 +1655,20 @@ it.effect(
             }),
             Layer.mock(ThreadManagementService.ThreadManagementService)({
               getThreadShell: (id) =>
-                Ref.get(failShellLookup).pipe(
-                  Effect.flatMap((shouldFail) =>
-                    shouldFail
-                      ? Effect.fail(new Error("projection read failed") as never)
-                      : Effect.succeed(id === boundThreadId ? threadShell(projectId) : null),
-                  ),
+                Ref.get(boundShellState).pipe(
+                  Effect.flatMap((state) => {
+                    if (state === "error") {
+                      return Effect.fail(new Error("projection read failed") as never);
+                    }
+                    if (id !== boundThreadId || state === "missing") {
+                      return Effect.succeed(null);
+                    }
+                    return Effect.succeed(
+                      threadShell(projectId, {
+                        deletedAt: state === "deleted" ? "2026-10-01T00:00:00.000Z" : null,
+                      }),
+                    );
+                  }),
                 ),
             }),
             Layer.mock(SecretRequests.SecretRequests)({}),
@@ -1725,7 +1748,7 @@ it.effect(
         );
         assert.isTrue(resumed.task.enabled);
 
-        // Bound gated tasks fail closed when getThreadShell errors.
+        // Bound gated tasks fail closed when getThreadShell returns null, a deleted thread, or an error.
         const { task: bound } = yield* service.upsert({
           ...baseInput,
           id: ScheduledTaskId.make("task:gate-bound-error"),
@@ -1733,10 +1756,123 @@ it.effect(
           threadMode: "continue",
           gateScript: "echo alert",
         });
-        yield* Ref.set(failShellLookup, true);
-        const boundRunDenied = yield* service.runNow({ id: bound.id }).pipe(Effect.flip);
-        assert.include(boundRunDenied.message, "Could not verify bound thread permissions");
+        for (const state of ["missing", "deleted", "error"] as const) {
+          yield* Ref.set(boundShellState, state);
+          const boundRunDenied = yield* service.runNow({ id: bound.id }).pipe(Effect.flip);
+          assert.include(boundRunDenied.message, "Could not verify bound thread permissions");
+        }
         assert.equal(yield* Ref.get(launched), 0);
+
+        // Unbound gated tasks remain allowed even when getThreadShell returns null.
+        yield* Ref.set(boundShellState, "missing");
+        const { task: unbound } = yield* service.upsert({
+          ...baseInput,
+          id: ScheduledTaskId.make("task:gate-unbound-ok"),
+          threadId: null,
+          gateScript: "echo alert",
+        });
+        const unboundRun = yield* service.runNow({ id: unbound.id });
+        assert.isNotNull(unboundRun.threadId);
+        assert.equal(yield* Ref.get(launched), 1);
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect(
+  "does not overwrite cleared gate_state_json when an in-flight launch races with clearing and re-adding the same gateScript",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const launchStarted = yield* Deferred.make<void>();
+      const releaseLaunch = yield* Deferred.make<void>();
+      const projectId = ProjectId.make("project:gate-gen-race");
+      const layer = ScheduledTaskService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            ManagedPolicy.layerTest(),
+            NodeServices.layer,
+            NodeCrypto.layer,
+            Scheduler.layer,
+            Layer.mock(ProjectStore.ProjectStoreV2)({
+              get: () => Effect.succeedSome({ workspaceRoot: process.cwd() } as never),
+            }),
+            Layer.mock(ThreadLaunchService.ThreadLaunchService)({
+              launch: () =>
+                Deferred.succeed(launchStarted, undefined).pipe(
+                  Effect.andThen(Deferred.await(releaseLaunch)),
+                  Effect.as({ threadId: ThreadId.make("thread:gate-gen-race") } as never),
+                ),
+              isNonGitProject: () => Effect.succeed(false),
+            }),
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              getThreadShell: () => Effect.succeed(null),
+            }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+              namedProjectsRoot: "/projects",
+              isScratchProject: () => Effect.succeed(false),
+            }),
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const script = `printf '{"cursor":1}' > "$T3_GATE_STATE_FILE"; echo alert`;
+        const baseInput: ScheduledTaskUpsertInput = {
+          id: ScheduledTaskId.make("task:gate-gen-race"),
+          title: "Watch cursor",
+          prompt: "Inspect.",
+          enabled: true,
+          schedule: { type: "interval", everyMs: 60_000 },
+          projectId,
+          workspaceStrategy: { type: "root" },
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+        };
+        const { task } = yield* service.upsert({ ...baseInput, gateScript: script });
+
+        const running = yield* Effect.forkChild(service.runNow({ id: task.id }));
+        yield* Deferred.await(launchStarted);
+
+        // Clear and re-add the exact same gateScript while threadLaunch.launch is still in flight.
+        yield* service.upsert({ ...baseInput, gateScript: null });
+        yield* service.upsert({ ...baseInput, gateScript: script });
+
+        yield* Deferred.succeed(releaseLaunch, undefined);
+        const completed = yield* Fiber.join(running);
+        assert.isNotNull(completed.threadId);
+        assert.equal(completed.task.lastRunStatus, "succeeded");
+        assert.equal(completed.task.runCount, 1);
+
+        const [afterRace] = yield* sql<{
+          readonly gate_state_json: string | null;
+          readonly gate_generation: number;
+          readonly last_gate_outcome: string | null;
+          readonly last_gate_output_preview: string | null;
+        }>`
+          SELECT gate_state_json, gate_generation, last_gate_outcome, last_gate_output_preview
+          FROM scheduled_tasks
+          WHERE task_id = ${task.id}
+        `;
+        assert.isNull(afterRace?.gate_state_json ?? null);
+        assert.equal(afterRace?.gate_generation, 2);
+        assert.isNull(afterRace?.last_gate_outcome ?? null);
+        assert.isNull(afterRace?.last_gate_output_preview ?? null);
+
+        // A subsequent clean run sees gate_generation = 2, commits gate state, and increments to 3.
+        const secondRun = yield* service.runNow({ id: task.id });
+        assert.isNotNull(secondRun.threadId);
+        const [afterSecond] = yield* sql<{
+          readonly gate_state_json: string | null;
+          readonly gate_generation: number;
+        }>`
+          SELECT gate_state_json, gate_generation
+          FROM scheduled_tasks
+          WHERE task_id = ${task.id}
+        `;
+        assert.equal(afterSecond?.gate_state_json, '{"cursor":1}');
+        assert.equal(afterSecond?.gate_generation, 3);
       }).pipe(Effect.provide(layer));
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );

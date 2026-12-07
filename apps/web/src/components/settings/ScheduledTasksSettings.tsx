@@ -1735,6 +1735,18 @@ function ScheduledTaskEditorForm({
     const trimmedGateScript = draft.gateScript.trim();
     const canSubmitGateScript =
       canEditGateScript && readEnvironmentScope(environmentId, AuthTerminalOperateScope);
+    if (
+      !canSubmitGateScript &&
+      trimmedGateScript !== "" &&
+      trimmedGateScript !== (task?.gateScript ?? "").trim()
+    ) {
+      reportFailure(
+        gt`Gate script unavailable`,
+        fullAccessDenial ??
+          gt`This environment cannot save a gate script. Clear the gate script before saving.`,
+      );
+      return;
+    }
     const parsedGateTimeout = canSubmitGateScript
       ? parseScheduledTaskGateTimeout(trimmedGateScript, draft.gateTimeoutSeconds)
       : null;
@@ -2017,7 +2029,7 @@ function ScheduledTaskEditorForm({
             />
           </Field>
 
-          {offersGateScripts && (canEditGateScript || draft.gateScript.trim() !== "") ? (
+          {canEditGateScript || draft.gateScript.trim() !== "" ? (
             <Field
               label={gt`Zero-token gate script`}
               hint={gt`optional`}

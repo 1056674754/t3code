@@ -1096,3 +1096,94 @@ it.effect(
       );
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
+
+it.effect(
+  "completes stale recovered webhook delivery without overwriting cleared gate_state_json after gateScript clear and re-add",
+  () =>
+    Effect.gen(function* () {
+      const launchGate = yield* Deferred.make<void>();
+      const workers = new Map<string, Effect.Effect<void>>();
+      yield* withService(
+        ({ service, launches, sql }) =>
+          Effect.gen(function* () {
+            const script = `printf '{"cursor":42}' > "$T3_GATE_STATE_FILE"; echo "gate-alert-42"`;
+            const baseInput = yield* webhookTaskInput({
+              schedule: {
+                type: "webhook",
+                dedupe: {
+                  coalesceKey: "{{headers.content-type}}",
+                  coalesceWindowSeconds: 10,
+                },
+              },
+              gateScript: script,
+            });
+            const { task } = yield* service.upsert(baseInput);
+            yield* service.triggerWebhook(requestFor(task));
+            yield* TestClock.adjust("10 seconds");
+            yield* workers.get("webhook-coalescing")!;
+
+            // Delivery is parked in 'running' with expectedGateGeneration = 0 and cursor 42.
+            yield* Queue.take(launches);
+
+            const recoveredDone = yield* Deferred.make<void>();
+            const recoveryTracer = Tracer.make({
+              span: (options) => {
+                const span = new Tracer.NativeSpan(options);
+                const end = span.end.bind(span);
+                span.end = (...args) => {
+                  end(...args);
+                  if (span.name === "ScheduledTaskService.dispatchPendingWebhook") {
+                    Deferred.doneUnsafe(recoveredDone, Effect.void);
+                  }
+                };
+                return span;
+              },
+            });
+            const restartedWorkers = new Map<string, Effect.Effect<void>>();
+            yield* withService(
+              ({ service: recoveredService, launches: recoveredLaunches }) =>
+                Effect.gen(function* () {
+                  // Before stale recovery completes, clear and re-add the same gateScript text.
+                  yield* recoveredService.upsert({
+                    ...baseInput,
+                    id: task.id,
+                    gateScript: null,
+                  });
+                  yield* recoveredService.upsert({
+                    ...baseInput,
+                    id: task.id,
+                    gateScript: script,
+                  });
+
+                  yield* restartedWorkers.get("webhook-coalescing")!;
+                  yield* Queue.take(recoveredLaunches);
+                  yield* Deferred.await(recoveredDone);
+
+                  const [recoveredTask] = (yield* recoveredService.list()).tasks;
+                  assert.equal(recoveredTask?.lastRunStatus, "succeeded");
+                  assert.equal(recoveredTask?.runCount, 1);
+                  assert.isNull(recoveredTask?.lastGateOutcome ?? null);
+                  const [taskAfterRecovery] = yield* sql<{
+                    readonly gate_state_json: string | null;
+                    readonly gate_generation: number;
+                  }>`
+                    SELECT gate_state_json, gate_generation
+                    FROM scheduled_tasks
+                    WHERE task_id = ${task.id}
+                  `;
+                  assert.isNull(taskAfterRecovery?.gate_state_json ?? null);
+                  assert.equal(taskAfterRecovery?.gate_generation, 2);
+                  assert.equal(
+                    (yield* sql`SELECT * FROM scheduled_task_webhook_pending`).length,
+                    0,
+                  );
+                }),
+              { sql, workers: restartedWorkers, enableGateExecution: true },
+            ).pipe(Effect.withTracer(recoveryTracer));
+
+            yield* Deferred.succeed(launchGate, undefined);
+          }),
+        { workers, gate: launchGate, enableGateExecution: true },
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);

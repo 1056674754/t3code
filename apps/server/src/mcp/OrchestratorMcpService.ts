@@ -2608,6 +2608,16 @@ const make = Effect.gen(function* () {
       ? ceiling
       : runtimeMode;
 
+  const canOperateGateScriptForCaller = (
+    scope: McpInvocationScope,
+    limits: {
+      readonly runtimeMode: RuntimeMode;
+      readonly interactionMode: ProviderInteractionMode;
+    },
+  ): boolean =>
+    clampRuntimeModeByCeiling(limits.runtimeMode, scope.runtimeModeCeiling) === "full-access" &&
+    limits.interactionMode === "default";
+
   const requireFullAccessForGateScript = (
     scope: McpInvocationScope,
     gateScript: string | null | undefined,
@@ -2617,18 +2627,17 @@ const make = Effect.gen(function* () {
     },
   ) => {
     if (gateScript == null) return Effect.void;
+    if (canOperateGateScriptForCaller(scope, limits)) return Effect.void;
     const effectiveRuntimeMode = clampRuntimeModeByCeiling(
       limits.runtimeMode,
       scope.runtimeModeCeiling,
     );
-    return effectiveRuntimeMode === "full-access" && limits.interactionMode === "default"
-      ? Effect.void
-      : Effect.fail(
-          failure(
-            "capability_denied",
-            `Setting gateScript runs shell commands on the server and requires full-access/default access. This caller is limited to ${effectiveRuntimeMode}/${limits.interactionMode}.`,
-          ),
-        );
+    return Effect.fail(
+      failure(
+        "capability_denied",
+        `Setting gateScript runs shell commands on the server and requires full-access/default access. This caller is limited to ${effectiveRuntimeMode}/${limits.interactionMode}.`,
+      ),
+    );
   };
 
   const validateScheduledTaskWorkspaceStrategy = Effect.fn(
@@ -2793,11 +2802,14 @@ const make = Effect.gen(function* () {
           }
         }
       }
+      const canOperateGateScript = canOperateGateScriptForCaller(scope, limits);
       const { task } = yield* scheduledTasks
-        .upsert(upsertInput)
+        .upsert(upsertInput, { canOperateTerminal: canOperateGateScript })
         .pipe(
           Effect.mapError((error) =>
-            failure("orchestration_error", `Could not schedule task: ${error.message}`),
+            error._tag === "EnvironmentAuthorizationError"
+              ? failure("capability_denied", error.message)
+              : failure("orchestration_error", `Could not schedule task: ${error.message}`),
           ),
         );
       return yield* summarizeScheduledTask(scope, { parent, limits }, task);
@@ -2929,11 +2941,17 @@ const make = Effect.gen(function* () {
           createdBy: existing.createdBy,
           creationSource: existing.creationSource,
         };
+        const canOperateGateScript = canOperateGateScriptForCaller(scope, limits);
         const { task } = yield* scheduledTasks
-          .upsert(upsertInput)
+          .upsert(upsertInput, { canOperateTerminal: canOperateGateScript })
           .pipe(
             Effect.mapError((error) =>
-              failure("orchestration_error", `Could not update scheduled task: ${error.message}`),
+              error._tag === "EnvironmentAuthorizationError"
+                ? failure("capability_denied", error.message)
+                : failure(
+                    "orchestration_error",
+                    `Could not update scheduled task: ${error.message}`,
+                  ),
             ),
           );
         return scheduledTaskSummary(task, false);

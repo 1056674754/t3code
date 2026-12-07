@@ -18973,6 +18973,8 @@
   "5c0fceefa6b12b2c": "Este ambiente roda uma versão antiga do T3 Code. Atualize-o para agendar uma tarefa única ou escolha outro agendamento.",
   "99799e968e7056d2": "O caminho do checkout é obrigatório",
   "cab08d42617e77cc": "Informe o caminho do checkout em que executar.",
+  "99123ce67e918294": "Script de gate indisponível",
+  "c741813dfc03e80f": "Este ambiente não pode salvar um script de gate. Limpe o script de gate antes de salvar.",
   "594ebd2dd5148571": "Tempo limite do gate inválido",
   "e378d039aff3e652": [
     "Informe segundos inteiros de ",

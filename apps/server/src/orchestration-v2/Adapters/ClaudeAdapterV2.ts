@@ -6035,6 +6035,7 @@ interface ClaudeLiveQueryContext {
   readonly query: ClaudeAgentSdkQuerySession;
   readonly queryPolicyKey: string;
   readonly queryPolicyKeyWithoutWorkspace: string;
+  readonly deviceToolsAvailable: boolean;
   selection: CompiledClaudeModelSelection;
   // A model change made during a turn; applied when the turn settles, before a wake can start.
   pendingSelection: CompiledClaudeModelSelection | undefined;
@@ -14785,19 +14786,21 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               taskText: turnInput.message.text,
               title: turnInput.appThread.title,
             });
-          if (deviceToolsAvailable) {
-            deviceInstructionsLatchedThreads.add(nativeThreadId);
-          }
-          if (
-            shouldIncludeDeviceInstructions({
-              hasDeviceCapability,
-              isSubagent: true,
-              taskText: turnInput.message.text,
-              title: turnInput.appThread.title,
-            })
-          ) {
-            subagentDeviceHookLatchedThreads.add(nativeThreadId);
-          }
+          const shouldLatchSubagentDeviceHook = shouldIncludeDeviceInstructions({
+            hasDeviceCapability,
+            isSubagent: true,
+            taskText: turnInput.message.text,
+            title: turnInput.appThread.title,
+          });
+          const latchDeviceInstructions = (active: ClaudeLiveQueryContext) => {
+            if (!active.deviceToolsAvailable) return;
+            if (deviceToolsAvailable) {
+              deviceInstructionsLatchedThreads.add(active.nativeThreadId);
+            }
+            if (shouldLatchSubagentDeviceHook) {
+              subagentDeviceHookLatchedThreads.add(active.nativeThreadId);
+            }
+          };
           // Claude Code defers its goal Stop hook only for its own background tasks, so a goal
           // re-prompts in a loop while T3 work that will wake this thread is still running.
           const onStop: HookCallback = () =>
@@ -14828,7 +14831,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             queryPolicy,
             mcpOverrides,
             undefined,
-            deviceToolsAvailable,
+            false,
           );
           const resumeSessionAt = yield* getNativeConversationHeadId(turnInput.providerThread);
           const existing = yield* Ref.get(queryContext);
@@ -14854,9 +14857,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               // The wake is already in flight on the process's model; this applies to later wakes.
               yield* applySelectionBeforeWake(existing, continuationSelection);
             }
+            latchDeviceInstructions(existing);
             return existing;
           }
-          // A changed folder list alone must not end background work; a later process picks it up.
+          // A changed folder list or device-instruction toggle alone must not end background work; a later process picks it up.
           const queryPolicyKey =
             existing !== null &&
             existing.nativeThreadId === nativeThreadId &&
@@ -14970,6 +14974,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 );
             }
             if ((yield* Ref.get(queryContext)) === existing && !existing.stopping) {
+              latchDeviceInstructions(existing);
               return existing;
             }
           }
@@ -15167,6 +15172,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             query: querySession,
             queryPolicyKey: openedQueryPolicyKey,
             queryPolicyKeyWithoutWorkspace,
+            deviceToolsAvailable,
             selection: compiledSelection,
             pendingSelection: undefined,
             program,
@@ -15212,6 +15218,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             }
             return context;
           });
+          latchDeviceInstructions(context);
           if (shouldResume) {
             yield* markOpenedNativeThread(nativeThreadId);
           }

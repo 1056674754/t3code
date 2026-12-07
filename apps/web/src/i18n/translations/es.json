@@ -18947,6 +18947,8 @@
   "5c0fceefa6b12b2c": "Este entorno ejecuta una versión antigua de T3 Code. Actualízalo para programar una tarea única o elige otra programación.",
   "99799e968e7056d2": "Se requiere la ruta del checkout",
   "cab08d42617e77cc": "Introduce la ruta del checkout donde ejecutar.",
+  "99123ce67e918294": "Script de filtro no disponible",
+  "c741813dfc03e80f": "Este entorno no puede guardar un script de filtro. Borra el script de filtro antes de guardar.",
   "594ebd2dd5148571": "Tiempo de espera del filtro no válido",
   "e378d039aff3e652": [
     "Introduce segundos enteros del ",

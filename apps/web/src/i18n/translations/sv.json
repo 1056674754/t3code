@@ -18838,6 +18838,8 @@
   "5c0fceefa6b12b2c": "Den här miljön kör en äldre version av T3 Code. Uppdatera den för att schemalägga en engångsuppgift, eller välj ett annat schema.",
   "99799e968e7056d2": "Sökväg till utcheckningen krävs",
   "cab08d42617e77cc": "Ange sökvägen till utcheckningen som ska köras i.",
+  "99123ce67e918294": "Spärrskript inte tillgängligt",
+  "c741813dfc03e80f": "Den här miljön kan inte spara ett spärrskript. Rensa spärrskriptet innan du sparar.",
   "594ebd2dd5148571": "Ogiltig tidsgräns för spärr",
   "e378d039aff3e652": [
     "Ange hela sekunder från ",

@@ -257,6 +257,7 @@ const RecordedGateOutcomeSchema = Schema.Struct({
   outputPreview: Schema.NullOr(Schema.String),
   stateUpdated: Schema.Boolean,
   nextStateJson: Schema.NullOr(Schema.String),
+  expectedGateGeneration: Schema.Number,
 });
 type RecordedGateOutcome = typeof RecordedGateOutcomeSchema.Type;
 const RecordedGateOutcomeJson = Schema.fromJsonString(RecordedGateOutcomeSchema);
@@ -305,6 +306,7 @@ interface ScheduledTaskRow {
   readonly gate_script: string | null;
   readonly gate_timeout_seconds: number | null;
   readonly gate_state_json: string | null;
+  readonly gate_generation: number;
   readonly last_gate_outcome: string | null;
   readonly last_gate_output_preview: string | null;
   readonly gate_skipped_count: number;
@@ -636,12 +638,14 @@ export const layer = Layer.effect(
       threadId === null
         ? Effect.succeed<string | undefined>(undefined)
         : threadManagement.getThreadShell(threadId).pipe(
-            Effect.map((shell) =>
-              (shell?.runtimeMode !== undefined && shell.runtimeMode !== "full-access") ||
-              (shell?.interactionMode !== undefined && shell.interactionMode !== "default")
+            Effect.map((shell) => {
+              if (shell === null || shell.deletedAt !== null) {
+                return "Could not verify bound thread permissions for gate script.";
+              }
+              return shell.runtimeMode !== "full-access" || shell.interactionMode !== "default"
                 ? "Gate scripts run shell commands on the server and require full-access/default permissions."
-                : undefined,
-            ),
+                : undefined;
+            }),
             Effect.orElseSucceed(
               () => "Could not verify bound thread permissions for gate script.",
             ),
@@ -714,6 +718,7 @@ export const layer = Layer.effect(
         gate_script,
         gate_timeout_seconds,
         gate_state_json,
+        gate_generation,
         last_gate_outcome,
         last_gate_output_preview,
         gate_skipped_count,
@@ -762,6 +767,7 @@ export const layer = Layer.effect(
         gate_script,
         gate_timeout_seconds,
         gate_state_json,
+        gate_generation,
         last_gate_outcome,
         last_gate_output_preview,
         gate_skipped_count,
@@ -904,6 +910,11 @@ export const layer = Layer.effect(
           runtime_mode = excluded.runtime_mode,
           interaction_mode = excluded.interaction_mode,
           gate_script = excluded.gate_script,
+          gate_generation = CASE
+            WHEN scheduled_tasks.gate_script IS NOT excluded.gate_script
+            THEN scheduled_tasks.gate_generation + 1
+            ELSE scheduled_tasks.gate_generation
+          END,
           gate_timeout_seconds = CASE
             WHEN excluded.gate_script IS NULL THEN NULL
             ELSE excluded.gate_timeout_seconds
@@ -981,6 +992,7 @@ export const layer = Layer.effect(
         readonly updatedAt: string;
         readonly projectId: ProjectId;
         readonly gateScript: string;
+        readonly expectedGateGeneration: number;
       },
     ) {
       const rows = yield* sql<{ task_id: string }>`
@@ -999,7 +1011,8 @@ export const layer = Layer.effect(
               : sql`AND created_at = ${gateGuard.createdAt}
                   AND updated_at = ${gateGuard.updatedAt}
                   AND project_id = ${gateGuard.projectId}
-                  AND gate_script IS ${gateGuard.gateScript}`
+                  AND gate_script IS ${gateGuard.gateScript}
+                  AND gate_generation = ${gateGuard.expectedGateGeneration}`
           }
         RETURNING task_id
       `.pipe(
@@ -1042,19 +1055,31 @@ export const layer = Layer.effect(
               input.gate === null
                 ? sql``
                 : sql`, last_gate_outcome = CASE
-                    WHEN gate_script IS ${input.gate.script} THEN ${input.gate.outcome}
+                    WHEN gate_script IS ${input.gate.script}
+                      AND gate_generation = ${input.gate.expectedGateGeneration}
+                    THEN ${input.gate.outcome}
                     ELSE last_gate_outcome
                   END,
                     last_gate_output_preview = CASE
-                    WHEN gate_script IS ${input.gate.script} THEN ${input.gate.outputPreview}
+                    WHEN gate_script IS ${input.gate.script}
+                      AND gate_generation = ${input.gate.expectedGateGeneration}
+                    THEN ${input.gate.outputPreview}
                     ELSE last_gate_output_preview
                   END`
             }
             ${
               input.gate !== null && input.status === "succeeded" && input.gate.stateUpdated
                 ? sql`, gate_state_json = CASE
-                    WHEN gate_script IS ${input.gate.script} THEN ${input.gate.nextStateJson}
+                    WHEN gate_script IS ${input.gate.script}
+                      AND gate_generation = ${input.gate.expectedGateGeneration}
+                    THEN ${input.gate.nextStateJson}
                     ELSE gate_state_json
+                  END,
+                    gate_generation = CASE
+                    WHEN gate_script IS ${input.gate.script}
+                      AND gate_generation = ${input.gate.expectedGateGeneration}
+                    THEN gate_generation + 1
+                    ELSE gate_generation
                   END`
                 : sql``
             }
@@ -1523,6 +1548,7 @@ export const layer = Layer.effect(
               readonly updatedAt: string;
               readonly projectId: ProjectId;
               readonly gateScript: string;
+              readonly expectedGateGeneration: number;
             }
           | undefined = undefined;
         if (gateScript !== null && webhook?.skipGate !== true) {
@@ -1537,12 +1563,30 @@ export const layer = Layer.effect(
               "Gate script execution is unavailable on this server.",
             );
           }
-          const [stateRow] = yield* sql<{ readonly gate_state_json: string | null }>`
-            SELECT gate_state_json FROM scheduled_tasks WHERE task_id = ${active.id}
+          const [stateRow] = yield* sql<{
+            readonly gate_state_json: string | null;
+            readonly gate_generation: number;
+          }>`
+            SELECT gate_state_json, gate_generation
+            FROM scheduled_tasks
+            WHERE task_id = ${active.id}
+              AND created_at = ${active.createdAt}
+              AND updated_at = ${active.updatedAt}
+              AND project_id = ${active.projectId}
+              AND gate_script IS ${gateScript}
           `.pipe(
             NodeSqliteClient.readOnly,
-            Effect.orElseSucceed(() => []),
+            Effect.mapError((cause) =>
+              taskError("Could not read schedule task gate state.", { taskId: active.id, cause }),
+            ),
           );
+          if (stateRow === undefined) {
+            return yield* handleStaleGate(
+              "The task was modified while the gate script was running.",
+              yield* findTask(active.id),
+            );
+          }
+          const expectedGateGeneration = stateRow.gate_generation;
           let gateCwd: string | null = null;
           if (active.threadId !== null) {
             const shell = yield* threadManagement
@@ -1581,7 +1625,7 @@ export const layer = Layer.effect(
             script: gateScript,
             cwd: gateCwd,
             timeoutSeconds: active.gateTimeoutSeconds,
-            previousStateJson: stateRow?.gate_state_json ?? null,
+            previousStateJson: stateRow.gate_state_json,
           }).pipe(
             Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner.value),
             Effect.provideService(FileSystem.FileSystem, fileSystem.value),
@@ -1608,7 +1652,9 @@ export const layer = Layer.effect(
               const [row] = yield* getRows(active.id);
               const current = row === undefined ? null : withPolicy(yield* decodeRow(row, origin));
               if (
+                row === undefined ||
                 current === null ||
+                row.gate_generation !== expectedGateGeneration ||
                 !gateConfigMatches(active, current) ||
                 ((trigger === "scheduled" || trigger === "webhook") && !current.enabled) ||
                 (trigger === "scheduled" && current.nextRunAt !== active.nextRunAt) ||
@@ -1638,10 +1684,8 @@ export const layer = Layer.effect(
                     gate_skipped_count = gate_skipped_count + 1
                     ${
                       gateResult.stateUpdated
-                        ? sql`, gate_state_json = CASE
-                            WHEN gate_script IS ${gateScript} THEN ${gateResult.nextStateJson}
-                            ELSE gate_state_json
-                          END`
+                        ? sql`, gate_state_json = ${gateResult.nextStateJson},
+                            gate_generation = gate_generation + 1`
                         : sql``
                     }
                 WHERE task_id = ${active.id}
@@ -1649,6 +1693,7 @@ export const layer = Layer.effect(
                   AND updated_at = ${active.updatedAt}
                   AND project_id = ${active.projectId}
                   AND gate_script IS ${gateScript}
+                  AND gate_generation = ${expectedGateGeneration}
                 RETURNING task_id
               `;
               if (updated.length === 0) {
@@ -1706,12 +1751,14 @@ export const layer = Layer.effect(
             outputPreview: gateResult.outputPreview,
             stateUpdated: gateResult.stateUpdated,
             nextStateJson: gateResult.nextStateJson,
+            expectedGateGeneration,
           };
           gateGuard = {
             createdAt: active.createdAt,
             updatedAt: active.updatedAt,
             projectId: active.projectId,
             gateScript,
+            expectedGateGeneration,
           };
           prompt = formatted.prompt;
         }
@@ -1858,6 +1905,13 @@ export const layer = Layer.effect(
           const [row] = yield* getRows(task.id);
           const current = row === undefined ? null : yield* decodeRow(row, origin);
           const scheduleSource = current ?? task;
+          const matchedGateOutcome =
+            gateOutcome !== null &&
+            row !== undefined &&
+            row.gate_script === gateOutcome.script &&
+            row.gate_generation === gateOutcome.expectedGateGeneration
+              ? gateOutcome
+              : null;
           const completed: ScheduledTask = {
             ...scheduleSource,
             updatedAt: iso(completedAt),
@@ -1866,11 +1920,11 @@ export const layer = Layer.effect(
             lastRunStatus,
             lastRunError,
             runCount: scheduleSource.runCount + 1,
-            ...(gateOutcome === null || (scheduleSource.gateScript ?? null) !== gateOutcome.script
+            ...(matchedGateOutcome === null
               ? {}
               : {
-                  lastGateOutcome: gateOutcome.outcome,
-                  lastGateOutputPreview: gateOutcome.outputPreview,
+                  lastGateOutcome: matchedGateOutcome.outcome,
+                  lastGateOutputPreview: matchedGateOutcome.outputPreview,
                 }),
           };
           if (current === null) return { recorded: completed, written: false };

@@ -19015,6 +19015,8 @@
   "5c0fceefa6b12b2c": "Diese Umgebung verwendet eine ältere Version von T3 Code. Aktualisiere sie, um eine einmalige Aufgabe zu planen, oder wähle einen anderen Zeitplan.",
   "99799e968e7056d2": "Checkout-Pfad ist erforderlich",
   "cab08d42617e77cc": "Gib den Pfad des Checkouts ein, in dem die Aufgabe laufen soll.",
+  "99123ce67e918294": "Gate-Skript nicht verfügbar",
+  "c741813dfc03e80f": "Diese Umgebung kann kein Gate-Skript speichern. Lösche das Gate-Skript vor dem Speichern.",
   "594ebd2dd5148571": "Ungültiges Gate-Zeitlimit",
   "e378d039aff3e652": [
     "Gib ganze Sekunden von ",

@@ -715,7 +715,6 @@ function ScheduledTaskEditor(props: {
       currentRuntimeMode === "full-access" &&
       effectiveInteractionMode === "default";
     if (
-      offersGateScripts &&
       !canSubmitGateScript &&
       trimmedGateScript !== "" &&
       trimmedGateScript !== (task?.gateScript ?? "").trim()
@@ -907,7 +906,7 @@ function ScheduledTaskEditor(props: {
           multiline
           onChange={(prompt) => updateDraft((current) => ({ ...current, prompt }))}
         />
-        {offersGateScripts && (canEditGateScript || draft.gateScript.trim() !== "") ? (
+        {canEditGateScript || draft.gateScript.trim() !== "" ? (
           <View key={`gate:${gateScriptRevision}`}>
             <FormField
               label={m(msg("Zero-token gate script (optional)"))}

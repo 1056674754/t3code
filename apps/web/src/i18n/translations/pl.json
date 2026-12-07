@@ -20384,6 +20384,8 @@
   "5c0fceefa6b12b2c": "To środowisko uruchamia starszy T3 Code. Zaktualizuj go, aby zaplanować zadanie jednorazowe, lub wybierz inny harmonogram.",
   "99799e968e7056d2": "Ścieżka checkoutu jest wymagana",
   "cab08d42617e77cc": "Podaj ścieżkę checkoutu, w którym uruchamiać.",
+  "99123ce67e918294": "Skrypt bramki niedostępny",
+  "c741813dfc03e80f": "To środowisko nie może zapisać skryptu bramki. Wyczyść skrypt bramki przed zapisaniem.",
   "594ebd2dd5148571": "Nieprawidłowy limit czasu bramki",
   "e378d039aff3e652": ["Podaj pełne sekundy od ", ["min"], " do ", ["max"], " albo zostaw puste."],
   "e9cb2528597b7ea5": "Nie udało się zapisać zaplanowanego zadania",

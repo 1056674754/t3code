@@ -892,6 +892,18 @@ function TaskForm({
     const trimmedGateScript = draft.gateScript.trim();
     const canSubmitGateScript =
       canEditGateScript && readEnvironmentScope(environmentId, AuthTerminalOperateScope);
+    if (
+      !canSubmitGateScript &&
+      trimmedGateScript !== "" &&
+      trimmedGateScript !== (draft.task?.gateScript ?? "").trim()
+    ) {
+      Dialog.alert(
+        gt`Gate script unavailable`,
+        fullAccessDenial ??
+          gt`Clear the gate script or switch permissions to Full access before saving.`,
+      );
+      return;
+    }
     const gateTimeoutSeconds = canSubmitGateScript
       ? parseScheduledTaskGateTimeout(trimmedGateScript, draft.gateTimeoutSeconds)
       : null;
@@ -1024,7 +1036,7 @@ function TaskForm({
             onChange={(title) => setDraft((current) => ({ ...current, title }))}
           />
           {promptField}
-          {offersGateScripts && (canEditGateScript || draft.gateScript.trim() !== "") ? (
+          {canEditGateScript || draft.gateScript.trim() !== "" ? (
             <>
               <FormField
                 label={gt`Zero-token gate script (optional)`}
