@@ -754,6 +754,32 @@ describe("server state projection", () => {
         currentSession,
       ),
     ).toBe(initial);
+    // Session atom active with no session emitted yet on reconnect must not leak a prior session's live config.
+    expect(
+      resolveServerConfigValue(
+        {
+          config: live,
+          latestEvent: snapshotEvent(live),
+          source: "live",
+          session: priorSession,
+        },
+        initial,
+        null,
+      ),
+    ).toBe(initial);
+    // While offline (no initialConfig), retain the last known projection config.
+    expect(
+      resolveServerConfigValue(
+        {
+          config: live,
+          latestEvent: snapshotEvent(live),
+          source: "live",
+          session: priorSession,
+        },
+        null,
+        null,
+      ),
+    ).toBe(live);
     expect(
       resolveServerConfigValue(
         {

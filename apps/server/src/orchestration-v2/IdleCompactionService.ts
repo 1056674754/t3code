@@ -4,6 +4,7 @@ import {
   MessageId,
   resolveIdleCompaction,
   resolveProjectProviderInstanceEnabled,
+  type OrchestrationV2AppThread,
   type ProviderInstanceId,
   type RunId,
   type ThreadId,
@@ -27,6 +28,7 @@ import {
 } from "./IdleCompaction.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as PendingIdleCompactions from "./PendingIdleCompactions.ts";
+import * as ProjectStore from "./ProjectStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 
 const isProjectionStoreThreadNotFoundError = Schema.is(
@@ -53,6 +55,7 @@ export const make = Effect.gen(function* () {
   const settings = yield* ServerSettings.ServerSettingsService;
   const pending = yield* Effect.serviceOption(PendingIdleCompactions.PendingIdleCompactions);
   const providerRegistry = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
+  const projects = yield* Effect.serviceOption(ProjectStore.ProjectStoreV2);
 
   const clearPending = (threadId: ThreadId) =>
     Option.isSome(pending) ? pending.value.remove(threadId) : Effect.void;
@@ -60,6 +63,22 @@ export const make = Effect.gen(function* () {
     Option.isSome(pending) ? pending.value.removeForRun(threadId, runId) : Effect.void;
   const savePending = (entry: PendingIdleCompactions.PendingIdleCompaction) =>
     Option.isSome(pending) ? pending.value.upsert(entry) : Effect.void;
+  const resolveThreadCwd = (
+    thread: Pick<OrchestrationV2AppThread, "projectId" | "worktreePath">,
+  ): Effect.Effect<string | null> =>
+    thread.worktreePath !== null
+      ? Effect.succeed(thread.worktreePath)
+      : Option.isNone(projects)
+        ? Effect.succeed(null)
+        : projects.value.get(thread.projectId).pipe(
+            Effect.map(
+              Option.match({
+                onNone: () => null,
+                onSome: (project) => project.workspaceRoot,
+              }),
+            ),
+            Effect.orElseSucceed(() => null),
+          );
   const isCompactCommandAdvertised = (
     instanceId: ProviderInstanceId,
     cwd: string | null,
@@ -94,7 +113,10 @@ export const make = Effect.gen(function* () {
           : thread.providerInstanceId;
         const compactCommandAdvertised =
           driver !== undefined && requiresAdvertisedCompactCommand(driver)
-            ? yield* isCompactCommandAdvertised(thread.providerInstanceId, thread.worktreePath)
+            ? yield* isCompactCommandAdvertised(
+                thread.providerInstanceId,
+                yield* resolveThreadCwd(thread),
+              )
             : true;
         if (
           driver === undefined ||
@@ -147,12 +169,13 @@ export const make = Effect.gen(function* () {
           : records.thread.providerInstanceId;
         const recordCompactCommandAdvertised =
           records.thread.providerInstanceId === thread.providerInstanceId &&
-          records.thread.worktreePath === thread.worktreePath
+          records.thread.worktreePath === thread.worktreePath &&
+          records.thread.projectId === thread.projectId
             ? compactCommandAdvertised
             : recordDriver !== undefined && requiresAdvertisedCompactCommand(recordDriver)
               ? yield* isCompactCommandAdvertised(
                   records.thread.providerInstanceId,
-                  records.thread.worktreePath,
+                  yield* resolveThreadCwd(records.thread),
                 )
               : true;
         if (
@@ -178,6 +201,7 @@ export const make = Effect.gen(function* () {
           );
         // A late update for an earlier run replaced the latest run's timer, so take it over.
         if (latestRun?.status === "completed" && latestRun.id !== runId) {
+          yield* clearPendingForRun(threadId, runId);
           runId = latestRun.id;
           continue;
         }

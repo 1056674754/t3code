@@ -30,6 +30,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as IdleCompactionService from "./IdleCompactionService.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as PendingIdleCompactions from "./PendingIdleCompactions.ts";
+import * as ProjectStore from "./ProjectStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 
 import { idleCompactionWindow, type IdleCompactionRecords } from "./IdleCompaction.ts";
@@ -184,10 +185,16 @@ describe("idleCompactionWindow", () => {
       startMs: NOW_MS + 3 * MINUTE_MS,
       endMs: NOW_MS + 5 * MINUTE_MS,
     });
-    // Pre-compaction token usage is stale after a completed compaction item.
+    // Pre-compaction token usage is stale after a completed compaction item, even when
+    // providerThread.contextUsage still carries pre-compaction tokens with a newer updatedAt.
     const postCompaction = records();
     postCompaction.providerThreads = [
-      { ...postCompaction.providerThreads[0]!, driver: ProviderDriverKind.make("codex") },
+      {
+        ...postCompaction.providerThreads[0]!,
+        driver: ProviderDriverKind.make("codex"),
+        contextUsage: { usedTokens: 250_000 },
+        updatedAt: at(),
+      },
     ];
     postCompaction.providerTurns = [
       {
@@ -219,6 +226,17 @@ describe("idleCompactionWindow", () => {
       },
     ];
     expect(idleCompactionWindow(postCompaction, NOW_MS)).toBeNull();
+    // When no turn tokenUsage exists at all, fresh post-compaction providerThread.contextUsage applies.
+    const { tokenUsage: _unusedTokenUsage, ...turnWithoutUsage } = postCompaction.providerTurns[0]!;
+    const providerContextOnly = {
+      ...postCompaction,
+      providerTurns: [turnWithoutUsage],
+    };
+    expect(idleCompactionWindow(providerContextOnly, NOW_MS)).toEqual({
+      runId,
+      startMs: NOW_MS + 3 * MINUTE_MS,
+      endMs: NOW_MS + 5 * MINUTE_MS,
+    });
     // Fresh usage reported at or after compaction is eligible again.
     postCompaction.providerTurns = [
       {
@@ -286,6 +304,22 @@ describe("IdleCompactionService", () => {
       compactAdvertised: true,
       reads: 1,
     },
+    {
+      mode: "beforeCacheExpires",
+      driver: "antigravity",
+      instance: "antigravity",
+      compactAdvertised: true,
+      workspaceCompactAdvertised: false,
+      reads: 0,
+    },
+    {
+      mode: "beforeCacheExpires",
+      driver: "antigravity",
+      instance: "antigravity",
+      compactAdvertised: false,
+      workspaceCompactAdvertised: true,
+      reads: 1,
+    },
     { mode: "beforeCacheExpires", driver: "cursor", instance: "cursor", reads: 0 },
     { mode: "beforeCacheExpires", driver: "claudeAgent", instance: "custom-claude", reads: 1 },
     { mode: "beforeCacheExpires", unconfigured: true, reads: 1 },
@@ -348,6 +382,17 @@ describe("IdleCompactionService", () => {
             return span;
           },
         });
+        const workspaceRoot = "/repo/local-checkout";
+        const projectStoreLayer =
+          "workspaceCompactAdvertised" in test
+            ? Layer.mock(ProjectStore.ProjectStoreV2)({
+                get: () =>
+                  Effect.succeedSome({
+                    projectId: data.thread.projectId,
+                    workspaceRoot,
+                  } as ProjectStore.ProjectRow),
+              })
+            : Layer.empty;
         const providerRegistryLayer =
           "compactAdvertised" in test
             ? Layer.mock(ProviderRegistry.ProviderRegistry)({
@@ -355,12 +400,27 @@ describe("IdleCompactionService", () => {
                   {
                     instanceId: selectedInstance,
                     driver,
-                    slashCommands: [{ name: "compact" }],
+                    slashCommands: test.compactAdvertised ? [{ name: "compact" }] : [],
+                    ...("workspaceCompactAdvertised" in test
+                      ? {
+                          workspaceSnapshots: [
+                            {
+                              cwd: workspaceRoot,
+                              checkedAt: DateTime.formatIso(at()),
+                              slashCommands: test.workspaceCompactAdvertised
+                                ? [{ name: "compact" }]
+                                : [],
+                              skills: [],
+                            },
+                          ],
+                        }
+                      : {}),
                   } as unknown as ServerProvider,
                 ]),
               })
             : Layer.empty;
         const dependencies = Layer.mergeAll(
+          projectStoreLayer,
           providerRegistryLayer,
           Layer.mock(Orchestrator.OrchestratorV2)({
             streamDomainEvents: Stream.make({
@@ -721,6 +781,79 @@ describe("IdleCompactionService", () => {
         "server:idle-compact:idle-thread:run-1",
         "server:idle-compact:idle-thread:run-2",
       ]);
+
+      // Restoring a superseded run clears its pending row even when the newer run is ineligible.
+      const ineligibleRunId = RunId.make("run-3");
+      const ineligibleMessageId = MessageId.make("message-3");
+      const ineligibleRun = {
+        ...data.runs[0]!,
+        id: ineligibleRunId,
+        ordinal: 3,
+        userMessageId: ineligibleMessageId,
+      };
+      const ineligibleData: OrchestrationV2ThreadProjection = {
+        ...data,
+        runs: [data.runs[0]!, ineligibleRun],
+        messages: [
+          ...data.messages,
+          {
+            ...data.messages[0]!,
+            id: ineligibleMessageId,
+            runId: ineligibleRunId,
+            text: "/compact",
+          },
+        ],
+        providerThreads: [{ ...data.providerThreads[0]!, lastRunOrdinal: 3 }],
+      };
+      yield* pendingStore.upsert({
+        threadId,
+        runId,
+        compactAtMs: NOW_MS + 30 * MINUTE_MS,
+        expiresAtMs: NOW_MS + 40 * MINUTE_MS,
+      });
+      const supersededDone = yield* Deferred.make<void>();
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const service = yield* IdleCompactionService.make;
+          yield* service.start();
+          yield* Deferred.await(supersededDone);
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              PendingIdleCompactions.layer,
+              Layer.mock(Orchestrator.OrchestratorV2)({
+                streamDomainEvents: Stream.empty,
+              }),
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getThread: () => Effect.succeed(ineligibleData.thread),
+                getThreadRecords: () => Effect.succeed(ineligibleData),
+              }),
+              Layer.mock(ServerSettings.ServerSettingsService)({
+                getSettings: Effect.succeed({
+                  ...DEFAULT_SERVER_SETTINGS,
+                  idleCompaction: "beforeCacheExpires",
+                }),
+              }),
+            ),
+          ),
+          Effect.withTracer(
+            Tracer.make({
+              span(options) {
+                const span = new Tracer.NativeSpan(options);
+                const end = span.end.bind(span);
+                span.end = (...args) => {
+                  end(...args);
+                  if (span.name === "IdleCompactionService.compactWhenDue") {
+                    Deferred.doneUnsafe(supersededDone, Effect.void);
+                  }
+                };
+                return span;
+              },
+            }),
+          ),
+        ),
+      );
+      expect(yield* pendingStore.listPending(NOW_MS)).toEqual([]);
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
 });

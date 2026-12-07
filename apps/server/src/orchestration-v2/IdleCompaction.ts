@@ -157,10 +157,11 @@ export function idleCompactionWindow(
       ? latestTurnUsage
       : undefined;
   const providerContextUsageMs =
-    providerThread.contextUsage == null
+    latestTurnUsage !== undefined || providerThread.contextUsage == null
       ? Number.NaN
       : DateTime.toEpochMillis(providerThread.updatedAt);
   const activeProviderContextUsage =
+    latestTurnUsage === undefined &&
     providerThread.contextUsage != null &&
     Number.isFinite(providerContextUsageMs) &&
     providerContextUsageMs >= compactedAtMs

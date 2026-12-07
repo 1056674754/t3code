@@ -1127,11 +1127,13 @@ export function resolveServerConfigValue(
   initialConfig: ServerConfig | null,
   currentSession?: object | null,
 ): ServerConfig | null {
+  const sessionMatches =
+    currentSession === undefined ||
+    projection?.session === undefined ||
+    projection.session === currentSession;
   if (
     projection?.source === "live" &&
-    (currentSession == null ||
-      projection.session === undefined ||
-      projection.session === currentSession) &&
+    sessionMatches &&
     (initialConfig === null ||
       projection.config.environment.serverVersion === initialConfig.environment.serverVersion)
   ) {
@@ -1358,7 +1360,7 @@ export function createServerEnvironmentAtoms<R, E>(
       );
       const currentSession =
         options.transportSessionAtom === undefined
-          ? null
+          ? undefined
           : Option.getOrNull(
               AsyncResult.getOrElse(get(options.transportSessionAtom(environmentId)), () =>
                 Option.none<RpcSession>(),

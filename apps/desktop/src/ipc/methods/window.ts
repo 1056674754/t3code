@@ -1,3 +1,5 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Electron sync IPC handler must read settings.json synchronously.
+import * as NodeFS from "node:fs";
 import {
   ContextMenuItemSchema,
   ContextMenuSource,
@@ -96,18 +98,33 @@ export const getAppBranding = DesktopIpc.makeSyncIpcMethod({
   }),
 });
 
+function readServerSettingsTelemetryEnabledSync(
+  settingsPath: string,
+  policyDefault: boolean,
+): boolean {
+  try {
+    return parsePersistedServerTelemetryEnabled(
+      NodeFS.readFileSync(settingsPath, "utf8"),
+      policyDefault,
+    );
+  } catch (error) {
+    if (typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT") {
+      return policyDefault;
+    }
+    return false;
+  }
+}
+
 /**
- * Relay traces leave the machine, so a policy with `telemetry: false`, an opt-out in
- * `settings.json`, or a policy/settings file that cannot be read stops them. Read once here:
- * a sync IPC handler cannot wait on the filesystem. Until the login shell's environment (which
- * may opt out) is known, answer null so the renderer asks again.
+ * Relay traces leave the machine, so a policy or `settings.json` opt-out (or an unreadable
+ * file) stops them. `settings.json` is reread synchronously on each call so renderer reloads
+ * see in-session opt-outs; until login-shell discovery finishes, answer null to ask again.
  */
 export const installRelayTelemetryEnabled = Effect.fn("desktop.ipc.window.installRelayTelemetry")(
   function* () {
     const ipc = yield* DesktopIpc.DesktopIpc;
     const env = yield* HostProcess.Environment;
     const environment = yield* DesktopEnvironment.DesktopEnvironment;
-    const fileSystem = yield* FileSystem.FileSystem;
     const managedPolicy = yield* (yield* DesktopManagedPolicy.DesktopManagedPolicy).read.pipe(
       Effect.map((found) => ({ readable: true as const, document: found?.document })),
       Effect.orElseSucceed(() => ({ readable: false as const, document: undefined })),
@@ -122,19 +139,6 @@ export const installRelayTelemetryEnabled = Effect.fn("desktop.ipc.window.instal
       managedPolicy.readable &&
       managedPolicy.document?.limits?.telemetry !== false &&
       !policyLockedOff;
-    const settingsAllows = yield* Effect.gen(function* () {
-      const exists = yield* fileSystem
-        .exists(environment.serverSettingsPath)
-        .pipe(Effect.catchCause(() => Effect.succeed(true)));
-      if (!exists) return policyDefault;
-      const raw = yield* fileSystem.readFileString(environment.serverSettingsPath).pipe(
-        Effect.asSome,
-        Effect.catchCause(() => Effect.succeedNone),
-      );
-      return Option.isNone(raw)
-        ? false
-        : parsePersistedServerTelemetryEnabled(raw.value, policyDefault);
-    });
     const shellEnvironment = yield* DesktopShellEnvironment.DesktopShellEnvironment;
     yield* ipc.handleSync(
       DesktopIpc.makeSyncIpcMethod({
@@ -143,7 +147,9 @@ export const installRelayTelemetryEnabled = Effect.fn("desktop.ipc.window.instal
         handler: () =>
           shellEnvironment.discoveryFinished.pipe(
             Effect.map((known) =>
-              !policyAllows || !settingsAllows || !isRelayTracingEnabled(env)
+              !policyAllows ||
+              !isRelayTracingEnabled(env) ||
+              !readServerSettingsTelemetryEnabledSync(environment.serverSettingsPath, policyDefault)
                 ? false
                 : known
                   ? true

@@ -2355,14 +2355,17 @@ export function MaintenanceSettingsPanel() {
   const messages = useMessages();
   const settings = useScopedSettings();
   const updateSettings = useUpdateScopedSettings();
-  const { scope, environment, connectedEnvironments } = useSettingsScope();
+  const { scope, environment, connectedEnvironments, targets } = useSettingsScope();
   const environmentId = environment?.environmentId ?? null;
   const isEnvironmentScope = scope.environmentIds.length === 1 && environmentId !== null;
   const hasServerTargets = connectedEnvironments.length > 0;
+  const connectedById = new Map(
+    connectedEnvironments.map((candidate) => [candidate.environmentId, candidate]),
+  );
   const telemetry = selectScopedTelemetryState(
-    connectedEnvironments.map((target) => ({
-      settings: target.serverConfig?.settings ?? settings,
-      serverConfig: target.serverConfig,
+    targets.map((candidate) => ({
+      settings: candidate.settings,
+      serverConfig: connectedById.get(candidate.environmentId)?.serverConfig ?? null,
     })),
   );
   const telemetryPolicyOff = managedTelemetryOffMessage(telemetry.policyOff, messages);
