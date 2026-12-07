@@ -22,6 +22,7 @@ import * as Path from "effect/Path";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as SubscriptionRef from "effect/SubscriptionRef";
 
 import * as CodexInstallation from "./CodexInstallation.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -53,20 +54,80 @@ const decodeAntigravitySettings = Schema.decodeUnknownEffect(AntigravitySettings
 const decodeClaudeSettings = Schema.decodeUnknownEffect(ClaudeSettings);
 const isTerminal = (state: ProviderInstallState) =>
   state.phase === "succeeded" || state.phase === "failed" || state.phase === "cancelled";
+const isActivePhase = (phase: ProviderInstallState["phase"]) =>
+  phase === "downloading" || phase === "extracting" || phase === "verifying";
+
+type HybridOwner = "vendor" | "managed" | null;
+
+function selectHybridState(
+  vendor: ProviderInstallState,
+  runtime: ProviderInstallState,
+  owner: HybridOwner,
+): ProviderInstallState {
+  if (isActivePhase(vendor.phase)) return vendor;
+  if (isActivePhase(runtime.phase)) return runtime;
+  if (owner === "managed") return runtime;
+  return vendor.phase === "idle" ? runtime : vendor;
+}
+
+function mergeHybridChanges(
+  vendorState: Effect.Effect<ProviderInstallState>,
+  vendorChanges: Stream.Stream<ProviderInstallState>,
+  runtimeState: Effect.Effect<ProviderInstallState>,
+  runtimeChanges: Stream.Stream<ProviderInstallState>,
+  ownerRef: SubscriptionRef.SubscriptionRef<HybridOwner>,
+): Stream.Stream<ProviderInstallState> {
+  return Stream.unwrap(
+    Effect.gen(function* () {
+      let vendor = yield* vendorState;
+      let runtime = yield* runtimeState;
+      let owner = yield* SubscriptionRef.get(ownerRef);
+      const initial = selectHybridState(vendor, runtime, owner);
+      const merged = Stream.merge(
+        vendorChanges.pipe(
+          Stream.map((next) => {
+            vendor = next;
+            return selectHybridState(vendor, runtime, owner);
+          }),
+        ),
+        Stream.merge(
+          runtimeChanges.pipe(
+            Stream.map((next) => {
+              runtime = next;
+              return selectHybridState(vendor, runtime, owner);
+            }),
+          ),
+          SubscriptionRef.changes(ownerRef).pipe(
+            Stream.map((next) => {
+              owner = next;
+              return selectHybridState(vendor, runtime, owner);
+            }),
+          ),
+        ),
+      );
+      return Stream.concat(Stream.succeed(initial), merged).pipe(
+        Stream.changesWith((previous, next) => JSON.stringify(previous) === JSON.stringify(next)),
+      );
+    }),
+  );
+}
 
 function isNewerVersion(candidate: string, current: string): boolean {
   if (parseSemver(candidate) && parseSemver(current)) {
     return compareSemverVersions(candidate, current) > 0;
   }
-  return candidate !== current;
+  return false;
 }
 
 function enrichInstallState(
   state: ProviderInstallState,
   settings: ServerSettingsType,
+  supportsVersionPinning: boolean,
 ): ProviderInstallState {
-  const pinnedVersion = settings.managedHarnessVersions[state.driver] ?? null;
-  const latestVersion = state.latestVersion ?? state.version ?? null;
+  const pinnedVersion = supportsVersionPinning
+    ? (settings.managedHarnessVersions[state.driver] ?? null)
+    : null;
+  const latestVersion = state.latestVersion ?? null;
   const updateAvailable =
     pinnedVersion === null &&
     state.source !== "local" &&
@@ -86,6 +147,7 @@ function enrichInstallState(
     ...state,
     latestVersion,
     pinnedVersion,
+    supportsVersionPinning,
     autoUpdateEnabled: settings.autoUpdateManagedHarnesses,
     updateAvailable,
     availableVersions,
@@ -103,8 +165,12 @@ function adaptCodexInstaller(
     start: (options) =>
       options?.version && codex.startVersion ? codex.startVersion(options.version) : codex.start,
     cancel: (operationId) => codex.cancel(operationId),
-    checkForUpdate: codex.checkForUpdate,
+    checkForUpdate: (options) =>
+      codex.checkForUpdateWithOptions
+        ? codex.checkForUpdateWithOptions(options)
+        : codex.checkForUpdate,
     remove: (protectedBinaryPaths) => codex.remove(protectedBinaryPaths),
+    supportsVersionPinning: true,
     defaultBinaryName: "codex",
   };
 }
@@ -112,15 +178,32 @@ function adaptCodexInstaller(
 function adaptAntigravityInstaller(
   antigravity: AntigravityInstallation.AntigravityInstallation["Service"],
 ): ManagedHarnessInstaller {
+  const attachLatest = (current: ProviderInstallState) =>
+    antigravity.latestVersion.pipe(
+      Effect.map((latest): ProviderInstallState => ({
+        ...current,
+        latestVersion: latest ?? current.version,
+      })),
+    );
   return {
     driver: ANTIGRAVITY,
     managedDirectory: antigravity.managedDirectory,
-    state: antigravity.state,
-    changes: antigravity.changes,
-    start: () => antigravity.start,
+    state: antigravity.state.pipe(Effect.flatMap(attachLatest)),
+    changes: antigravity.changes.pipe(Stream.mapEffect(attachLatest)),
+    start: (options) =>
+      options?.version
+        ? Effect.fail({
+            operation: "start",
+            detail: "Antigravity does not support pinning a specific version.",
+          })
+        : antigravity.start,
     cancel: (operationId) => antigravity.cancel(operationId),
-    checkForUpdate: antigravity.checkForUpdate,
+    checkForUpdate: (options) =>
+      options?.force
+        ? antigravity.invalidateUpdateCheck.pipe(Effect.andThen(antigravity.checkForUpdate))
+        : antigravity.checkForUpdate,
     remove: (protectedBinaryPaths) => antigravity.remove(protectedBinaryPaths),
+    supportsVersionPinning: false,
     refreshModelsOnInstall: true,
   };
 }
@@ -162,7 +245,8 @@ interface InstallRoute {
   readonly cancel: (operationId: string) => Effect.Effect<ProviderInstallState, InstallationError>;
   readonly state: Effect.Effect<ProviderInstallState>;
   readonly changes: Stream.Stream<ProviderInstallState>;
-  readonly checkForUpdate: Effect.Effect<void>;
+  readonly checkForUpdate: (options?: { readonly force?: boolean }) => Effect.Effect<void>;
+  readonly supportsVersionPinning: boolean;
   readonly remove:
     | ((
         protectedPaths: ReadonlyArray<string>,
@@ -195,6 +279,8 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
   ];
   const installerRegistry = buildManagedHarnessInstallerMap(builtInInstallers);
   const listInstallers: ReadonlyArray<ManagedHarnessInstaller> = [...installerRegistry.values()];
+  const claudeOwner = yield* SubscriptionRef.make<HybridOwner>(null);
+  const antigravityOwner = yield* SubscriptionRef.make<HybridOwner>(null);
 
   const readSettings = Effect.fn("ProviderInstallation.readSettings")(function* (
     instanceId: ProviderInstanceId,
@@ -217,66 +303,58 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
     cancel: (operationId) => installer.cancel(operationId),
     state: installer.state,
     changes: installer.changes,
-    checkForUpdate: installer.checkForUpdate,
+    checkForUpdate: (options) => installer.checkForUpdate(options),
+    supportsVersionPinning: installer.supportsVersionPinning !== false,
     remove: (protectedPaths) =>
       installer.remove(protectedPaths).pipe(Effect.andThen(installer.state)),
   });
 
   const vendorRoute = (driver: VendorCliInstallDriver, env: NodeJS.ProcessEnv): InstallRoute => ({
-    start: () => vendorInstallation.start({ driver, env }),
+    start: (options) =>
+      options?.version
+        ? Effect.fail({
+            operation: "start",
+            detail: "Version pinning requires a managed runtime.",
+          })
+        : vendorInstallation.start({ driver, env }),
     cancel: (operationId) => vendorInstallation.cancel(driver, operationId),
     state: vendorInstallation.state(driver),
     changes: vendorInstallation.changes(driver),
-    checkForUpdate: Effect.void,
+    checkForUpdate: () => Effect.void,
+    supportsVersionPinning: false,
     remove: undefined,
   });
-
-  const codexExistingRoute = (env: NodeJS.ProcessEnv): InstallRoute => {
-    const managed = managedRoute(codexInstaller);
-    const vendorStart = vendorInstallation.start({ driver: "codex", env });
-    return {
-      start: (options) => (options?.version ? managed.start(options) : vendorStart),
-      cancel: (operationId) =>
-        vendorInstallation.cancel("codex", operationId).pipe(
-          Effect.catchTags({
-            VendorCliInstallationError: () => codexInstaller.cancel(operationId),
-          }),
-        ),
-      state: Effect.all([vendorInstallation.state("codex"), codexInstaller.state]).pipe(
-        Effect.map(([vendor, runtime]) => (vendor.phase === "idle" ? runtime : vendor)),
-      ),
-      changes: Stream.zipLatest(vendorInstallation.changes("codex"), codexInstaller.changes).pipe(
-        Stream.map(([vendor, runtime]) => (vendor.phase === "idle" ? runtime : vendor)),
-      ),
-      checkForUpdate: codexInstaller.checkForUpdate,
-      remove: undefined,
-    };
-  };
 
   const claudeRoute = (
     env: NodeJS.ProcessEnv,
     installer: ManagedHarnessInstaller,
   ): InstallRoute => {
     const managed = managedRoute(installer);
-    const vendorStart = vendorInstallation.start({
-      driver: "claudeAgent",
-      env,
-      fallback: {
-        start: installer.start(),
-        state: installer.state,
-        changes: installer.changes,
-        cancel: installer.cancel,
-      },
-    });
+    const vendorStart = SubscriptionRef.set(claudeOwner, "vendor").pipe(
+      Effect.andThen(
+        vendorInstallation.start({
+          driver: "claudeAgent",
+          env,
+          fallback: {
+            start: installer.start(),
+            state: installer.state,
+            changes: installer.changes,
+            cancel: installer.cancel,
+          },
+        }),
+      ),
+    );
+    const startManaged = (options?: ManagedHarnessStartOptions) =>
+      SubscriptionRef.set(claudeOwner, "managed").pipe(Effect.andThen(managed.start(options)));
     return {
       ...managed,
       start: (options) =>
         options?.version
-          ? managed.start(options)
+          ? startManaged(options)
           : Effect.all([vendorInstallation.state("claudeAgent"), installer.state]).pipe(
               Effect.flatMap(([vendor, runtime]) => {
                 if (vendor.phase !== "idle" && !isTerminal(vendor)) return vendorStart;
-                if (runtime.canRemove || runtime.source === "local") return managed.start();
+                if (runtime.canRemove || runtime.source === "local") return startManaged();
                 return vendorStart;
               }),
             ),
@@ -286,11 +364,22 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
             VendorCliInstallationError: () => installer.cancel(operationId),
           }),
         ),
-      state: Effect.all([vendorInstallation.state("claudeAgent"), installer.state]).pipe(
-        Effect.map(([vendor, runtime]) => (vendor.phase === "idle" ? runtime : vendor)),
-      ),
-      changes: Stream.zipLatest(vendorInstallation.changes("claudeAgent"), installer.changes).pipe(
-        Stream.map(([vendor, runtime]) => (vendor.phase === "idle" ? runtime : vendor)),
+      remove: (protectedPaths) =>
+        SubscriptionRef.set(claudeOwner, "managed").pipe(
+          Effect.andThen(installer.remove(protectedPaths)),
+          Effect.andThen(installer.state),
+        ),
+      state: Effect.all([
+        vendorInstallation.state("claudeAgent"),
+        installer.state,
+        SubscriptionRef.get(claudeOwner),
+      ]).pipe(Effect.map(([vendor, runtime, owner]) => selectHybridState(vendor, runtime, owner))),
+      changes: mergeHybridChanges(
+        vendorInstallation.state("claudeAgent"),
+        vendorInstallation.changes("claudeAgent"),
+        installer.state,
+        installer.changes,
+        claudeOwner,
       ),
     };
   };
@@ -302,48 +391,51 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
   const antigravityRoute = (env: NodeJS.ProcessEnv): InstallRoute => {
     const managed = managedRoute(antigravityInstaller);
     const compatiblePath = antigravityInstallation.resolveCompatiblePath(env);
-    const vendorStart = vendorInstallation.start({
-      driver: "antigravity",
-      env,
-      verify: compatiblePath.pipe(
-        Effect.mapError(
-          (cause) =>
-            new VendorCliInstallation.VendorCliInstallationError({
-              driver: "antigravity",
-              operation: "verify",
-              detail: cause.detail,
-              cause,
-            }),
-        ),
-        Effect.filterOrFail(
-          (executable) => executable !== null,
-          () =>
-            new VendorCliInstallation.VendorCliInstallationError({
-              driver: "antigravity",
-              operation: "verify",
-              detail: "No compatible Antigravity CLI is on PATH.",
-            }),
-        ),
+    const vendorStart = SubscriptionRef.set(antigravityOwner, "vendor").pipe(
+      Effect.andThen(
+        vendorInstallation.start({
+          driver: "antigravity",
+          env,
+          verify: compatiblePath.pipe(
+            Effect.mapError(
+              (cause) =>
+                new VendorCliInstallation.VendorCliInstallationError({
+                  driver: "antigravity",
+                  operation: "verify",
+                  detail: cause.detail,
+                  cause,
+                }),
+            ),
+            Effect.filterOrFail(
+              (executable) => executable !== null,
+              () =>
+                new VendorCliInstallation.VendorCliInstallationError({
+                  driver: "antigravity",
+                  operation: "verify",
+                  detail: "No compatible Antigravity CLI is on PATH.",
+                }),
+            ),
+          ),
+          fallback: antigravityInstallation,
+        }),
       ),
-      fallback: antigravityInstallation,
-    });
+    );
+    const startManaged = (options?: ManagedHarnessStartOptions) =>
+      SubscriptionRef.set(antigravityOwner, "managed").pipe(Effect.andThen(managed.start(options)));
     return {
       ...managed,
       // A running vendor install owns the work, even after its fallback made a managed runtime.
       start: (options) =>
         options?.version
-          ? managed.start(options)
-          : Effect.all([
-              vendorInstallation.state("antigravity"),
-              antigravityInstallation.state,
-            ]).pipe(
+          ? startManaged(options)
+          : Effect.all([vendorInstallation.state("antigravity"), antigravityInstaller.state]).pipe(
               Effect.flatMap(([vendor, runtime]) => {
                 if (vendor.phase !== "idle" && !isTerminal(vendor)) return vendorStart;
-                if (runtime.canRemove) return managed.start();
+                if (runtime.canRemove) return startManaged();
                 return compatiblePath.pipe(
                   Effect.orElseSucceed(() => null),
                   Effect.flatMap((executable) =>
-                    executable === null ? vendorStart : managed.start(),
+                    executable === null ? vendorStart : startManaged(),
                   ),
                 );
               }),
@@ -355,15 +447,23 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
             VendorCliInstallationError: () => antigravityInstallation.cancel(operationId),
           }),
         ),
+      remove: (protectedPaths) =>
+        SubscriptionRef.set(antigravityOwner, "managed").pipe(
+          Effect.andThen(antigravityInstaller.remove(protectedPaths)),
+          Effect.andThen(antigravityInstaller.state),
+        ),
       state: Effect.all([
         vendorInstallation.state("antigravity"),
-        antigravityInstallation.state,
-      ]).pipe(Effect.map(([vendor, runtime]) => (vendor.phase === "idle" ? runtime : vendor))),
-      // The vendor operation is the newest news until the managed state changes and sets it to idle.
-      changes: Stream.zipLatest(
+        antigravityInstaller.state,
+        SubscriptionRef.get(antigravityOwner),
+      ]).pipe(Effect.map(([vendor, runtime, owner]) => selectHybridState(vendor, runtime, owner))),
+      changes: mergeHybridChanges(
+        vendorInstallation.state("antigravity"),
         vendorInstallation.changes("antigravity"),
-        antigravityInstallation.changes,
-      ).pipe(Stream.map(([vendor, runtime]) => (vendor.phase === "idle" ? runtime : vendor))),
+        antigravityInstaller.state,
+        antigravityInstaller.changes,
+        antigravityOwner,
+      ),
     };
   };
 
@@ -416,7 +516,7 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
       // Managed setup keeps T3's private download; any other Codex uses OpenAI's script.
       return config.setupMode === "managed"
         ? { driver, route: managedRoute(codexInstaller), currentSettings }
-        : { driver, route: codexExistingRoute(env), currentSettings };
+        : { driver, route: vendorRoute("codex", env), currentSettings };
     }
     if (driver === CLAUDE) {
       const config = yield* decodeClaudeSettings(entry?.config ?? {}).pipe(
@@ -504,11 +604,31 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
   // Watched for the server's lifetime: the provider update flow starts installs too, and one
   // can finish while every client is disconnected. An operation is checked once.
   for (const installer of listInstallers) {
-    if (!installer.refreshModelsOnInstall) continue;
     yield* installer.changes.pipe(
       succeededOnce,
       Stream.runForEach(() =>
-        checkManagedRuntimeInstances(installer).pipe(Effect.ignore({ log: true })),
+        (installer.refreshModelsOnInstall
+          ? checkManagedRuntimeInstances(installer)
+          : refreshDriverInstances(installer.driver)
+        ).pipe(Effect.ignore({ log: true })),
+      ),
+      Effect.forkIn(scope),
+    );
+  }
+  for (const [driver, installer, ownerRef] of [
+    ["claudeAgent", Option.getOrUndefined(claudeInstallation), claudeOwner],
+    ["antigravity", antigravityInstaller, antigravityOwner],
+  ] as const) {
+    if (!installer) continue;
+    yield* installer.changes.pipe(
+      Stream.filter((installState) => isActivePhase(installState.phase)),
+      Stream.runForEach(() =>
+        vendorInstallation.state(driver).pipe(
+          Effect.flatMap((vendor) =>
+            isActivePhase(vendor.phase) ? Effect.void : SubscriptionRef.set(ownerRef, "managed"),
+          ),
+          Effect.ignore,
+        ),
       ),
       Effect.forkIn(scope),
     );
@@ -542,11 +662,20 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
       "install",
       true,
     );
-    const requestedVersion = input.version ?? currentSettings.managedHarnessVersions[driver];
+    if (input.version !== undefined && !route.supportsVersionPinning) {
+      return yield* new ProviderSetupError({
+        instanceId: input.instanceId,
+        operation: "install",
+        detail: "This provider does not support pinning a specific version.",
+      });
+    }
+    const requestedVersion = route.supportsVersionPinning
+      ? (input.version ?? currentSettings.managedHarnessVersions[driver])
+      : undefined;
     const nextState = yield* route
       .start(requestedVersion ? { version: requestedVersion } : undefined)
       .pipe(Effect.mapError(failure(input.instanceId)));
-    return enrichInstallState(nextState, currentSettings);
+    return enrichInstallState(nextState, currentSettings, route.supportsVersionPinning);
   });
 
   const cancel = Effect.fn("ProviderInstallation.cancel")(function* (
@@ -556,16 +685,16 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
     const nextState = yield* route
       .cancel(input.operationId)
       .pipe(Effect.mapError(failure(input.instanceId)));
-    return enrichInstallState(nextState, currentSettings);
+    return enrichInstallState(nextState, currentSettings, route.supportsVersionPinning);
   });
 
   const checkForUpdates = Effect.fn("ProviderInstallation.checkForUpdates")(function* (
     input: ProviderSetupInput,
   ) {
     const { route, currentSettings } = yield* requireRoute(input.instanceId, "check-updates");
-    yield* route.checkForUpdate;
+    yield* route.checkForUpdate({ force: true });
     const nextState = yield* route.state;
-    return enrichInstallState(nextState, currentSettings);
+    return enrichInstallState(nextState, currentSettings, route.supportsVersionPinning);
   });
 
   // Watching an installation is when its owner can act on an update, so the
@@ -575,17 +704,48 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
       requireRoute(input.instanceId, "observe-install").pipe(
         Effect.tap(({ route, currentSettings }) =>
           currentSettings.enableProviderUpdateChecks
-            ? Effect.forkDetach(route.checkForUpdate)
+            ? Effect.forkDetach(route.checkForUpdate())
             : Effect.void,
         ),
-        Effect.map(({ route }) =>
-          route.changes.pipe(
-            Stream.mapEffect((installState) =>
-              settings.getSettings.pipe(
-                Effect.map((current) => enrichInstallState(installState, current)),
-                Effect.orElseSucceed(() => installState),
-              ),
-            ),
+        Effect.map(({ route, driver, currentSettings }) =>
+          Stream.unwrap(
+            Effect.sync(() => {
+              let latestInstall: ProviderInstallState | null = null;
+              let latestSettings = currentSettings;
+              const pinOf = (s: ServerSettingsType) =>
+                route.supportsVersionPinning ? (s.managedHarnessVersions[driver] ?? null) : null;
+              const installEvents = route.changes.pipe(
+                Stream.map((installState) => ({ _tag: "install" as const, installState })),
+              );
+              const settingsEvents = settings.streamChanges.pipe(
+                Stream.filter(
+                  (next) =>
+                    next.autoUpdateManagedHarnesses !== latestSettings.autoUpdateManagedHarnesses ||
+                    pinOf(next) !== pinOf(latestSettings),
+                ),
+                Stream.map((nextSettings) => ({ _tag: "settings" as const, nextSettings })),
+              );
+              return Stream.merge(installEvents, settingsEvents).pipe(
+                Stream.map((event): ProviderInstallState | null => {
+                  if (event._tag === "install") {
+                    latestInstall = event.installState;
+                    return enrichInstallState(
+                      latestInstall,
+                      latestSettings,
+                      route.supportsVersionPinning,
+                    );
+                  }
+                  latestSettings = event.nextSettings;
+                  if (latestInstall === null) return null;
+                  return enrichInstallState(
+                    latestInstall,
+                    latestSettings,
+                    route.supportsVersionPinning,
+                  );
+                }),
+                Stream.filter((value): value is ProviderInstallState => value !== null),
+              );
+            }),
           ),
         ),
       ),
@@ -626,7 +786,7 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
       .remove(protectedPaths.flat())
       .pipe(Effect.mapError(failure(input.instanceId)));
     yield* refreshDriverInstances(driver);
-    return enrichInstallState(state, currentSettings);
+    return enrichInstallState(state, currentSettings, route.supportsVersionPinning);
   });
 
   const getInstaller = Effect.fn("ProviderInstallation.getInstaller")(function* (

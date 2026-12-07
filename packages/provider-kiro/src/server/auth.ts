@@ -158,6 +158,29 @@ export const makeKiroAuth = Effect.fn("makeKiroAuth")(function* (options: KiroAu
       Effect.orElseSucceed(() => null),
     );
 
+  const makeApiKeyWaitingState = (
+    flow: AuthFlow,
+    message = "Enter your Kiro API key.",
+  ): ProviderAuthState => ({
+    ...baseState,
+    phase: "waiting",
+    flowId: flow.id,
+    expiresAt: DateTime.formatIso(DateTime.makeUnsafe(flow.expiresAtMillis)),
+    credentialOwner: "t3",
+    message,
+    interaction: {
+      type: "credentials",
+      id: flow.interactionId,
+      fields: [
+        {
+          name: KIRO_API_KEY_FIELD,
+          label: "Kiro API key (KIRO_API_KEY)",
+          secret: true,
+        },
+      ],
+    },
+  });
+
   const runDeviceCodeLogin = Effect.fn("KiroAuth.runDeviceCodeLogin")(function* (
     flow: AuthFlow,
     stopSessions: Effect.Effect<void, ProviderSetupError>,
@@ -176,6 +199,7 @@ export const makeKiroAuth = Effect.fn("makeKiroAuth")(function* (options: KiroAu
           ChildProcess.make(resolved.command, resolved.args, {
             env,
             shell: resolved.shell,
+            forceKillAfter: "2 seconds",
           }),
         );
 
@@ -267,13 +291,20 @@ export const makeKiroAuth = Effect.fn("makeKiroAuth")(function* (options: KiroAu
     stopSessions = Effect.void,
     methodId,
   ) {
-    return yield* lock.withPermits(1)(
+    const { expiredFiber, state } = yield* lock.withPermits(1)(
       Effect.gen(function* () {
         if (operation === "closed") {
           return yield* setupError(
             "start",
             "This Kiro instance was reconfigured. Try signing in again.",
           );
+        }
+        const now = yield* Clock.currentTimeMillis;
+        let expiredFiber: Fiber.Fiber<void> | undefined;
+        if (operation === "auth" && activeFlow !== undefined && now >= activeFlow.expiresAtMillis) {
+          expiredFiber = activeFlow.fiber;
+          activeFlow = undefined;
+          operation = "idle";
         }
         if (operation !== "idle") {
           return yield* setupError(
@@ -285,7 +316,6 @@ export const makeKiroAuth = Effect.fn("makeKiroAuth")(function* (options: KiroAu
           methodId === API_KEY_METHOD_ID ? API_KEY_METHOD_ID : DEVICE_CODE_METHOD_ID;
         const flowId = yield* random.uuidV4();
         const interactionId = yield* random.uuidV4();
-        const now = yield* Clock.currentTimeMillis;
         const expiresAtMillis = now + AUTH_TIMEOUT_MS;
         const expiresAt = DateTime.formatIso(DateTime.makeUnsafe(expiresAtMillis));
 
@@ -299,27 +329,28 @@ export const makeKiroAuth = Effect.fn("makeKiroAuth")(function* (options: KiroAu
           };
           activeFlow = flow;
           operation = "auth";
-          const nextState: ProviderAuthState = {
-            ...baseState,
-            phase: "waiting",
-            flowId,
-            expiresAt,
-            credentialOwner: "t3",
-            message: "Enter your Kiro API key.",
-            interaction: {
-              type: "credentials",
-              id: interactionId,
-              fields: [
-                {
-                  name: KIRO_API_KEY_FIELD,
-                  label: "Kiro API key (KIRO_API_KEY)",
-                  secret: true,
-                },
-              ],
-            },
-          };
+          const nextState = makeApiKeyWaitingState(flow);
           yield* publish(ownerSessionId, nextState);
-          return nextState;
+          const timeoutWork = Effect.sleep(AUTH_TIMEOUT_MS).pipe(
+            Effect.andThen(
+              lock.withPermits(1)(
+                Effect.gen(function* () {
+                  if (activeFlow !== flow) return;
+                  activeFlow = undefined;
+                  operation = "idle";
+                  yield* publish(flow.ownerSessionId, {
+                    ...baseState,
+                    phase: "failed",
+                    credentialOwner: "t3",
+                    message: "Kiro API key sign-in timed out. Start sign-in again.",
+                  });
+                }),
+              ),
+            ),
+            Effect.ignoreCause,
+          );
+          flow.fiber = yield* Effect.forkIn(Effect.interruptible(timeoutWork), scope);
+          return { expiredFiber, state: nextState };
         }
 
         const flow: AuthFlow = {
@@ -341,39 +372,42 @@ export const makeKiroAuth = Effect.fn("makeKiroAuth")(function* (options: KiroAu
         yield* publish(ownerSessionId, startingState);
 
         const work = runDeviceCodeLogin(flow, stopSessions).pipe(
-          Effect.onExit((exit) =>
-            Exit.isFailure(exit)
-              ? lock.withPermits(1)(
-                  Effect.gen(function* () {
-                    if (activeFlow !== flow) return;
-                    activeFlow = undefined;
-                    operation = "idle";
-                    const error = Cause.findErrorOption(exit.cause);
-                    const cancelled = Cause.hasInterruptsOnly(exit.cause);
-                    yield* publish(flow.ownerSessionId, {
-                      ...baseState,
-                      phase: cancelled ? "cancelled" : "failed",
-                      message: cancelled
-                        ? "Kiro sign-in was cancelled."
-                        : Option.isSome(error) && isSetupError(error.value)
-                          ? error.value.detail
-                          : "Kiro sign-in failed. Start sign-in again.",
-                    });
-                  }),
-                )
-              : Effect.void,
-          ),
+          Effect.onExit((exit) => {
+            if (!Exit.isFailure(exit) || activeFlow !== flow) return Effect.void;
+            return lock.withPermits(1)(
+              Effect.gen(function* () {
+                if (activeFlow !== flow) return;
+                activeFlow = undefined;
+                operation = "idle";
+                const error = Cause.findErrorOption(exit.cause);
+                const cancelled = Cause.hasInterruptsOnly(exit.cause);
+                yield* publish(flow.ownerSessionId, {
+                  ...baseState,
+                  phase: cancelled ? "cancelled" : "failed",
+                  message: cancelled
+                    ? "Kiro sign-in was cancelled."
+                    : Option.isSome(error) && isSetupError(error.value)
+                      ? error.value.detail
+                      : "Kiro sign-in failed. Start sign-in again.",
+                });
+              }),
+            );
+          }),
           Effect.ignoreCause,
         );
         flow.fiber = yield* Effect.forkIn(Effect.interruptible(work), scope);
-        return startingState;
+        return { expiredFiber, state: startingState };
       }),
     );
+    if (expiredFiber) {
+      yield* Fiber.interrupt(expiredFiber);
+    }
+    return state;
   });
 
   const respond: NonNullable<ProviderAuthController["respond"]> = Effect.fn("KiroAuth.respond")(
     function* (ownerSessionId, input) {
-      return yield* lock.withPermits(1)(
+      const result = yield* lock.withPermits(1)(
         Effect.gen(function* () {
           const flow = activeFlow;
           if (!flow || flow.id !== input.flowId || flow.ownerSessionId !== ownerSessionId) {
@@ -381,6 +415,19 @@ export const makeKiroAuth = Effect.fn("makeKiroAuth")(function* (options: KiroAu
               "respond",
               "This Kiro sign-in flow is no longer active. Start sign-in again.",
             );
+          }
+          const now = yield* Clock.currentTimeMillis;
+          if (now >= flow.expiresAtMillis) {
+            const expiredFiber = flow.fiber;
+            activeFlow = undefined;
+            operation = "idle";
+            yield* publish(ownerSessionId, {
+              ...baseState,
+              phase: "failed",
+              credentialOwner: "t3",
+              message: "Kiro API key sign-in timed out. Start sign-in again.",
+            });
+            return { _tag: "expired" as const, fiber: expiredFiber };
           }
           if (input.interactionId !== flow.interactionId) {
             return yield* setupError(
@@ -409,9 +456,19 @@ export const makeKiroAuth = Effect.fn("makeKiroAuth")(function* (options: KiroAu
               Effect.mapError(() =>
                 setupError("respond", "Could not save Kiro credentials securely."),
               ),
+              Effect.tapError(() =>
+                publish(
+                  ownerSessionId,
+                  makeApiKeyWaitingState(
+                    flow,
+                    "Could not save Kiro credentials securely. Try again.",
+                  ),
+                ),
+              ),
             );
           yield* options.onCredentialsChanged(stored);
           yield* options.onAuthenticated;
+          const completedFiber = flow.fiber;
           activeFlow = undefined;
           operation = "idle";
           const doneState: ProviderAuthState = {
@@ -421,9 +478,16 @@ export const makeKiroAuth = Effect.fn("makeKiroAuth")(function* (options: KiroAu
             message: "Kiro API key saved.",
           };
           yield* publish(ownerSessionId, doneState);
-          return doneState;
+          return { _tag: "succeeded" as const, fiber: completedFiber, state: doneState };
         }),
       );
+      if (result.fiber) {
+        yield* Fiber.interrupt(result.fiber);
+      }
+      if (result._tag === "expired") {
+        return yield* setupError("respond", "This Kiro sign-in flow expired. Start sign-in again.");
+      }
+      return result.state;
     },
   );
 
@@ -436,79 +500,99 @@ export const makeKiroAuth = Effect.fn("makeKiroAuth")(function* (options: KiroAu
 
   const cancel: ProviderAuthController["cancel"] = Effect.fn("KiroAuth.cancel")(
     function* (ownerSessionId, flowId) {
-      return yield* lock.withPermits(1)(
+      const { fiber, cancelledState } = yield* lock.withPermits(1)(
         Effect.gen(function* () {
           const flow = activeFlow;
           if (!flow || flow.id !== flowId || flow.ownerSessionId !== ownerSessionId) {
             return yield* setupError("cancel", "This Kiro sign-in flow is no longer active.");
           }
+          const fiber = flow.fiber;
           activeFlow = undefined;
           operation = "idle";
-          if (flow.fiber) {
-            yield* Fiber.interrupt(flow.fiber);
-          }
           const cancelledState: ProviderAuthState = {
             ...baseState,
             phase: "cancelled",
             message: "Kiro sign-in was cancelled.",
           };
           yield* publish(ownerSessionId, cancelledState);
-          return cancelledState;
+          return { fiber, cancelledState };
         }),
       );
+      if (fiber) {
+        yield* Fiber.interrupt(fiber);
+      }
+      return cancelledState;
     },
   );
 
   const logout: ProviderAuthController["logout"] = Effect.fn("KiroAuth.logout")(
     function* (stopSessions) {
-      return yield* lock.withPermits(1)(
+      const interruptedFiber = yield* lock.withPermits(1)(
         Effect.gen(function* () {
           if (operation === "closed") {
             return yield* setupError("logout", "This Kiro instance was reconfigured. Try again.");
           }
-          if (activeFlow?.fiber) {
-            yield* Fiber.interrupt(activeFlow.fiber);
+          if (operation === "logout") {
+            return yield* setupError("logout", "Kiro sign-out is already in progress.");
           }
+          const fiber = activeFlow?.fiber;
           activeFlow = undefined;
           operation = "logout";
-          try {
-            yield* stopSessions;
-            yield* options.credentials.remove.pipe(Effect.ignore);
-            yield* options.onCredentialsChanged(null);
-            const command = options.binaryPath || "kiro-cli";
-            yield* Effect.scoped(
-              Effect.gen(function* () {
-                const resolved = yield* resolveSpawnCommand(command, ["logout"], {
-                  env: options.processEnv,
-                });
-                const child = yield* spawner.spawn(
-                  ChildProcess.make(resolved.command, resolved.args, {
-                    env: options.processEnv,
-                    shell: resolved.shell,
-                  }),
-                );
-                yield* Effect.all(
-                  [
-                    child.stdout.pipe(Stream.run(Sink.drain)),
-                    child.stderr.pipe(Stream.run(Sink.drain)),
-                    child.exitCode,
-                  ],
-                  { concurrency: "unbounded" },
-                );
-              }),
-            ).pipe(Effect.timeout("10 seconds"), Effect.ignore);
-            yield* options.onSignedOut;
-            const nextState: ProviderAuthState = {
-              ...baseState,
-              phase: "idle",
-              message: "Signed out of Kiro.",
-            };
-            yield* publish(null, nextState);
-            return nextState;
-          } finally {
-            operation = "idle";
-          }
+          return fiber;
         }),
+      );
+      return yield* Effect.gen(function* () {
+        if (interruptedFiber) {
+          yield* Fiber.interrupt(interruptedFiber);
+        }
+        yield* stopSessions;
+        yield* options.credentials.remove.pipe(Effect.ignore);
+        yield* options.onCredentialsChanged(null);
+        const command = options.binaryPath || "kiro-cli";
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const resolved = yield* resolveSpawnCommand(command, ["logout"], {
+              env: options.processEnv,
+            });
+            const child = yield* spawner.spawn(
+              ChildProcess.make(resolved.command, resolved.args, {
+                env: options.processEnv,
+                shell: resolved.shell,
+                forceKillAfter: "2 seconds",
+              }),
+            );
+            yield* Effect.all(
+              [
+                child.stdout.pipe(Stream.run(Sink.drain)),
+                child.stderr.pipe(Stream.run(Sink.drain)),
+                child.exitCode,
+              ],
+              { concurrency: "unbounded" },
+            );
+          }),
+        ).pipe(Effect.timeout("10 seconds"), Effect.ignore);
+        yield* options.onSignedOut;
+        const nextState: ProviderAuthState = {
+          ...baseState,
+          phase: "idle",
+          message: "Signed out of Kiro.",
+        };
+        yield* lock.withPermits(1)(
+          Effect.gen(function* () {
+            if (operation === "logout") {
+              yield* publish(null, nextState);
+            }
+          }),
+        );
+        return nextState;
+      }).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            if (operation === "logout") {
+              operation = "idle";
+            }
+          }),
+        ),
       );
     },
   );
@@ -522,11 +606,12 @@ export const makeKiroAuth = Effect.fn("makeKiroAuth")(function* (options: KiroAu
   yield* Scope.addFinalizer(
     scope,
     Effect.gen(function* () {
-      operation = "closed";
-      if (activeFlow?.fiber) {
-        yield* Fiber.interrupt(activeFlow.fiber);
-      }
+      const fiber = activeFlow?.fiber;
       activeFlow = undefined;
+      operation = "closed";
+      if (fiber) {
+        yield* Fiber.interrupt(fiber);
+      }
       yield* Deferred.succeed(closed, undefined).pipe(Effect.ignore);
     }),
   );

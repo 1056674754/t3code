@@ -11,7 +11,7 @@ import {
   type ServerProvider,
   type ServerSettingsPatch,
 } from "@t3tools/contracts";
-import { compareSemverVersions } from "@t3tools/shared/semver";
+import { compareSemverVersions, parseSemver } from "@t3tools/shared/semver";
 import { T, useGT } from "gt-react-native";
 import { useRef, useState } from "react";
 import { TextInput, useWindowDimensions, View } from "react-native";
@@ -31,7 +31,6 @@ const SEMVER_PATTERN = /^\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?$/u;
 const MANAGED_HARNESS_DRIVER_SET: ReadonlySet<string> = new Set([
   ProviderDriverKind.make("codex"),
   ProviderDriverKind.make("antigravity"),
-  ProviderDriverKind.make("opencode"),
   ProviderDriverKind.make("claudeAgent"),
   ProviderDriverKind.make("fx"),
 ]);
@@ -81,17 +80,28 @@ export function ManagedHarnessInlineRow({
     installation?.phase === "downloading" ||
     installation?.phase === "extracting" ||
     installation?.phase === "verifying";
+  const supportsVersionPinning = installation?.supportsVersionPinning !== false;
   const installedVersion = installation?.installedVersion ?? provider.version ?? null;
-  const latestVersion = installation?.latestVersion ?? installation?.version ?? null;
-  const effectivePin = pinnedVersion ?? installation?.pinnedVersion ?? null;
+  const latestVersion = installation?.latestVersion ?? null;
+  const effectivePin = supportsVersionPinning ? pinnedVersion : null;
   const updateAvailable =
     effectivePin === null &&
-    (Boolean(installation?.updateAvailable) ||
-      (installedVersion !== null &&
+    (typeof installation?.updateAvailable === "boolean"
+      ? installation.updateAvailable
+      : installation?.source !== "local" &&
+        installedVersion !== null &&
         latestVersion !== null &&
-        compareSemverVersions(latestVersion, installedVersion) > 0));
+        parseSemver(latestVersion) !== null &&
+        parseSemver(installedVersion) !== null &&
+        compareSemverVersions(latestVersion, installedVersion) > 0);
   const pinMismatch =
-    effectivePin !== null && installedVersion !== null && installedVersion !== effectivePin;
+    supportsVersionPinning &&
+    effectivePin !== null &&
+    installedVersion !== null &&
+    installedVersion !== effectivePin;
+  const canInstall = provider.setup?.canInstall === true;
+  const canMutate = canInstall && !isUnavailable && canStartInstall;
+  const canPin = supportsVersionPinning && canMutate && !pending && !isActive;
 
   const versionChoices = [
     ...new Set(
@@ -237,18 +247,28 @@ export function ManagedHarnessInlineRow({
         </View>
         <View className="flex-row items-center gap-1.5">
           {pending || isActive ? <AppActivityIndicator /> : null}
-          <Menu
-            title={gt`${{ harness: label }} version`}
-            actions={versionMenuActions}
-            onPressAction={({ nativeEvent }) => handleVersionAction(nativeEvent.event)}
-          >
-            <ControlPill
-              variant="pill"
-              label={effectivePin ? `v${effectivePin}` : gt`Version`}
-              disabled={pending || isActive || !canStartInstall}
-              accessibilityLabel={gt`Choose ${{ harness: label }} version policy`}
-            />
-          </Menu>
+          {supportsVersionPinning ? (
+            canPin ? (
+              <Menu
+                title={gt`${{ harness: label }} version`}
+                actions={versionMenuActions}
+                onPressAction={({ nativeEvent }) => handleVersionAction(nativeEvent.event)}
+              >
+                <ControlPill
+                  variant="pill"
+                  label={effectivePin ? `v${effectivePin}` : gt`Version`}
+                  accessibilityLabel={gt`Choose ${{ harness: label }} version policy`}
+                />
+              </Menu>
+            ) : (
+              <ControlPill
+                variant="pill"
+                label={effectivePin ? `v${effectivePin}` : gt`Version`}
+                disabled
+                accessibilityLabel={gt`Choose ${{ harness: label }} version policy`}
+              />
+            )
+          ) : null}
           {isActive && installation?.operationId ? (
             <ControlPill
               variant="pill"
@@ -266,7 +286,7 @@ export function ManagedHarnessInlineRow({
             <ControlPill
               variant={updateAvailable || pinMismatch ? "primary" : "pill"}
               label={actionLabel}
-              disabled={pending || isUnavailable || !canStartInstall}
+              disabled={pending || !canMutate}
               onPress={() =>
                 void runCommand(() =>
                   startInstall({
@@ -282,7 +302,7 @@ export function ManagedHarnessInlineRow({
           )}
         </View>
       </View>
-      {editingCustomPin ? (
+      {supportsVersionPinning && editingCustomPin ? (
         <View className="flex-row items-center gap-2">
           <TextInput
             accessibilityLabel={gt`Pin ${{ harness: label }} version`}
@@ -291,10 +311,16 @@ export function ManagedHarnessInlineRow({
             placeholder={gt`e.g. 1.2.3`}
             autoCapitalize="none"
             autoCorrect={false}
+            editable={canPin}
             value={customVersionInput}
             onChangeText={setCustomVersionInput}
           />
-          <ControlPill variant="primary" label={gt`Pin`} onPress={commitCustomPin} />
+          <ControlPill
+            variant="primary"
+            label={gt`Pin`}
+            disabled={!canPin}
+            onPress={commitCustomPin}
+          />
           <ControlPill
             variant="pill"
             label={gt`Cancel`}

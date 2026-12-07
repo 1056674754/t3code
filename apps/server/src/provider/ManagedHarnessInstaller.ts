@@ -23,10 +23,12 @@ export interface ManagedHarnessInstaller {
   readonly cancel: (
     operationId: string,
   ) => Effect.Effect<ProviderInstallState, ManagedHarnessInstallError>;
-  readonly checkForUpdate: Effect.Effect<void>;
+  readonly checkForUpdate: (options?: { readonly force?: boolean }) => Effect.Effect<void>;
   readonly remove: (
     protectedBinaryPaths?: ReadonlyArray<string>,
   ) => Effect.Effect<void, ManagedHarnessInstallError>;
+  /** Whether this installer supports installing/pinning an arbitrary version. Defaults to true. */
+  readonly supportsVersionPinning?: boolean | undefined;
   /** Default binary name that still counts as managed when set on an instance config. */
   readonly defaultBinaryName?: string | undefined;
   /** Returns a user-facing error message if the instance config disallows managed installs. */

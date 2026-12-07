@@ -22,6 +22,8 @@ import {
   defaultInstanceIdForDriver,
   type EnvironmentId,
   type AcpRegistryUrlAuthAction,
+  isManagedDriverAllowed,
+  isManagedSettingPath,
   PROVIDER_DISPLAY_NAMES,
   ProviderDriverKind,
   type ProjectId,
@@ -103,7 +105,7 @@ import { AddProviderInstanceDialog } from "./AddProviderInstanceDialog";
 import { useManagedPolicy } from "~/state/managedPolicy";
 import { ExpandableText } from "./ExpandableText";
 import { IntervalSecondsField } from "./IntervalSecondsField";
-import { isManagedHarnessDriver, MANAGED_HARNESS_DRIVERS } from "./ManagedHarnessRuntimeRow";
+import { isManagedHarnessDriver } from "./ManagedHarnessRuntimeRow";
 import { ProviderInstanceCard } from "./ProviderInstanceCard";
 import { useSecretSources } from "./SecretSourceInput";
 import { TextGeneratorsSettings } from "./TextGeneratorsSettings";
@@ -588,7 +590,13 @@ export function EnvironmentProviderSettings({
   const canAddProvider =
     !readOnly && managedPolicy?.limits?.providers?.allowedDrivers?.length !== 0;
   const canWriteSettings = useEnvironmentScope(environmentId, AuthSettingsWriteScope);
+  const canManageProviders = useEnvironmentScope(environmentId, AuthProvidersManageScope);
   const canRefreshProviders = useEnvironmentScope(environmentId, AuthOrchestrationReadScope);
+  const autoUpdateManagedLock =
+    managedPolicy !== undefined && isManagedSettingPath(managedPolicy, "autoUpdateManagedHarnesses")
+      ? gt`Managed by ${{ organization: managedPolicy.organization }}.`
+      : undefined;
+  const canEditAutoUpdate = !readOnly && canManageProviders && autoUpdateManagedLock === undefined;
   const updateSettings = useUpdateEnvironmentSettings(environmentId);
   const updateModelPreferences = useUpdateEnvironmentModelPreferences(environmentId);
   const toggleModelFavorite = useToggleEnvironmentModelFavorite(environmentId);
@@ -680,16 +688,25 @@ export function EnvironmentProviderSettings({
     setIsRefreshingProviders(true);
     const refreshedEnvironmentId = environmentId;
     void (async () => {
+      const currentProviders =
+        registry.get(serverEnvironment.providersValueAtom(refreshedEnvironmentId)) ??
+        EMPTY_SERVER_PROVIDERS;
+      const checkTargets = currentProviders.filter(
+        (provider) =>
+          isManagedHarnessDriver(provider.driver) &&
+          isManagedDriverAllowed(managedPolicy, provider.driver) &&
+          provider.setup?.canInstall === true,
+      );
       const [result] = await Promise.all([
         refreshServerProviders({
           environmentId: refreshedEnvironmentId,
           input: { refreshModels: true, reloadSecrets: true },
         }),
         Promise.allSettled(
-          MANAGED_HARNESS_DRIVERS.map((driver) =>
+          checkTargets.map((provider) =>
             checkProviderInstallUpdates({
               environmentId: refreshedEnvironmentId,
-              input: { instanceId: defaultInstanceIdForDriver(driver) },
+              input: { instanceId: provider.instanceId },
             }),
           ),
         ),
@@ -1274,10 +1291,11 @@ export function EnvironmentProviderSettings({
         />
         <SettingsRow
           {...searchableSetting("auto-update-managed-harnesses")}
+          managed={autoUpdateManagedLock}
           description={gt`Automatically update managed CLI runtimes in the background when idle. Pinned versions stay locked.`}
           resetAction={
             settings.autoUpdateManagedHarnesses !==
-              DEFAULT_UNIFIED_SETTINGS.autoUpdateManagedHarnesses && canWriteSettings ? (
+              DEFAULT_UNIFIED_SETTINGS.autoUpdateManagedHarnesses && canEditAutoUpdate ? (
               <SettingResetButton
                 ariaLabel={gt`Reset auto-update managed harnesses to default`}
                 onClick={() =>
@@ -1291,7 +1309,7 @@ export function EnvironmentProviderSettings({
           control={
             <Switch
               checked={settings.autoUpdateManagedHarnesses}
-              disabled={!canWriteSettings}
+              disabled={!canEditAutoUpdate}
               onCheckedChange={(checked) =>
                 updateSettings({ autoUpdateManagedHarnesses: Boolean(checked) })
               }
@@ -1454,6 +1472,7 @@ function ProviderInstanceRow({
   return (
     <ProviderInstanceCard
       environmentId={environmentId}
+      environmentLabel={environmentLabel}
       secretSources={secretSources}
       acpProjects={acpProjects}
       projectOverride={projectOverride}
@@ -1508,6 +1527,7 @@ function ProviderInstanceRow({
             mode={codexSetupMode}
             enabled={resolveProviderInstanceEnabled(instance)}
             readOnly={readOnly}
+            hideRuntimeUpdateAction
             onModeChange={(setupMode) =>
               actions.enableInstance(instanceId, {
                 ...instance,

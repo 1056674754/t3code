@@ -11,11 +11,13 @@ import {
   type ProviderInstanceId,
   type ServerProvider,
 } from "@t3tools/contracts";
-import { compareSemverVersions } from "@t3tools/shared/semver";
+import { compareSemverVersions, parseSemver } from "@t3tools/shared/semver";
 import { T, useGT, useMessages, Var } from "gt-react";
+import { Trash2Icon } from "lucide-react";
 import { useRef, useState, type ReactNode } from "react";
 
 import { m } from "~/i18n/messages";
+import { ensureLocalApi } from "../../localApi";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -23,15 +25,15 @@ import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
+import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { SettingsRow } from "./settingsLayout";
 
 const CUSTOM_PIN_VALUE = "__custom__";
 const SEMVER_PATTERN = /^\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?$/u;
 
-export const MANAGED_HARNESS_DRIVERS: ReadonlyArray<ProviderDriverKind> = [
+const MANAGED_HARNESS_DRIVERS: ReadonlyArray<ProviderDriverKind> = [
   ProviderDriverKind.make("codex"),
   ProviderDriverKind.make("antigravity"),
-  ProviderDriverKind.make("opencode"),
   ProviderDriverKind.make("claudeAgent"),
   ProviderDriverKind.make("fx"),
 ];
@@ -44,6 +46,7 @@ export function isManagedHarnessDriver(driver: ProviderDriverKind | string): boo
 
 export function ManagedHarnessRuntimeRow({
   environmentId,
+  environmentLabel,
   instanceId,
   driver,
   label,
@@ -54,11 +57,13 @@ export function ManagedHarnessRuntimeRow({
   title,
   disabled = false,
   canInstall = true,
+  showRemoveButton = false,
   statusNote,
   leadingAction,
   className,
 }: {
   readonly environmentId: EnvironmentId;
+  readonly environmentLabel?: string | undefined;
   readonly instanceId: ProviderInstanceId;
   readonly driver: ProviderDriverKind;
   readonly label: string;
@@ -69,6 +74,7 @@ export function ManagedHarnessRuntimeRow({
   readonly title?: string | undefined;
   readonly disabled?: boolean | undefined;
   readonly canInstall?: boolean | undefined;
+  readonly showRemoveButton?: boolean | undefined;
   readonly statusNote?: ReactNode | undefined;
   readonly leadingAction?: ReactNode | undefined;
   readonly className?: string | undefined;
@@ -85,11 +91,18 @@ export function ManagedHarnessRuntimeRow({
   const commandOptions = { reportFailure: false, reportDefect: false };
   const startInstall = useAtomCommand(serverEnvironment.startProviderInstall, commandOptions);
   const cancelInstall = useAtomCommand(serverEnvironment.cancelProviderInstall, commandOptions);
+  const removeInstall = useAtomCommand(
+    serverEnvironment.removeProviderInstallation,
+    commandOptions,
+  );
   const canStartInstall = useAtomValue(
     serverEnvironment.startProviderInstall.permissionAtom(environmentId),
   );
   const canCancelInstall = useAtomValue(
     serverEnvironment.cancelProviderInstall.permissionAtom(environmentId),
+  );
+  const canRemoveInstall = useAtomValue(
+    serverEnvironment.removeProviderInstallation.permissionAtom(environmentId),
   );
 
   const [pending, setPending] = useState(false);
@@ -103,17 +116,25 @@ export function ManagedHarnessRuntimeRow({
     installation?.phase === "downloading" ||
     installation?.phase === "extracting" ||
     installation?.phase === "verifying";
+  const supportsVersionPinning = installation?.supportsVersionPinning !== false;
   const installedVersion = installation?.installedVersion ?? liveProvider?.version ?? null;
-  const latestVersion = installation?.latestVersion ?? installation?.version ?? null;
-  const effectivePin = pinnedVersion ?? installation?.pinnedVersion ?? null;
+  const latestVersion = installation?.latestVersion ?? null;
+  const effectivePin = supportsVersionPinning ? pinnedVersion : null;
   const updateAvailable =
     effectivePin === null &&
-    (Boolean(installation?.updateAvailable) ||
-      (installedVersion !== null &&
+    (typeof installation?.updateAvailable === "boolean"
+      ? installation.updateAvailable
+      : installation?.source !== "local" &&
+        installedVersion !== null &&
         latestVersion !== null &&
-        compareSemverVersions(latestVersion, installedVersion) > 0));
+        parseSemver(latestVersion) !== null &&
+        parseSemver(installedVersion) !== null &&
+        compareSemverVersions(latestVersion, installedVersion) > 0);
   const pinMismatch =
-    effectivePin !== null && installedVersion !== null && installedVersion !== effectivePin;
+    supportsVersionPinning &&
+    effectivePin !== null &&
+    installedVersion !== null &&
+    installedVersion !== effectivePin;
 
   const versionChoices = [
     ...new Set(
@@ -194,12 +215,51 @@ export function ManagedHarnessRuntimeRow({
           : null;
 
   const canMutate = !readOnly && canStartInstall && !isUnavailable && canInstall;
+  const canPin = supportsVersionPinning && canMutate && !isActive && !disabled;
   const actionLabel =
     installedVersion === null
       ? gt`Install`
       : updateAvailable || pinMismatch
         ? gt`Update now`
         : gt`Reinstall`;
+
+  async function handleRemoveRuntime() {
+    const confirmed = await ensureLocalApi().dialogs.confirm(
+      environmentLabel
+        ? gt`Remove the downloaded ${{ name: label }} runtime from ${{ environment: environmentLabel }}? Sign-in and thread history are kept.`
+        : gt`Remove the downloaded ${{ name: label }} runtime? Sign-in and thread history are kept.`,
+    );
+    if (!confirmed) return;
+    await runCommand(() => removeInstall(target));
+  }
+
+  const resolvedLeadingAction =
+    leadingAction !== undefined ? (
+      leadingAction
+    ) : showRemoveButton &&
+      installation?.canRemove &&
+      !isActive &&
+      !readOnly &&
+      canRemoveInstall ? (
+      <SharedTooltipTrigger
+        render={
+          <Button
+            size="icon-sm"
+            variant="ghost"
+            aria-label={gt`Remove downloaded runtime`}
+            disabled={pending || disabled}
+            onClick={() => void handleRemoveRuntime()}
+          />
+        }
+        label={
+          <>
+            <T>Remove downloaded runtime</T>
+          </>
+        }
+      >
+        <Trash2Icon className="size-3.5" />
+      </SharedTooltipTrigger>
+    ) : null;
 
   const primaryStatus =
     isActive &&
@@ -283,79 +343,77 @@ export function ManagedHarnessRuntimeRow({
       status={statusContent}
       control={
         <div className="flex flex-wrap items-center justify-end gap-2">
-          {editingCustomPin ? (
-            <div className="flex items-center gap-1.5">
-              <Input
-                size="sm"
-                font="mono"
-                className="w-28"
-                aria-label={gt`Pin ${{ harness: label }} version`}
-                placeholder={gt`e.g. 1.2.3`}
-                value={customVersionInput}
-                onChange={(event) => setCustomVersionInput(event.target.value)}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter") {
-                    event.preventDefault();
-                    commitCustomPin();
-                  } else if (event.key === "Escape") {
+          {supportsVersionPinning ? (
+            editingCustomPin ? (
+              <div className="flex items-center gap-1.5">
+                <Input
+                  size="sm"
+                  font="mono"
+                  className="w-28"
+                  aria-label={gt`Pin ${{ harness: label }} version`}
+                  placeholder={gt`e.g. 1.2.3`}
+                  value={customVersionInput}
+                  disabled={!canPin}
+                  onChange={(event) => setCustomVersionInput(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") {
+                      event.preventDefault();
+                      if (canPin) commitCustomPin();
+                    } else if (event.key === "Escape") {
+                      setEditingCustomPin(false);
+                      setError(null);
+                    }
+                  }}
+                />
+                <Button size="sm" variant="outline" disabled={!canPin} onClick={commitCustomPin}>
+                  <T>Pin</T>
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => {
                     setEditingCustomPin(false);
                     setError(null);
-                  }
-                }}
-              />
-              <Button
-                size="sm"
-                variant="outline"
-                disabled={readOnly || disabled}
-                onClick={commitCustomPin}
+                  }}
+                >
+                  <T>Cancel</T>
+                </Button>
+              </div>
+            ) : (
+              <Select
+                value={effectivePin ?? ""}
+                disabled={!canPin}
+                onValueChange={handleVersionSelect}
               >
-                <T>Pin</T>
-              </Button>
-              <Button
-                size="sm"
-                variant="ghost"
-                onClick={() => {
-                  setEditingCustomPin(false);
-                  setError(null);
-                }}
-              >
-                <T>Cancel</T>
-              </Button>
-            </div>
-          ) : (
-            <Select
-              value={effectivePin ?? ""}
-              disabled={readOnly || isActive || disabled}
-              onValueChange={handleVersionSelect}
-            >
-              <SelectTrigger
-                size="sm"
-                aria-label={gt`${{ harness: label }} version policy`}
-                className="w-44"
-              >
-                <SelectValue>
-                  {effectivePin
-                    ? gt`Pinned v${{ version: effectivePin }}`
-                    : gt`Latest (auto-update)`}
-                </SelectValue>
-              </SelectTrigger>
-              <SelectPopup>
-                <SelectItem value="">
-                  <T>Latest (auto-update)</T>
-                </SelectItem>
-                {versionChoices.map((version) => (
-                  <SelectItem key={`${driver}:${version}`} value={version}>
-                    {`v${version}`}
+                <SelectTrigger
+                  size="sm"
+                  aria-label={gt`${{ harness: label }} version policy`}
+                  className="w-44"
+                >
+                  <SelectValue>
+                    {effectivePin
+                      ? gt`Pinned v${{ version: effectivePin }}`
+                      : gt`Latest (auto-update)`}
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectPopup>
+                  <SelectItem value="">
+                    <T>Latest (auto-update)</T>
                   </SelectItem>
-                ))}
-                <SelectItem value={CUSTOM_PIN_VALUE}>
-                  <T>Pin specific version…</T>
-                </SelectItem>
-              </SelectPopup>
-            </Select>
-          )}
+                  {versionChoices.map((version) => (
+                    <SelectItem key={`${driver}:${version}`} value={version}>
+                      {`v${version}`}
+                    </SelectItem>
+                  ))}
+                  <SelectItem value={CUSTOM_PIN_VALUE}>
+                    <T>Pin specific version…</T>
+                  </SelectItem>
+                </SelectPopup>
+              </Select>
+            )
+          ) : null}
           <div className="flex items-center justify-end gap-1.5">
-            {leadingAction}
+            {resolvedLeadingAction}
             <div className="flex min-w-24 justify-end">
               {isActive && installation?.operationId ? (
                 <Button

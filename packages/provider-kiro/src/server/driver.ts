@@ -115,18 +115,7 @@ export const KiroDriver: ProviderDriver<KiroSettings, KiroDriverEnv> = {
       Effect.catchCause(() => Effect.succeed(null)),
     );
     applyStoredCredentials(initialStoredCredentials);
-    const adapterEnvironment = [
-      ...environment,
-      ...(initialStoredCredentials?.kiroApiKey && !baseKiroApiKey
-        ? [
-            {
-              name: "KIRO_API_KEY",
-              value: initialStoredCredentials.kiroApiKey,
-              sensitive: true,
-            },
-          ]
-        : []),
-    ];
+    const readCurrentProcessEnv = Effect.sync((): NodeJS.ProcessEnv => ({ ...processEnv }));
     const continuationIdentity = defaultProviderContinuationIdentity({
       driverKind: DRIVER_KIND,
       instanceId,
@@ -154,7 +143,8 @@ export const KiroDriver: ProviderDriver<KiroSettings, KiroDriverEnv> = {
       haveSettingsChanged: haveProviderSnapshotSettingsChanged,
       initialSnapshot: (settings) =>
         buildInitialKiroProviderSnapshot(settings.provider).pipe(Effect.map(stampIdentity)),
-      checkProvider: checkKiroProviderStatus(effectiveConfig, processEnv).pipe(
+      checkProvider: readCurrentProcessEnv.pipe(
+        Effect.flatMap((currentEnv) => checkKiroProviderStatus(effectiveConfig, currentEnv)),
         Effect.map(stampIdentity),
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
         Effect.provideService(SecureRandom.SecureRandom, crypto),
@@ -175,12 +165,13 @@ export const KiroDriver: ProviderDriver<KiroSettings, KiroDriverEnv> = {
     // "Kiro default" selects the default the snapshot read from Kiro's model list.
     const orchestrationAdapter = yield* makeKiroAdapterV2Driver(
       snapshot.getSnapshot.pipe(Effect.map((current) => kiroDefaultModelId(current.models))),
+      readCurrentProcessEnv,
     )
       .create({
         instanceId,
         displayName,
         accentColor,
-        environment: adapterEnvironment,
+        environment,
         enabled,
         config: effectiveConfig,
       })

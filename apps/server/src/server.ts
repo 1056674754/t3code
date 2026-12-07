@@ -146,6 +146,7 @@ import * as ManagedPolicy from "./policy/ManagedPolicy.ts";
 import * as ProjectEnrichmentService from "./project/ProjectEnrichmentService.ts";
 import * as NativeAppIconResolver from "./assets/NativeAppIconResolver.ts";
 import * as AntigravityInstallation from "./provider/AntigravityInstallation.ts";
+import { FxManagedInstallation } from "@t3tools/provider-fx/server";
 import * as ClaudeInstallation from "./provider/ClaudeInstallation.ts";
 import * as FxInstallation from "./provider/FxInstallation.ts";
 import * as HarnessAutoUpdater from "./provider/HarnessAutoUpdater.ts";
@@ -851,9 +852,24 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
       AntigravityInstallation.AntigravityInstallation.layer.pipe(
         Layer.provide(layerServerSettings),
       ),
-      CodexInstallation.CodexInstallation.layer,
+      CodexInstallation.CodexInstallation.layer.pipe(Layer.provide(layerServerSettings)),
       ClaudeInstallation.ClaudeInstallation.layer,
-      FxInstallation.FxInstallation.layer,
+      Layer.effect(
+        FxManagedInstallation,
+        Effect.gen(function* () {
+          const fx = yield* FxInstallation.FxInstallation;
+          return FxManagedInstallation.of({
+            fxHome: fx.fxHome,
+            supported: fx.supported,
+            resolve: Effect.fn("FxManagedInstallation.resolve")(() =>
+              fx.resolve().pipe(Effect.option),
+            ),
+            acquire: Effect.fn("FxManagedInstallation.acquire")(() =>
+              fx.acquire().pipe(Effect.option),
+            ),
+          });
+        }),
+      ).pipe(Layer.provideMerge(FxInstallation.FxInstallation.layer)),
       VendorCliInstallation.layer,
     ),
   ),

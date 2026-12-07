@@ -17772,6 +17772,19 @@
   "8455fc924871e173": "Verificando",
   "2029bda2eb50edc2": "Atualizar agora",
   "a4678daede86a9b0": "Reinstalar",
+  "23f83747b27b66c5": [
+    "Remover o runtime do ",
+    ["name"],
+    " baixado de ",
+    ["environment"],
+    "? O login e o histórico das threads são mantidos."
+  ],
+  "a8ac18b14a0ac304": [
+    "Remover o runtime do ",
+    ["name"],
+    " baixado? O login e o histórico das threads são mantidos."
+  ],
+  "d7e47f109b65f645": "Remover runtime baixado",
   "c2111c0fac353b57": ["Progresso do download de ", ["harness"]],
   "a5b6021220234226": [
     "A instalação gerenciada não está registrada para ",
@@ -17790,6 +17803,7 @@
   "c2da29b846d09f4e": ["Política de versão de ", ["harness"]],
   "3f17b5b9bb50b122": ["Fixada v", ["version"]],
   "d98005626fd34cac": "Mais recente (atualização automática)",
+  "5970e844f127f37f": "Remover runtime baixado",
   "c53d3a4778bb0c21": "Runtime gerenciado",
   "f1120a2f9cb12d84": [
     "v",
@@ -18487,15 +18501,7 @@
     ["environment"],
     "? O login do Google e o histórico das threads são mantidos."
   ],
-  "23f83747b27b66c5": [
-    "Remover o runtime do ",
-    ["name"],
-    " baixado de ",
-    ["environment"],
-    "? O login e o histórico das threads são mantidos."
-  ],
   "f4bdaf05eef27e2a": "Removendo runtime",
-  "d7e47f109b65f645": "Remover runtime baixado",
   "5238c68d252eb7bf": ["Instale e gerencie o ", ["name"], "."],
   "eacca1311c486942": ["Download do ", ["name"]],
   "0f617530b2649b5d": "Cancelando instalação",
@@ -18507,7 +18513,6 @@
   "b262e505f1757e67": ["Instalar ", ["name"]],
   "38ba1e4df20cf7d1": "Usa o caminho de binário personalizado abaixo. A instalação mantém esse caminho.",
   "562e6d8722eaec1e": "Instalação automática indisponível. Defina um caminho de binário ou use outro ambiente.",
-  "5970e844f127f37f": "Remover runtime baixado",
   "b66d68c080ce9070": "Cancelar instalação",
   "b539d9ac22f1d10e": "Verificar status da configuração novamente",
   "47707c446d5d4f6b": "Pular por enquanto",

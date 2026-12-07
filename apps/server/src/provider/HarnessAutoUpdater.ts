@@ -1,4 +1,8 @@
-import type { ProviderDriverKind, ProviderInstallState } from "@t3tools/contracts";
+import {
+  isManagedDriverAllowed,
+  type ProviderDriverKind,
+  type ProviderInstallState,
+} from "@t3tools/contracts";
 import { compareSemverVersions, parseSemver } from "@t3tools/shared/semver";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
@@ -25,7 +29,7 @@ function isNewerVersion(candidate: string, current: string): boolean {
   if (parseSemver(candidate) && parseSemver(current)) {
     return compareSemverVersions(candidate, current) > 0;
   }
-  return candidate !== current;
+  return false;
 }
 
 export interface HarnessAutoUpdaterOptions {
@@ -91,6 +95,7 @@ const make = Effect.fn("HarnessAutoUpdater.make")(function* (options?: HarnessAu
     }
 
     if (pinnedVersion !== null) {
+      if (installer.supportsVersionPinning === false) return;
       if (initial.installedVersion === pinnedVersion) return;
       if (yield* hasActiveRunsForDriver(installer.driver)) return;
       yield* Effect.logInfo("HarnessAutoUpdater reconciling pinned managed harness version", {
@@ -110,7 +115,7 @@ const make = Effect.fn("HarnessAutoUpdater.make")(function* (options?: HarnessAu
       return;
     }
 
-    yield* installer.checkForUpdate;
+    yield* installer.checkForUpdate();
     const refreshed = yield* installer.state;
     if (
       refreshed.installedVersion === null ||
@@ -119,7 +124,7 @@ const make = Effect.fn("HarnessAutoUpdater.make")(function* (options?: HarnessAu
     ) {
       return;
     }
-    const latestVersion = refreshed.latestVersion ?? refreshed.version;
+    const latestVersion = refreshed.latestVersion ?? null;
     if (!latestVersion || !isNewerVersion(latestVersion, refreshed.installedVersion)) {
       return;
     }
@@ -151,11 +156,29 @@ const make = Effect.fn("HarnessAutoUpdater.make")(function* (options?: HarnessAu
     const currentSettings = yield* serverSettings.getSettings.pipe(
       Effect.orElseSucceed(() => null),
     );
-    if (!currentSettings || !currentSettings.autoUpdateManagedHarnesses) {
+    if (
+      !currentSettings ||
+      !currentSettings.enableProviderUpdateChecks ||
+      !currentSettings.autoUpdateManagedHarnesses
+    ) {
       return;
     }
+    const allInstances = yield* instances.listInstances;
     for (const installer of yield* providerInstallation.listInstallers) {
-      const pinnedVersion = currentSettings.managedHarnessVersions[installer.driver] ?? null;
+      if (!isManagedDriverAllowed(serverSettings.managedPolicy, installer.driver)) {
+        continue;
+      }
+      if (
+        !allInstances.some(
+          (instance) => instance.driverKind === installer.driver && instance.enabled,
+        )
+      ) {
+        continue;
+      }
+      const pinnedVersion =
+        installer.supportsVersionPinning === false
+          ? null
+          : (currentSettings.managedHarnessVersions[installer.driver] ?? null);
       yield* checkInstaller(installer, pinnedVersion).pipe(Effect.ignore({ log: true }));
     }
   });
@@ -165,7 +188,6 @@ const make = Effect.fn("HarnessAutoUpdater.make")(function* (options?: HarnessAu
     if (started) return;
     started = true;
     yield* Effect.sleep(startupDelay).pipe(
-      Effect.andThen(runOnce()),
       Effect.andThen(Effect.repeat(runOnce(), Schedule.spaced(checkInterval))),
       Effect.ignoreCause,
       Effect.forkIn(scope),

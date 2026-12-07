@@ -10,6 +10,7 @@ import { msg, T, useGT, useMessages, plural, part, type Msg } from "gt-react";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { useRef, useState } from "react";
 import {
+  AuthProvidersManageScope,
   type DesktopUpdateChannel,
   IDLE_COMPACTION_MODES,
   type IdleCompactionMode,
@@ -627,9 +628,6 @@ export function useSettingsRestore(onRestored?: () => void) {
     ...(settings.enableProviderUpdateChecks !== DEFAULT_UNIFIED_SETTINGS.enableProviderUpdateChecks
       ? [gt`Provider update checks`]
       : []),
-    ...(settings.autoUpdateManagedHarnesses !== DEFAULT_UNIFIED_SETTINGS.autoUpdateManagedHarnesses
-      ? [gt`Auto-update managed harnesses`]
-      : []),
     ...(settings.continueThreadsAfterServerUpdate !==
     DEFAULT_UNIFIED_SETTINGS.continueThreadsAfterServerUpdate
       ? [gt`Continue threads after restarts`]
@@ -765,7 +763,6 @@ export function useSettingsRestore(onRestored?: () => void) {
       snoozePresets: DEFAULT_UNIFIED_SETTINGS.snoozePresets,
       responseStreamingMode: DEFAULT_UNIFIED_SETTINGS.responseStreamingMode,
       enableProviderUpdateChecks: DEFAULT_UNIFIED_SETTINGS.enableProviderUpdateChecks,
-      autoUpdateManagedHarnesses: DEFAULT_UNIFIED_SETTINGS.autoUpdateManagedHarnesses,
       continueThreadsAfterServerUpdate: DEFAULT_UNIFIED_SETTINGS.continueThreadsAfterServerUpdate,
       backgroundActivity: DEFAULT_UNIFIED_SETTINGS.backgroundActivity,
       keepAwakeWhileAgentsWork: DEFAULT_UNIFIED_SETTINGS.keepAwakeWhileAgentsWork,
@@ -2396,6 +2393,7 @@ export function MaintenanceSettingsPanel() {
         />
         <SettingsRow
           serverScoped
+          requiredScope={AuthProvidersManageScope}
           settingKeys={["autoUpdateManagedHarnesses"]}
           title={gt`Auto-update managed harnesses`}
           description={gt`Automatically update managed CLI runtimes in the background when idle. Pinned versions stay locked.`}

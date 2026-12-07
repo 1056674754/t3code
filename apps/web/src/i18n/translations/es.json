@@ -17735,6 +17735,19 @@
   "8455fc924871e173": "Verificando",
   "2029bda2eb50edc2": "Actualizar ahora",
   "a4678daede86a9b0": "Reinstalar",
+  "23f83747b27b66c5": [
+    "¿Quitar el runtime de ",
+    ["name"],
+    " descargado de ",
+    ["environment"],
+    "? Se conservan el inicio de sesión y el historial de los hilos."
+  ],
+  "a8ac18b14a0ac304": [
+    "¿Quitar el runtime de ",
+    ["name"],
+    " descargado? Se conservan el inicio de sesión y el historial de los hilos."
+  ],
+  "d7e47f109b65f645": "Quitar runtime descargado",
   "c2111c0fac353b57": ["Progreso de descarga de ", ["harness"]],
   "a5b6021220234226": [
     "La instalación gestionada no está registrada para ",
@@ -17753,6 +17766,7 @@
   "c2da29b846d09f4e": ["Política de versiones de ", ["harness"]],
   "3f17b5b9bb50b122": ["Fijada v", ["version"]],
   "d98005626fd34cac": "Última (actualización automática)",
+  "5970e844f127f37f": "Quitar runtime descargado",
   "c53d3a4778bb0c21": "Runtime gestionado",
   "f1120a2f9cb12d84": [
     "v",
@@ -18457,15 +18471,7 @@
     ["environment"],
     "? Se conservan el inicio de sesión de Google y el historial de los hilos."
   ],
-  "23f83747b27b66c5": [
-    "¿Quitar el runtime de ",
-    ["name"],
-    " descargado de ",
-    ["environment"],
-    "? Se conservan el inicio de sesión y el historial de los hilos."
-  ],
   "f4bdaf05eef27e2a": "Quitando runtime",
-  "d7e47f109b65f645": "Quitar runtime descargado",
   "5238c68d252eb7bf": ["Instala y gestiona ", ["name"], "."],
   "eacca1311c486942": ["Descarga de ", ["name"]],
   "0f617530b2649b5d": "Cancelando la instalación",
@@ -18477,7 +18483,6 @@
   "b262e505f1757e67": ["Instalar ", ["name"]],
   "38ba1e4df20cf7d1": "Usa la ruta de binario personalizada de abajo. La instalación mantiene esa ruta.",
   "562e6d8722eaec1e": "La instalación automática no está disponible. Define una ruta de binario o usa otro entorno.",
-  "5970e844f127f37f": "Quitar runtime descargado",
   "b66d68c080ce9070": "Cancelar instalación",
   "b539d9ac22f1d10e": "Reintentar estado de la configuración",
   "47707c446d5d4f6b": "Omitir por ahora",

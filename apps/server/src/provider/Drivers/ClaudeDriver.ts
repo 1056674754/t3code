@@ -7,10 +7,12 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { HttpClient } from "effect/http";
 import { ChildProcessSpawner } from "effect/process";
@@ -69,6 +71,7 @@ import {
   resolveClaudeHomePath,
 } from "./ClaudeHome.ts";
 import { makeClaudeAuth } from "../ClaudeAuth.ts";
+import * as ClaudeInstallation from "../ClaudeInstallation.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { makeClaudeMaintenanceResolution } from "./ClaudeMaintenance.ts";
 const decodeClaudeSettings = Schema.decodeSync(ClaudeSettings);
@@ -137,13 +140,43 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       driverKind: DRIVER_KIND,
       instanceId,
     });
+    const claudeInstallation = yield* Effect.serviceOption(ClaudeInstallation.ClaudeInstallation);
     const homeDirectory = yield* HostProcess.HomeDirectory;
     const effectiveConfig = {
       ...config,
       enabled,
       binaryPath: expandHomePath(config.binaryPath, homeDirectory),
     } satisfies ClaudeSettings;
-    const resolveMaintenance = yield* makeClaudeMaintenanceResolution({
+    const canInstall = ["", "claude"].includes(config.binaryPath.trim());
+    const managedInstallation = canInstall ? Option.getOrUndefined(claudeInstallation) : undefined;
+    const resolveManagedBinaryPath: Effect.Effect<string | undefined> | undefined =
+      managedInstallation
+        ? managedInstallation.resolve().pipe(
+            Effect.map((executable) => executable.executablePath),
+            Effect.orElseSucceed(() => undefined),
+          )
+        : undefined;
+    const acquireManagedBinaryPath:
+      | Effect.Effect<string | undefined, never, Scope.Scope>
+      | undefined = managedInstallation
+      ? managedInstallation.acquire().pipe(
+          Effect.map((executable) => executable.executablePath),
+          Effect.orElseSucceed(() => undefined),
+        )
+      : undefined;
+    const withResolvedConfig = <A, E, R>(
+      run: (resolvedConfig: ClaudeSettings) => Effect.Effect<A, E, R>,
+    ) =>
+      acquireManagedBinaryPath === undefined
+        ? run(effectiveConfig)
+        : Effect.scoped(
+            acquireManagedBinaryPath.pipe(
+              Effect.flatMap((binaryPath) =>
+                run(binaryPath ? { ...effectiveConfig, binaryPath } : effectiveConfig),
+              ),
+            ),
+          );
+    const resolvePathMaintenance = yield* makeClaudeMaintenanceResolution({
       binaryPath: effectiveConfig.binaryPath,
       env: processEnv,
       npmCacheDir: path.join(host.paths.providerStatusCacheDir, "npm"),
@@ -153,6 +186,17 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       Effect.provideService(Path.Path, path),
       Effect.provideService(HttpClient.HttpClient, httpClient),
     );
+    const resolveMaintenance = managedInstallation
+      ? () =>
+          managedInstallation.resolve().pipe(
+            Effect.flatMap((executable) =>
+              executable.source === "managed"
+                ? Effect.succeed({ provider: DRIVER_KIND, packageName: null, update: null })
+                : resolvePathMaintenance(),
+            ),
+            Effect.catch(() => resolvePathMaintenance()),
+          )
+      : resolvePathMaintenance;
     const continuationGroupKey = yield* makeClaudeContinuationGroupKey(effectiveConfig, processEnv);
     const configDir = yield* resolveClaudeHomePath(effectiveConfig, processEnv);
     const accountConfigPath = yield* ClaudeResetCredits.claudeAccountConfigPath(
@@ -167,8 +211,6 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       accentColor,
       continuationGroupKey,
     });
-    // The vendor install script puts `claude` where the default binary path finds it.
-    const canInstall = ["", "claude"].includes(config.binaryPath.trim());
     const stampIdentity = (provider: Parameters<typeof stampInstanceIdentity>[0]) => ({
       ...stampInstanceIdentity(provider),
       setup: { canAuthenticate: true, canInstall },
@@ -210,6 +252,8 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
         onSessionInit: (cwd) => Queue.offer(workspaceRescans, cwd).pipe(Effect.asVoid),
         modelCatalog,
         routeModelCatalog: modelRoutes.route,
+        resolveBinaryPath: resolveManagedBinaryPath,
+        acquireBinaryPath: acquireManagedBinaryPath,
       },
     ).pipe(
       Effect.mapError(
@@ -227,6 +271,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       processEnv,
       modelCatalog,
       modelRoutes.route,
+      acquireManagedBinaryPath,
     );
 
     // The organization ID comes from Claude's sign-in file, which T3 reads only with usage access.
@@ -241,42 +286,44 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
     const lastGoodCapabilities = yield* Ref.make<ClaudeCapabilitiesProbe | undefined>(undefined);
     const capabilitiesProbeCache = yield* Cache.makeWith(
       () =>
-        probeClaudeCapabilities(effectiveConfig, processEnv, stateDir).pipe(
-          Effect.flatMap((capabilities) =>
-            readOrganizationId.pipe(
-              Effect.map((workspaceId) => ({
-                _tag: "fresh" as const,
-                capabilities:
-                  workspaceId === undefined ? capabilities : { ...capabilities, workspaceId },
-              })),
-            ),
-          ),
-          Effect.tap(({ capabilities }) =>
-            Ref.set(lastGoodCapabilities, capabilities).pipe(
-              Effect.andThen(modelRoutes.record(capabilities.models ?? [])),
-            ),
-          ),
-          Effect.ensuring(modelRoutes.settle),
-          Effect.catch((error) =>
-            Ref.getAndSet(lastGoodCapabilities, undefined).pipe(
-              Effect.flatMap((capabilities) =>
-                capabilities === undefined
-                  ? Effect.fail(error)
-                  : readOrganizationId.pipe(
-                      Effect.flatMap((workspaceId) =>
-                        workspaceId === capabilities.workspaceId
-                          ? Effect.succeed({
-                              _tag: "fallback" as const,
-                              capabilities: withoutUsage(capabilities),
-                            })
-                          : Effect.fail(error),
-                      ),
-                    ),
+        withResolvedConfig((resolvedConfig) =>
+          probeClaudeCapabilities(resolvedConfig, processEnv, stateDir).pipe(
+            Effect.flatMap((capabilities) =>
+              readOrganizationId.pipe(
+                Effect.map((workspaceId) => ({
+                  _tag: "fresh" as const,
+                  capabilities:
+                    workspaceId === undefined ? capabilities : { ...capabilities, workspaceId },
+                })),
               ),
             ),
+            Effect.tap(({ capabilities }) =>
+              Ref.set(lastGoodCapabilities, capabilities).pipe(
+                Effect.andThen(modelRoutes.record(capabilities.models ?? [])),
+              ),
+            ),
+            Effect.ensuring(modelRoutes.settle),
+            Effect.catch((error) =>
+              Ref.getAndSet(lastGoodCapabilities, undefined).pipe(
+                Effect.flatMap((capabilities) =>
+                  capabilities === undefined
+                    ? Effect.fail(error)
+                    : readOrganizationId.pipe(
+                        Effect.flatMap((workspaceId) =>
+                          workspaceId === capabilities.workspaceId
+                            ? Effect.succeed({
+                                _tag: "fallback" as const,
+                                capabilities: withoutUsage(capabilities),
+                              })
+                            : Effect.fail(error),
+                        ),
+                      ),
+                ),
+              ),
+            ),
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+            Effect.provideService(Path.Path, path),
           ),
-          Effect.provideService(FileSystem.FileSystem, fileSystem),
-          Effect.provideService(Path.Path, path),
         ),
       {
         capacity: 1,
@@ -289,50 +336,51 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
             : Duration.zero,
       },
     );
-    const capabilitiesCacheKey = yield* makeClaudeCapabilitiesCacheKey(
-      effectiveConfig,
-      stateDir,
-      processEnv,
-    );
     // A probe holds the organization ID only if access was allowed, so a changed answer probes again.
-    const resolveCapabilities = usageAccess.pipe(
-      Effect.flatMap((allowed) =>
-        Cache.get(capabilitiesProbeCache, `${capabilitiesCacheKey}\0${allowed}`),
-      ),
-      Effect.map((result) => result.capabilities),
-    );
+    const resolveCapabilities = (resolvedConfig: ClaudeSettings) =>
+      Effect.all([
+        makeClaudeCapabilitiesCacheKey(resolvedConfig, stateDir, processEnv).pipe(
+          Effect.provideService(Path.Path, path),
+        ),
+        usageAccess,
+      ]).pipe(
+        Effect.flatMap(([key, allowed]) => Cache.get(capabilitiesProbeCache, `${key}\0${allowed}`)),
+        Effect.map((result) => result.capabilities),
+      );
 
     const checkProvider = catalogService.refreshInBackground.pipe(
       Effect.andThen(
-        modelCatalog.pipe(
-          Effect.flatMap((catalog) =>
-            checkClaudeProviderStatus(
-              effectiveConfig,
-              () => resolveCapabilities,
-              processEnv,
-              stateDir,
-              catalog,
-              scopedLimitNames,
-              // Reset credits need Claude's sign-in token, which T3 reads only with usage access.
-              (version) =>
-                usageAccess.pipe(
-                  Effect.flatMap((allowed) =>
-                    allowed
-                      ? ClaudeResetCredits.readClaudeResetCredits(configDir, version)
-                      : Effect.undefined,
+        withResolvedConfig((resolvedConfig) =>
+          modelCatalog.pipe(
+            Effect.flatMap((catalog) =>
+              checkClaudeProviderStatus(
+                resolvedConfig,
+                () => resolveCapabilities(resolvedConfig),
+                processEnv,
+                stateDir,
+                catalog,
+                scopedLimitNames,
+                // Reset credits need Claude's sign-in token, which T3 reads only with usage access.
+                (version) =>
+                  usageAccess.pipe(
+                    Effect.flatMap((allowed) =>
+                      allowed
+                        ? ClaudeResetCredits.readClaudeResetCredits(configDir, version)
+                        : Effect.undefined,
+                    ),
+                    Effect.provideService(HttpClient.HttpClient, httpClient),
+                    Effect.provideService(FileSystem.FileSystem, fileSystem),
+                    Effect.provideService(Path.Path, path),
                   ),
-                  Effect.provideService(HttpClient.HttpClient, httpClient),
-                  Effect.provideService(FileSystem.FileSystem, fileSystem),
-                  Effect.provideService(Path.Path, path),
-                ),
+              ),
             ),
+            Effect.tap((provider) =>
+              provider.auth.status === "unauthenticated"
+                ? Cache.invalidateAll(capabilitiesProbeCache)
+                : Effect.void,
+            ),
+            Effect.map(stampIdentity),
           ),
-          Effect.tap((provider) =>
-            provider.auth.status === "unauthenticated"
-              ? Cache.invalidateAll(capabilitiesProbeCache)
-              : Effect.void,
-          ),
-          Effect.map(stampIdentity),
         ),
       ),
       // Disabled, failed version checks and interruption never reach the probe.
@@ -348,11 +396,8 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       const current = yield* readCurrentSnapshot;
       const version = current?.version ?? undefined;
       const checkedAt = DateTime.formatIso(yield* DateTime.now);
-      const probed = yield* probeClaudeCapabilities(
-        effectiveConfig,
-        processEnv,
-        stateDir,
-        "usageOnly",
+      const probed = yield* withResolvedConfig((resolvedConfig) =>
+        probeClaudeCapabilities(resolvedConfig, processEnv, stateDir, "usageOnly"),
       ).pipe(Effect.result);
       if (probed._tag === "Failure") {
         return makeUnavailableUsageLimits({ checkedAt, reason: "probeFailed" });
@@ -457,6 +502,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       instanceId,
       credentialKey: continuationGroupKey,
       binaryPath: effectiveConfig.binaryPath,
+      acquireBinaryPath: acquireManagedBinaryPath,
       environment: yield* makeClaudeEnvironment(effectiveConfig, processEnv),
       onChanged: Cache.invalidateAll(capabilitiesProbeCache).pipe(
         Effect.andThen(snapshot.refresh),
@@ -565,7 +611,9 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       snapshotForCwd: (cwd: string) =>
         snapshot.getSnapshot.pipe(
           Effect.flatMap((machineSnapshot) =>
-            probeClaudeWorkspaceSnapshot(effectiveConfig, machineSnapshot, cwd, processEnv),
+            withResolvedConfig((resolvedConfig) =>
+              probeClaudeWorkspaceSnapshot(resolvedConfig, machineSnapshot, cwd, processEnv),
+            ),
           ),
           Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
           Effect.provideService(FileSystem.FileSystem, fileSystem),

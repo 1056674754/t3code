@@ -29,6 +29,7 @@ import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as NodeCrypto from "node:crypto";
 import * as ServerConfig from "../config.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import {
   isLauncherExecutable,
   localBinaryFingerprint,
@@ -40,6 +41,7 @@ import * as ModelManifest from "./ModelManifest.ts";
 const DRIVER = ProviderDriverKind.make("codex");
 const STAGING_STALE_AFTER_MS = 24 * 60 * 60_000;
 const UPDATE_CHECK_INTERVAL_MS = 60 * 60_000;
+const UPDATE_CHECK_FAILURE_BACKOFF_MS = 60_000;
 const UPDATE_CHECK_TIMEOUT = "20 seconds";
 const UPSTREAM_LATEST_URL = "https://registry.npmjs.org/@openai/codex/latest";
 const UPSTREAM_RELEASES_URL = "https://github.com/openai/codex/releases/download";
@@ -165,6 +167,9 @@ interface CodexInstallationService {
    * through `state.version` when it is newer than the managed install.
    */
   readonly checkForUpdate: Effect.Effect<void>;
+  readonly checkForUpdateWithOptions?: (options?: {
+    readonly force?: boolean;
+  }) => Effect.Effect<void>;
   readonly remove: (
     protectedBinaryPaths?: ReadonlyArray<string>,
   ) => Effect.Effect<void, CodexInstallationError>;
@@ -177,13 +182,34 @@ export class CodexInstallation extends Context.Service<
     CodexInstallation,
     Effect.gen(function* () {
       const config = yield* ServerConfig.ServerConfig;
-      return yield* makeCodexInstallation({ baseDir: config.baseDir });
+      const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
+      return yield* makeCodexInstallation({
+        baseDir: config.baseDir,
+        ...(Option.isSome(serverSettings)
+          ? {
+              readHarnessPolicy: serverSettings.value.getSettings.pipe(
+                Effect.map((settings) => ({
+                  autoUpdateManagedHarnesses: settings.autoUpdateManagedHarnesses,
+                  pinnedVersion: settings.managedHarnessVersions[DRIVER] ?? null,
+                })),
+                Effect.orElseSucceed(() => ({
+                  autoUpdateManagedHarnesses: true,
+                  pinnedVersion: null,
+                })),
+              ),
+            }
+          : {}),
+      });
     }),
   );
 }
 export interface CodexInstallationOptions {
   readonly baseDir: string;
   readonly releaseAsset?: CodexReleaseAsset | null;
+  readonly readHarnessPolicy?: Effect.Effect<{
+    readonly autoUpdateManagedHarnesses: boolean;
+    readonly pinnedVersion: string | null;
+  }>;
   readonly validate?: (
     executable: CodexExecutable,
     expectedVersion: string,
@@ -218,6 +244,7 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
   let running: { readonly operationId: string; readonly fiber: Fiber.Fiber<void> } | undefined;
   let upstream: CodexReleaseAsset | null = null;
   let upstreamCheckedAt: number | null = null;
+  let upstreamFailedAt: number | null = null;
 
   // A local Codex is used as is, so only a managed install is ever updated.
   const managedVersion = (current: ProviderInstallState) =>
@@ -226,8 +253,21 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
   // `installedVersion` to offer an update.
   const offer = (installedVersion: string | null) => {
     const release = selectManagedRelease(installedVersion, asset, upstream);
+    const latestVersion =
+      upstream && (!asset || compareSemverVersions(upstream.version, asset.version) > 0)
+        ? upstream.version
+        : (asset?.version ?? null);
+    const versions = new Set<string>();
+    for (const candidate of [upstream?.version, asset?.version, installedVersion]) {
+      if (candidate) versions.add(candidate);
+    }
+    const availableVersions = [...versions].toSorted((left, right) =>
+      compareSemverVersions(right, left),
+    );
     return {
       version: release?.version ?? installedVersion,
+      latestVersion,
+      availableVersions,
       totalBytes: release?.archiveBytes ?? null,
     };
   };
@@ -355,29 +395,42 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
     } satisfies CodexReleaseAsset;
   });
   // A check already in flight covers concurrent subscribers, including when it fails.
-  const checkForUpdate = updateCheckGate
-    .withPermitsIfAvailable(1)(
-      Effect.gen(function* () {
-        const now = yield* Clock.currentTimeMillis;
-        if (upstreamCheckedAt === null || now - upstreamCheckedAt >= UPDATE_CHECK_INTERVAL_MS) {
-          // A failed lookup counts too, and keeps whatever release was offered before.
-          upstreamCheckedAt = now;
-          upstream = yield* lookupUpstream.pipe(
-            Effect.timeout(UPDATE_CHECK_TIMEOUT),
-            Effect.orElseSucceed(() => upstream),
+  const checkForUpdateWithOptions = (checkOptions?: { readonly force?: boolean }) =>
+    updateCheckGate
+      .withPermitsIfAvailable(1)(
+        Effect.gen(function* () {
+          const now = yield* Clock.currentTimeMillis;
+          const force = checkOptions?.force === true;
+          const cacheValid =
+            !force &&
+            ((upstreamCheckedAt !== null && now - upstreamCheckedAt < UPDATE_CHECK_INTERVAL_MS) ||
+              (upstreamFailedAt !== null &&
+                now - upstreamFailedAt < UPDATE_CHECK_FAILURE_BACKOFF_MS));
+          if (!cacheValid) {
+            const fetched = yield* lookupUpstream.pipe(
+              Effect.timeout(UPDATE_CHECK_TIMEOUT),
+              Effect.option,
+            );
+            if (Option.isSome(fetched)) {
+              upstream = fetched.value;
+              upstreamCheckedAt = now;
+              upstreamFailedAt = null;
+            } else {
+              upstreamFailedAt = now;
+            }
+          }
+          // A running install already published the release it is installing.
+          yield* SubscriptionRef.updateEffect(state, (current) =>
+            isRunning(current)
+              ? Effect.succeed(current)
+              : keptInstall(managedVersion(current)).pipe(
+                  Effect.map((kept) => ({ ...current, ...offer(kept) })),
+                ),
           );
-        }
-        // A running install already published the release it is installing.
-        yield* SubscriptionRef.updateEffect(state, (current) =>
-          isRunning(current)
-            ? Effect.succeed(current)
-            : keptInstall(managedVersion(current)).pipe(
-                Effect.map((kept) => ({ ...current, ...offer(kept) })),
-              ),
-        );
-      }),
-    )
-    .pipe(Effect.ignore);
+        }),
+      )
+      .pipe(Effect.ignore);
+  const checkForUpdate = checkForUpdateWithOptions();
   const resolveManaged = Effect.fn("CodexInstallation.resolveManaged")(
     function* () {
       const active = yield* readRecord(activePath, ActiveRelease);
@@ -537,6 +590,8 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
     Effect.orElseSucceed(() => null),
   );
   const resolve = Effect.fn("CodexInstallation.resolve")(function* () {
+    const managed = yield* resolveManaged().pipe(Effect.option);
+    if (Option.isSome(managed)) return managed.value;
     const local = yield* resolveLocal();
     return local ?? (yield* resolveManaged());
   });
@@ -835,7 +890,13 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
       Effect.gen(function* () {
         const current = yield* SubscriptionRef.get(state);
         if (isRunning(current)) return current;
-        if (yield* reuseLocal()) return yield* SubscriptionRef.get(state);
+        if (
+          current.source !== "managed" &&
+          !(yield* fs.exists(activePath)) &&
+          (yield* reuseLocal())
+        ) {
+          return yield* SubscriptionRef.get(state);
+        }
         const installedVersion = yield* keptInstall(managedVersion(current));
         const release = selectManagedRelease(installedVersion, asset, upstream);
         if (!release && installedVersion === null) {
@@ -918,25 +979,27 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
   const startVersion = Effect.fn("CodexInstallation.startVersion")(function* (
     targetVersion: string,
   ) {
+    const initial = yield* SubscriptionRef.get(state);
+    if (isRunning(initial)) return initial;
+    const release = yield* lookupReleaseForVersion(targetVersion).pipe(
+      Effect.mapError(
+        wrapFailure(
+          "start",
+          `Could not resolve Codex v${targetVersion} release metadata and SHA-256 checksums.`,
+        ),
+      ),
+    );
+    if (!release) {
+      return yield* installationError(
+        "start",
+        `OpenAI does not publish a managed Codex package for v${targetVersion} on ${platform}-${arch}.`,
+      );
+    }
     return yield* gate
       .withPermit(
         Effect.gen(function* () {
           const current = yield* SubscriptionRef.get(state);
           if (isRunning(current)) return current;
-          const release = yield* lookupReleaseForVersion(targetVersion).pipe(
-            Effect.mapError(
-              wrapFailure(
-                "start",
-                `Could not resolve Codex v${targetVersion} release metadata and SHA-256 checksums.`,
-              ),
-            ),
-          );
-          if (!release) {
-            return yield* installationError(
-              "start",
-              `OpenAI does not publish a managed Codex package for v${targetVersion} on ${platform}-${arch}.`,
-            );
-          }
           const operationId = yield* random.uuidV4();
           const next: ProviderInstallState = {
             ...current,
@@ -1077,8 +1140,10 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
       canRemove = Option.isNone(remaining) || remaining.value.length > 0;
     }
     yield* SubscriptionRef.update(state, (current) => ({ ...current, canRemove }));
-    if (yield* reuseLocal()) return;
-    if (!(yield* fs.exists(activePath))) return;
+    if (!(yield* fs.exists(activePath))) {
+      yield* reuseLocal();
+      return;
+    }
     const active = yield* readRecord(activePath, ActiveRelease);
     const installed = yield* completedRelease(active.version);
     const kept = yield* keptInstall(installed.version);
@@ -1093,9 +1158,20 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
           source: "managed",
         }) satisfies ProviderInstallState,
     );
-    // A supported older runtime still resolves, so a raised pin needs its own update.
-    if (asset && compareSemverVersions(installed.version, asset.version) < 0)
+    const harnessPolicy = options.readHarnessPolicy
+      ? yield* options.readHarnessPolicy.pipe(
+          Effect.orElseSucceed(() => ({ autoUpdateManagedHarnesses: true, pinnedVersion: null })),
+        )
+      : { autoUpdateManagedHarnesses: true, pinnedVersion: null };
+    // A supported older runtime still resolves, so a raised pin needs its own update unless disabled or pinned.
+    if (
+      asset &&
+      harnessPolicy.autoUpdateManagedHarnesses &&
+      harnessPolicy.pinnedVersion === null &&
+      compareSemverVersions(installed.version, asset.version) < 0
+    ) {
       yield* start.pipe(Effect.ignore);
+    }
   }).pipe(
     Effect.catch(() =>
       SubscriptionRef.update(
@@ -1124,6 +1200,7 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
     state: SubscriptionRef.get(state),
     changes: SubscriptionRef.changes(state),
     checkForUpdate,
+    checkForUpdateWithOptions,
     remove,
   });
 });

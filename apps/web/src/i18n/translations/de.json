@@ -17819,6 +17819,19 @@
   "8455fc924871e173": "Wird überprüft",
   "2029bda2eb50edc2": "Jetzt aktualisieren",
   "a4678daede86a9b0": "Neu installieren",
+  "23f83747b27b66c5": [
+    "Die heruntergeladene ",
+    ["name"],
+    "-Laufzeit von ",
+    ["environment"],
+    " entfernen? Anmeldung und Thread-Verlauf bleiben erhalten."
+  ],
+  "a8ac18b14a0ac304": [
+    "Die heruntergeladene ",
+    ["name"],
+    "-Laufzeit entfernen? Anmeldung und Thread-Verlauf bleiben erhalten."
+  ],
+  "d7e47f109b65f645": "Heruntergeladene Laufzeit entfernen",
   "c2111c0fac353b57": ["Download-Fortschritt für ", ["harness"]],
   "a5b6021220234226": [
     "Für ",
@@ -17837,6 +17850,7 @@
   "c2da29b846d09f4e": ["Versionsrichtlinie für ", ["harness"]],
   "3f17b5b9bb50b122": ["Fixiert v", ["version"]],
   "d98005626fd34cac": "Neueste (Auto-Update)",
+  "5970e844f127f37f": "Heruntergeladene Laufzeit entfernen",
   "c53d3a4778bb0c21": "Verwaltete Laufzeit",
   "f1120a2f9cb12d84": [
     "v",
@@ -18537,15 +18551,7 @@
     ["environment"],
     " entfernen? Google-Anmeldung und Thread-Verlauf bleiben erhalten."
   ],
-  "23f83747b27b66c5": [
-    "Die heruntergeladene ",
-    ["name"],
-    "-Laufzeit von ",
-    ["environment"],
-    " entfernen? Anmeldung und Thread-Verlauf bleiben erhalten."
-  ],
   "f4bdaf05eef27e2a": "Laufzeit wird entfernt",
-  "d7e47f109b65f645": "Heruntergeladene Laufzeit entfernen",
   "5238c68d252eb7bf": [["name"], " installieren und verwalten."],
   "eacca1311c486942": [["name"], "-Download"],
   "0f617530b2649b5d": "Installation wird abgebrochen",
@@ -18557,7 +18563,6 @@
   "b262e505f1757e67": [["name"], " installieren"],
   "38ba1e4df20cf7d1": "Verwendet den benutzerdefinierten Binärpfad unten. Die Installation behält diesen Pfad bei.",
   "562e6d8722eaec1e": "Automatische Installation nicht verfügbar. Lege einen Binärpfad fest oder verwende eine andere Umgebung.",
-  "5970e844f127f37f": "Heruntergeladene Laufzeit entfernen",
   "b66d68c080ce9070": "Installation abbrechen",
   "b539d9ac22f1d10e": "Einrichtungsstatus erneut abrufen",
   "47707c446d5d4f6b": "Vorerst überspringen",

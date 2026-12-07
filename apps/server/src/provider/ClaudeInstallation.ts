@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - Effect has no incremental digest or SDK package resolution.
+// @effect-diagnostics nodeBuiltinImport:off - Effect has no incremental digest.
 import { ProviderDriverKind, type ProviderInstallState } from "@t3tools/contracts";
 import { compareSemverVersions } from "@t3tools/shared/semver";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -6,6 +6,7 @@ import { resolveCommandPath, resolveSpawnCommand } from "@t3tools/shared/shell";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import type * as Duration from "effect/Duration";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -14,6 +15,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
@@ -22,9 +24,13 @@ import * as SubscriptionRef from "effect/SubscriptionRef";
 import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as NodeCrypto from "node:crypto";
-import * as NodeModule from "node:module";
 
 import * as ServerConfig from "../config.ts";
+import {
+  isLauncherExecutable,
+  localBinaryFingerprint,
+  makeLocalBinaryProbeCache,
+} from "./localBinaryProbe.ts";
 import type {
   ManagedHarnessInstaller,
   ManagedHarnessStartOptions,
@@ -33,9 +39,14 @@ import type {
 const DRIVER = ProviderDriverKind.make("claudeAgent");
 const CLAUDE_NATIVE_RELEASES_BASE = "https://downloads.claude.ai/claude-code-releases";
 const UPDATE_CHECK_INTERVAL_MS = 60 * 60_000;
+const UPDATE_CHECK_FAILURE_BACKOFF_MS = 60_000;
+const STAGING_STALE_AFTER_MS = 24 * 60 * 60_000;
 const UPDATE_CHECK_TIMEOUT = "15 seconds";
+const VERIFY_TIMEOUT = "15 seconds";
 const MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024;
 const RECORD_MAX_BYTES = 8 * 1024;
+const SHA256_PATTERN = /^[a-f0-9]{64}$/u;
+const SAFE_BINARY_NAME = /^[A-Za-z0-9._-]+$/u;
 
 const Version = Schema.String.check(Schema.isPattern(/^\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?$/u));
 const ActiveRelease = Schema.Struct({ version: Version });
@@ -55,9 +66,6 @@ const ClaudeReleaseManifest = Schema.Struct({
 });
 
 const decodeVersion = Schema.decodeUnknownEffect(Version);
-const decodeSdkPackageVersion = Schema.decodeOption(
-  Schema.fromJsonString(Schema.Struct({ version: Version })),
-);
 const decodeReleaseManifest = Schema.decodeUnknownEffect(ClaudeReleaseManifest);
 const encodeActive = Schema.encodeEffect(Schema.fromJsonString(ActiveRelease));
 const encodeInstalled = Schema.encodeEffect(Schema.fromJsonString(InstalledRelease));
@@ -171,6 +179,7 @@ const makeClaudeInstallation = Effect.fn("makeClaudeInstallation")(function* (
   const target = claudePlatformTarget(platform, arch, isMusl);
   const managedDirectory = path.join(options.baseDir, "tools", "claude");
   const activePath = path.join(managedDirectory, "active.json");
+  const localProbePath = path.join(options.baseDir, "caches", "claude-local-probe.json");
   const executableName = platform === "win32" ? "claude.exe" : "claude";
   const gate = yield* Semaphore.make(1);
   const updateCheckGate = yield* Semaphore.make(1);
@@ -179,7 +188,14 @@ const makeClaudeInstallation = Effect.fn("makeClaudeInstallation")(function* (
   let latestVersion: string | null = null;
   let stableVersion: string | null = null;
   let lastUpdateCheckAt: number | null = null;
+  let lastUpdateAttemptFailedAt: number | null = null;
   const discoveredVersions = new Set<string>();
+  const localProbeCache = makeLocalBinaryProbeCache({
+    probePath: localProbePath,
+    fs,
+    path,
+    shouldRetry: (version) => version === null,
+  });
 
   const state = yield* SubscriptionRef.make<ProviderInstallState>({
     driver: DRIVER,
@@ -216,6 +232,7 @@ const makeClaudeInstallation = Effect.fn("makeClaudeInstallation")(function* (
   const runCommand = Effect.fn("ClaudeInstallation.runCommand")(function* (
     command: string,
     args: ReadonlyArray<string>,
+    timeout: Duration.Input = VERIFY_TIMEOUT,
   ) {
     const resolved = yield* resolveSpawnCommand(command, args, { env: environment }).pipe(
       Effect.provideService(HostProcess.Platform, platform),
@@ -224,6 +241,7 @@ const makeClaudeInstallation = Effect.fn("makeClaudeInstallation")(function* (
       ChildProcess.make(resolved.command, resolved.args, {
         env: environment,
         shell: resolved.shell,
+        forceKillAfter: "2 seconds",
       }),
     );
     const [stdout, , exitCode] = yield* Effect.all(
@@ -233,12 +251,53 @@ const makeClaudeInstallation = Effect.fn("makeClaudeInstallation")(function* (
         child.exitCode,
       ],
       { concurrency: "unbounded" },
+    ).pipe(
+      Effect.timeoutOrElse({
+        duration: timeout,
+        orElse: () =>
+          Effect.fail(installationError("verify", "Claude Code verification timed out.")),
+      }),
     );
     if (exitCode !== 0) {
       return yield* installationError("verify", "Could not run the downloaded Claude Code binary.");
     }
     return stdout;
   }, Effect.scoped);
+
+  const sha256File = Effect.fn("ClaudeInstallation.sha256File")(function* (filePath: string) {
+    const hash = NodeCrypto.createHash("sha256");
+    yield* fs.stream(filePath).pipe(
+      Stream.runForEach((chunk) =>
+        Effect.sync(() => {
+          hash.update(chunk);
+        }),
+      ),
+    );
+    return hash.digest("hex");
+  });
+
+  const renameWithRetry = (from: string, to: string) => {
+    const rename = fs.rename(from, to);
+    return platform === "win32"
+      ? rename.pipe(Effect.retry({ times: 10, schedule: Schedule.spaced("100 millis") }))
+      : rename;
+  };
+
+  const verifyBinaryVersion = Effect.fn("ClaudeInstallation.verifyBinaryVersion")(function* (
+    binaryPath: string,
+    expectedVersion: string,
+  ) {
+    const versionOutput = yield* runCommand(binaryPath, ["--version"], VERIFY_TIMEOUT);
+    const reportedVersion = versionOutput.trim().match(/(\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?)/u)?.[1];
+    if (!reportedVersion || reportedVersion !== expectedVersion) {
+      return yield* installationError(
+        "verify",
+        reportedVersion
+          ? `The downloaded Claude Code binary reported version ${reportedVersion} instead of ${expectedVersion}.`
+          : "The downloaded Claude Code binary did not report a valid version.",
+      );
+    }
+  });
 
   const completedRelease = Effect.fn("ClaudeInstallation.completedRelease")(function* (
     version: string,
@@ -297,71 +356,50 @@ const makeClaudeInstallation = Effect.fn("makeClaudeInstallation")(function* (
       Effect.orElseSucceed(() => null),
     );
 
-  const checkForUpdate = updateCheckGate
-    .withPermitsIfAvailable(1)(
-      Effect.gen(function* () {
-        const now = yield* Clock.currentTimeMillis;
-        if (lastUpdateCheckAt === null || now - lastUpdateCheckAt >= UPDATE_CHECK_INTERVAL_MS) {
-          lastUpdateCheckAt = now;
-          const [fetchedLatest, fetchedStable] = yield* Effect.all(
-            [fetchReleaseChannel("latest"), fetchReleaseChannel("stable")],
-            { concurrency: "unbounded" },
+  const checkForUpdate = (checkOptions?: { readonly force?: boolean }) =>
+    updateCheckGate
+      .withPermitsIfAvailable(1)(
+        Effect.gen(function* () {
+          const now = yield* Clock.currentTimeMillis;
+          const force = checkOptions?.force === true;
+          const cacheValid =
+            !force &&
+            ((lastUpdateCheckAt !== null && now - lastUpdateCheckAt < UPDATE_CHECK_INTERVAL_MS) ||
+              (lastUpdateAttemptFailedAt !== null &&
+                now - lastUpdateAttemptFailedAt < UPDATE_CHECK_FAILURE_BACKOFF_MS));
+          if (!cacheValid) {
+            const [fetchedLatest, fetchedStable] = yield* Effect.all(
+              [fetchReleaseChannel("latest"), fetchReleaseChannel("stable")],
+              { concurrency: "unbounded" },
+            );
+            if (fetchedLatest !== null) {
+              latestVersion = fetchedLatest;
+              discoveredVersions.add(fetchedLatest);
+            }
+            if (fetchedStable !== null) {
+              stableVersion = fetchedStable;
+              discoveredVersions.add(fetchedStable);
+            }
+            if (fetchedLatest !== null || fetchedStable !== null) {
+              lastUpdateCheckAt = now;
+              lastUpdateAttemptFailedAt = null;
+            } else {
+              lastUpdateAttemptFailedAt = now;
+            }
+          }
+          yield* SubscriptionRef.update(state, (current) =>
+            isRunning(current)
+              ? current
+              : {
+                  ...current,
+                  version: latestVersion ?? current.installedVersion,
+                  latestVersion,
+                  availableVersions: refreshAvailableVersions(current.installedVersion),
+                },
           );
-          if (fetchedLatest !== null) {
-            latestVersion = fetchedLatest;
-            discoveredVersions.add(fetchedLatest);
-          }
-          if (fetchedStable !== null) {
-            stableVersion = fetchedStable;
-            discoveredVersions.add(fetchedStable);
-          }
-        }
-        yield* SubscriptionRef.update(state, (current) =>
-          isRunning(current)
-            ? current
-            : {
-                ...current,
-                version: latestVersion ?? current.installedVersion,
-                latestVersion,
-                availableVersions: refreshAvailableVersions(current.installedVersion),
-              },
-        );
-      }),
-    )
-    .pipe(Effect.ignore);
-
-  const resolveSdkBundledBinary = Effect.fn("ClaudeInstallation.resolveSdkBundledBinary")(
-    function* () {
-      const sdkEntry = yield* Effect.try({
-        try: () => {
-          const req = NodeModule.createRequire(import.meta.url);
-          return req.resolve("@anthropic-ai/claude-agent-sdk/package.json");
-        },
-        catch: (cause) =>
-          installationError("resolve", "Could not resolve @anthropic-ai/claude-agent-sdk.", cause),
-      }).pipe(Effect.option);
-      if (Option.isNone(sdkEntry)) return null;
-      const sdkDir = path.dirname(sdkEntry.value);
-      const pkgText = yield* fs.readFileString(sdkEntry.value).pipe(Effect.option);
-      const pkgVersion = Option.isSome(pkgText)
-        ? (Option.getOrNull(decodeSdkPackageVersion(pkgText.value))?.version ?? null)
-        : null;
-      const candidates = [path.join(sdkDir, "bin", executableName), path.join(sdkDir, "cli.js")];
-      for (const candidate of candidates) {
-        const info = yield* fs.stat(candidate).pipe(Effect.option);
-        if (Option.isSome(info) && info.value.type === "File" && Number(info.value.size) > 0) {
-          return {
-            executablePath: candidate,
-            source: "local" as const,
-            version: pkgVersion ?? "0.0.0",
-            managedVersionDirectory: null,
-          } satisfies ClaudeExecutable;
-        }
-      }
-      return null;
-    },
-    Effect.orElseSucceed(() => null),
-  );
+        }),
+      )
+      .pipe(Effect.ignore);
 
   const resolveLocal = Effect.fn("ClaudeInstallation.resolveLocal")(
     function* () {
@@ -370,30 +408,42 @@ const makeClaudeInstallation = Effect.fn("makeClaudeInstallation")(function* (
         Effect.provideService(FileSystem.FileSystem, fs),
         Effect.provideService(Path.Path, path),
       );
-      if (executablePath !== null) {
-        const realExecutable = yield* fs.realPath(executablePath);
-        const realManaged = yield* fs.realPath(managedDirectory).pipe(Effect.option);
-        if (
-          !realExecutable.startsWith(
-            `${Option.getOrElse(realManaged, () => managedDirectory)}${path.sep}`,
-          )
-        ) {
-          const output = yield* runCommand(executablePath, ["--version"]).pipe(
-            Effect.timeout("5 seconds"),
-            Effect.orElseSucceed(() => ""),
-          );
-          const version = output.trim().match(/(\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?)/u)?.[1];
-          if (version) {
-            return {
-              executablePath,
-              source: "local",
-              version,
-              managedVersionDirectory: null,
-            } satisfies ClaudeExecutable;
-          }
-        }
+      if (executablePath === null) return null;
+      const realExecutable = yield* fs.realPath(executablePath);
+      const realManaged = yield* fs.realPath(managedDirectory).pipe(Effect.option);
+      if (
+        realExecutable.startsWith(
+          `${Option.getOrElse(realManaged, () => managedDirectory)}${path.sep}`,
+        )
+      ) {
+        return null;
       }
-      return yield* resolveSdkBundledBinary();
+      const info = yield* fs.stat(executablePath);
+      const launcher = yield* isLauncherExecutable({
+        realExecutablePath: realExecutable,
+        platform,
+        fs,
+        path,
+      });
+      const fingerprint = localBinaryFingerprint({ realExecutablePath: realExecutable, info });
+      const version = yield* localProbeCache.probe({
+        executablePath,
+        fingerprint,
+        persists: !launcher,
+        run: runCommand(executablePath, ["--version"], "5 seconds").pipe(
+          Effect.map(
+            (output) => output.trim().match(/(\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?)/u)?.[1] ?? null,
+          ),
+          Effect.orElseSucceed(() => null),
+        ),
+      });
+      if (!version) return null;
+      return {
+        executablePath,
+        source: "local",
+        version,
+        managedVersionDirectory: null,
+      } satisfies ClaudeExecutable;
     },
     Effect.orElseSucceed(() => null),
   );
@@ -478,7 +528,7 @@ const makeClaudeInstallation = Effect.fn("makeClaudeInstallation")(function* (
             mode: 0o600,
             flag: "wx",
           });
-          yield* fs.rename(pointer, activePath);
+          yield* renameWithRetry(pointer, activePath);
           yield* pruneInactiveReleases;
           discoveredVersions.add(version);
           yield* SubscriptionRef.update(state, (current): ProviderInstallState => ({
@@ -487,7 +537,7 @@ const makeClaudeInstallation = Effect.fn("makeClaudeInstallation")(function* (
             source: "managed",
             installedVersion: version,
             version: latestVersion ?? version,
-            latestVersion: latestVersion ?? version,
+            latestVersion,
             availableVersions: refreshAvailableVersions(version),
             executablePath: executable.executablePath,
             message: null,
@@ -498,10 +548,29 @@ const makeClaudeInstallation = Effect.fn("makeClaudeInstallation")(function* (
       );
 
       if (yield* fs.exists(destination)) {
-        const existing = yield* completedRelease(version);
-        yield* runCommand(existing.executablePath, ["--version"]);
-        yield* activate();
-        return;
+        const existingOk = yield* Effect.gen(function* () {
+          const record = yield* readRecord(
+            path.join(destination, ".install-complete.json"),
+            InstalledRelease,
+          );
+          if (record.version !== version || !SHA256_PATTERN.test(record.sha256)) return false;
+          const existing = yield* completedRelease(version);
+          const actualDigest = yield* sha256File(existing.executablePath);
+          if (actualDigest !== record.sha256) return false;
+          yield* verifyBinaryVersion(existing.executablePath, version);
+          return true;
+        }).pipe(Effect.orElseSucceed(() => false));
+        if (existingOk) {
+          yield* activate();
+          return;
+        }
+        if (leases.has(destination)) {
+          return yield* installationError(
+            "install",
+            "An active Claude Code session uses an incomplete installation directory. Stop active sessions and retry.",
+          );
+        }
+        yield* fs.remove(destination, { recursive: true, force: true });
       }
 
       const manifestUrl = `${CLAUDE_NATIVE_RELEASES_BASE}/${version}/manifest.json`;
@@ -516,9 +585,26 @@ const makeClaudeInstallation = Effect.fn("makeClaudeInstallation")(function* (
           `Claude Code v${version} does not include a binary for ${target}.`,
         );
       }
-      const binaryName = platformInfo.binary?.trim() || executableName;
+      const rawBinary = platformInfo.binary?.trim();
+      if (
+        rawBinary !== undefined &&
+        rawBinary.length > 0 &&
+        (!SAFE_BINARY_NAME.test(rawBinary) || rawBinary === "." || rawBinary === "..")
+      ) {
+        return yield* installationError(
+          "download",
+          "The Claude Code release manifest contains an invalid binary filename.",
+        );
+      }
+      const binaryName = rawBinary || executableName;
       const downloadUrl = `${CLAUDE_NATIVE_RELEASES_BASE}/${version}/${target}/${binaryName}`;
-      const expectedChecksum = platformInfo.checksum?.trim().toLowerCase() || null;
+      const expectedChecksum = platformInfo.checksum?.trim().toLowerCase() ?? "";
+      if (!SHA256_PATTERN.test(expectedChecksum)) {
+        return yield* installationError(
+          "download",
+          `Claude Code v${version} for ${target} is missing a valid SHA-256 checksum. Nothing was installed.`,
+        );
+      }
 
       const response = yield* http
         .execute(HttpClientRequest.get(downloadUrl))
@@ -570,7 +656,7 @@ const makeClaudeInstallation = Effect.fn("makeClaudeInstallation")(function* (
       );
 
       const digest = hash.digest("hex");
-      if (expectedChecksum !== null && digest !== expectedChecksum) {
+      if (digest !== expectedChecksum) {
         return yield* installationError(
           "download",
           "The Claude Code download failed its SHA-256 verification check. Nothing was installed.",
@@ -587,23 +673,14 @@ const makeClaudeInstallation = Effect.fn("makeClaudeInstallation")(function* (
         message: "Verifying Claude Code.",
       }));
 
-      const versionOutput = yield* runCommand(binaryPath, ["--version"]);
-      const reportedVersion = versionOutput
-        .trim()
-        .match(/(\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?)/u)?.[1];
-      if (!reportedVersion) {
-        return yield* installationError(
-          "verify",
-          "The downloaded Claude Code binary did not report a valid version.",
-        );
-      }
+      yield* verifyBinaryVersion(binaryPath, version);
 
       yield* fs.writeFileString(
         path.join(runtime, ".install-complete.json"),
         yield* encodeInstalled({ version, target, sha256: digest }),
         { flag: "wx", mode: 0o600 },
       );
-      yield* fs.rename(runtime, destination);
+      yield* renameWithRetry(runtime, destination);
       yield* activate();
     },
     Effect.scoped,
@@ -618,40 +695,42 @@ const makeClaudeInstallation = Effect.fn("makeClaudeInstallation")(function* (
   const start = Effect.fn("ClaudeInstallation.start")(function* (
     startOptions?: ManagedHarnessStartOptions,
   ) {
+    const initial = yield* SubscriptionRef.get(state);
+    if (isRunning(initial)) return initial;
+    if (target === null) {
+      return yield* installationError(
+        "start",
+        `Claude Code does not publish a managed binary for ${platform}-${arch}.`,
+      );
+    }
+    let targetVersion = startOptions?.version?.trim() || latestVersion;
+    if (!targetVersion) {
+      const fetched = yield* fetchReleaseChannel("latest");
+      if (fetched) {
+        latestVersion = fetched;
+        discoveredVersions.add(fetched);
+        targetVersion = fetched;
+      }
+    }
+    if (!targetVersion) {
+      return yield* installationError(
+        "start",
+        "Could not determine the latest Claude Code release from downloads.claude.ai.",
+      );
+    }
+    yield* decodeVersion(targetVersion).pipe(
+      Effect.mapError(() =>
+        installationError(
+          "start",
+          `Invalid Claude Code version "${targetVersion}". Expected a semantic version like 2.1.0.`,
+        ),
+      ),
+    );
     return yield* gate
       .withPermit(
         Effect.gen(function* () {
           const current = yield* SubscriptionRef.get(state);
           if (isRunning(current)) return current;
-          if (target === null) {
-            return yield* installationError(
-              "start",
-              `Claude Code does not publish a managed binary for ${platform}-${arch}.`,
-            );
-          }
-          let targetVersion = startOptions?.version?.trim() || latestVersion;
-          if (!targetVersion) {
-            const fetched = yield* fetchReleaseChannel("latest");
-            if (fetched) {
-              latestVersion = fetched;
-              discoveredVersions.add(fetched);
-              targetVersion = fetched;
-            }
-          }
-          if (!targetVersion) {
-            return yield* installationError(
-              "start",
-              "Could not determine the latest Claude Code release from downloads.claude.ai.",
-            );
-          }
-          yield* decodeVersion(targetVersion).pipe(
-            Effect.mapError(() =>
-              installationError(
-                "start",
-                `Invalid Claude Code version "${targetVersion}". Expected a semantic version like 2.1.0.`,
-              ),
-            ),
-          );
           const operationId = yield* random.uuidV4();
           const next: ProviderInstallState = {
             ...current,
@@ -660,7 +739,7 @@ const makeClaudeInstallation = Effect.fn("makeClaudeInstallation")(function* (
             downloadedBytes: 0,
             totalBytes: null,
             version: targetVersion,
-            latestVersion: latestVersion ?? targetVersion,
+            latestVersion,
             availableVersions: refreshAvailableVersions(current.installedVersion),
             message: `Downloading Claude Code v${targetVersion}.`,
           };
@@ -743,13 +822,17 @@ const makeClaudeInstallation = Effect.fn("makeClaudeInstallation")(function* (
             }
           }
           yield* fs.remove(managedDirectory, { recursive: true, force: true });
+          localProbeCache.clear();
           yield* SubscriptionRef.update(state, (current): ProviderInstallState => ({
             ...current,
             operationId: null,
             phase: "idle",
             downloadedBytes: 0,
             totalBytes: null,
+            version: latestVersion,
+            latestVersion,
             installedVersion: null,
+            availableVersions: refreshAvailableVersions(null),
             executablePath: null,
             source: null,
             canRemove: false,
@@ -757,14 +840,50 @@ const makeClaudeInstallation = Effect.fn("makeClaudeInstallation")(function* (
           }));
         }).pipe(Effect.uninterruptible),
       );
+      const local = yield* resolveLocal();
+      if (local !== null) {
+        discoveredVersions.add(local.version);
+        yield* SubscriptionRef.update(state, (current): ProviderInstallState => {
+          if (isRunning(current) || current.source === "managed") return current;
+          return {
+            ...current,
+            installedVersion: local.version,
+            version: latestVersion ?? local.version,
+            latestVersion,
+            availableVersions: refreshAvailableVersions(local.version),
+            executablePath: local.executablePath,
+            source: "local",
+          };
+        });
+      }
     },
     Effect.mapError(wrapFailure("remove", "Could not remove the managed Claude Code runtime.")),
   );
 
-  // Hydrate installed managed/local state on startup.
+  // Hydrate installed managed state synchronously and probe PATH asynchronously to keep boot fast.
   yield* Effect.gen(function* () {
-    const exists = yield* fs.exists(managedDirectory);
-    yield* SubscriptionRef.update(state, (current) => ({ ...current, canRemove: exists }));
+    let canRemove = false;
+    if (yield* fs.exists(managedDirectory)) {
+      const entries = yield* fs
+        .readDirectory(managedDirectory)
+        .pipe(Effect.orElseSucceed((): ReadonlyArray<string> => []));
+      const now = yield* Clock.currentTimeMillis;
+      for (const entry of entries) {
+        if (!entry.startsWith(".install-") && !entry.startsWith(".active-")) continue;
+        const entryPath = path.join(managedDirectory, entry);
+        const info = yield* fs.stat(entryPath).pipe(Effect.option);
+        if (Option.isNone(info)) continue;
+        const modifiedAt = Option.match(info.value.mtime, {
+          onNone: () => now,
+          onSome: (date) => date.getTime(),
+        });
+        if (now - modifiedAt < STAGING_STALE_AFTER_MS) continue;
+        yield* fs.remove(entryPath, { recursive: true, force: true }).pipe(Effect.ignore);
+      }
+      const remaining = yield* fs.readDirectory(managedDirectory).pipe(Effect.option);
+      canRemove = Option.isNone(remaining) || remaining.value.length > 0;
+    }
+    yield* SubscriptionRef.update(state, (current) => ({ ...current, canRemove }));
     if (yield* fs.exists(activePath)) {
       const active = yield* readRecord(activePath, ActiveRelease);
       const installed = yield* completedRelease(active.version);
@@ -773,24 +892,36 @@ const makeClaudeInstallation = Effect.fn("makeClaudeInstallation")(function* (
         ...current,
         installedVersion: installed.version,
         version: latestVersion ?? installed.version,
+        latestVersion,
         availableVersions: refreshAvailableVersions(installed.version),
         executablePath: installed.executablePath,
         source: "managed",
       }));
+      yield* pruneInactiveReleases;
       return;
     }
-    const local = yield* resolveLocal();
-    if (local !== null) {
-      discoveredVersions.add(local.version);
-      yield* SubscriptionRef.update(state, (current): ProviderInstallState => ({
-        ...current,
-        installedVersion: local.version,
-        version: latestVersion ?? local.version,
-        availableVersions: refreshAvailableVersions(local.version),
-        executablePath: local.executablePath,
-        source: "local",
-      }));
-    }
+    yield* Effect.forkIn(
+      resolveLocal().pipe(
+        Effect.flatMap((local) => {
+          if (local === null) return Effect.void;
+          discoveredVersions.add(local.version);
+          return SubscriptionRef.update(state, (current): ProviderInstallState => {
+            if (isRunning(current) || current.source === "managed") return current;
+            return {
+              ...current,
+              installedVersion: local.version,
+              version: latestVersion ?? local.version,
+              latestVersion,
+              availableVersions: refreshAvailableVersions(local.version),
+              executablePath: local.executablePath,
+              source: "local",
+            };
+          });
+        }),
+        Effect.ignore,
+      ),
+      serviceScope,
+    );
   }).pipe(Effect.ignore);
 
   return ClaudeInstallation.of({
