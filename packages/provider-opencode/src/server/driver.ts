@@ -862,6 +862,7 @@ export const OpenCodeDriver: ProviderDriver<
       ),
     );
     let confirmedZeroAccounts = false;
+    let lastCheckedIsV2 = false;
     const checkProvider = Effect.gen(function* () {
       let latestProbed: ProbedOpenCode | undefined;
       const { provider, usageLimits, installedVersion } = yield* Effect.all(
@@ -903,6 +904,7 @@ export const OpenCodeDriver: ProviderDriver<
       const probed = latestProbed ?? Option.getOrUndefined(yield* runtimeProbe.lastSuccess);
       const isV1 = probed?.generation === "v1";
       const isV2 = probed?.generation === "v2";
+      lastCheckedIsV2 = isV2;
       const hasV1Database = yield* isUnmigratedV1Database;
       const authSummary =
         isV2 && provider.enabled && provider.installed
@@ -1072,7 +1074,10 @@ export const OpenCodeDriver: ProviderDriver<
       // A failed or still-loading catalog or unreadable auth summary must recover
       // without a manual refresh. Healthy instances need no recurring server starts.
       refreshOnInterval: (snapshot) =>
-        snapshot.enabled && snapshot.installed && snapshot.auth.status === "unknown",
+        snapshot.enabled &&
+        snapshot.installed &&
+        (snapshot.auth.status === "unknown" ||
+          (snapshot.status !== "ready" && snapshot.auth.status !== "unauthenticated")),
       initialSnapshot: (settings) =>
         Effect.all([makePendingOpenCodeProvider(settings.provider), isUnmigratedV1Database]).pipe(
           Effect.map(([draft, hasV1Database]) => ({
@@ -1095,6 +1100,7 @@ export const OpenCodeDriver: ProviderDriver<
         signalEnriched,
       }) {
         const freeOnly = confirmedZeroAccounts;
+        const snapshotIsV2 = lastCheckedIsV2;
         let enriched = snapshot;
         let catalog: ReadonlyArray<OpenCode2Model> | undefined;
         let advisoryReady = false;
@@ -1103,7 +1109,7 @@ export const OpenCodeDriver: ProviderDriver<
         const publish = publishing.withPermit(
           Effect.suspend(() =>
             publishSnapshot(
-              catalog === undefined
+              !snapshotIsV2 || catalog === undefined
                 ? enriched
                 : withOpenCode2Catalog(enriched, effectiveConfig, catalog, { freeOnly }),
             ),
@@ -1128,7 +1134,8 @@ export const OpenCodeDriver: ProviderDriver<
                 Exit.hasInterrupts(exit)
                   ? Effect.void
                   : Effect.suspend(() => {
-                      const shouldPublishCatalog = !advisoryReady && catalog !== undefined;
+                      const shouldPublishCatalog =
+                        snapshotIsV2 && !advisoryReady && catalog !== undefined;
                       advisoryReady = true;
                       return shouldPublishCatalog
                         ? publish.pipe(Effect.andThen(signalEnriched))
@@ -1136,10 +1143,12 @@ export const OpenCodeDriver: ProviderDriver<
                     }),
               ),
             ),
-            Stream.runForEach(catalogWatch.changes, (listed) => {
-              catalog = listed;
-              return advisoryReady ? publish : Effect.void;
-            }),
+            snapshotIsV2
+              ? Stream.runForEach(catalogWatch.changes, (listed) => {
+                  catalog = listed;
+                  return advisoryReady ? publish : Effect.void;
+                })
+              : Effect.void,
           ],
           { concurrency: "unbounded", discard: true },
         );
