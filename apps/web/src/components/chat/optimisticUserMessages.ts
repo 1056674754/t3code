@@ -97,17 +97,38 @@ export function createOptimisticBlobPreviews(): OptimisticBlobPreviews {
       if (typeof URL !== "undefined") URL.revokeObjectURL(previewUrl);
     }
   };
-  const revokeThread = (threadId: ThreadId, retainedThreadIds?: ReadonlySet<ThreadId>) => {
-    revoke(threadId, [...(ownedByThread.get(threadId) ?? [])]);
-    ownedByThread.delete(threadId);
-    const children = childrenByParent.get(threadId);
-    if (children !== undefined) {
-      childrenByParent.delete(threadId);
-      for (const childThreadId of children) {
-        if (retainedThreadIds?.has(childThreadId)) continue;
-        revokeThread(childThreadId, retainedThreadIds);
+  const collectProtectedThreads = (retainedThreadIds?: ReadonlySet<ThreadId>): Set<ThreadId> => {
+    const protectedThreads = new Set<ThreadId>();
+    if (retainedThreadIds === undefined || retainedThreadIds.size === 0) return protectedThreads;
+    const queue = Array.from(retainedThreadIds);
+    for (const rootId of queue) {
+      if (protectedThreads.has(rootId)) continue;
+      protectedThreads.add(rootId);
+      const children = childrenByParent.get(rootId);
+      if (children !== undefined) {
+        for (const childId of children) {
+          if (!protectedThreads.has(childId)) queue.push(childId);
+        }
       }
     }
+    return protectedThreads;
+  };
+  const revokeThread = (threadId: ThreadId, retainedThreadIds?: ReadonlySet<ThreadId>) => {
+    const protectedThreads = collectProtectedThreads(retainedThreadIds);
+    const revokeSubtree = (currentThreadId: ThreadId, visited: Set<ThreadId>) => {
+      if (visited.has(currentThreadId) || protectedThreads.has(currentThreadId)) return;
+      visited.add(currentThreadId);
+      revoke(currentThreadId, Array.from(ownedByThread.get(currentThreadId) ?? []));
+      ownedByThread.delete(currentThreadId);
+      const children = childrenByParent.get(currentThreadId);
+      if (children !== undefined) {
+        childrenByParent.delete(currentThreadId);
+        for (const childThreadId of children) {
+          revokeSubtree(childThreadId, visited);
+        }
+      }
+    };
+    revokeSubtree(threadId, new Set());
   };
   return {
     track: (threadId, message) => {

@@ -467,7 +467,7 @@ function transitionWorkerCodeHighlight(
       if (event.outcome.status === "unavailable") {
         return {
           state: { phase: "fallback", snapshot: FALLBACK_HIGHLIGHT_SNAPSHOT },
-          effects: [],
+          effects: [{ type: "dispose_worker" }],
         };
       }
       if (event.outcome.status !== "ok") return { state, effects: [] };
