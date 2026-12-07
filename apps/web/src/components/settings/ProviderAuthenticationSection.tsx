@@ -50,7 +50,10 @@ export function ProviderAuthenticationSection({
 }) {
   const gt = useGT();
   const target = { environmentId, input: { instanceId } };
-  const query = useEnvironmentQuery(serverEnvironment.providerAuthState(target), useMessages());
+  const query = useEnvironmentQuery(
+    readOnly ? null : serverEnvironment.providerAuthState(target),
+    useMessages(),
+  );
   const commands = { reportFailure: false, reportDefect: false };
   const start = useAtomCommand(serverEnvironment.startProviderAuth, commands);
   const respond = useAtomCommand(serverEnvironment.respondProviderAuth, commands);
@@ -62,6 +65,7 @@ export function ProviderAuthenticationSection({
   const [pending, setPending] = useState(false);
   const [showAllMethods, setShowAllMethods] = useState(false);
   const [copiedCodeFlowId, setCopiedCodeFlowId] = useState<string | null>(null);
+  const [lastMethodId, setLastMethodId] = useState<string | undefined>(undefined);
   const pendingRef = useRef(false);
   const terminalQueue = useRef<ProviderAuthRespondInput[]>([]);
   const terminalSending = useRef(false);
@@ -177,6 +181,7 @@ export function ProviderAuthenticationSection({
   }
 
   function startMethod(selectedMethodId?: string) {
+    setLastMethodId(selectedMethodId);
     void run(() =>
       start({
         environmentId,
@@ -220,9 +225,15 @@ export function ProviderAuthenticationSection({
     setDraft({ id: draftId, values: { ...values, [name]: value } });
   }
 
+  const isRetry = !signedIn && (auth?.phase === "failed" || auth?.phase === "cancelled");
+  const primaryActionMethodId =
+    isRetry && lastMethodId !== undefined && methods.some((method) => method.id === lastMethodId)
+      ? lastMethodId
+      : primaryMethod?.id;
+
   const primaryButtonLabel = signedIn
     ? gt`Change account`
-    : auth?.phase === "failed" || auth?.phase === "cancelled"
+    : isRetry
       ? usesCredentials
         ? gt`Retry connection`
         : gt`Retry sign-in`
@@ -342,7 +353,7 @@ export function ProviderAuthenticationSection({
                 size="sm"
                 variant="outline"
                 disabled={!canStartNow}
-                onClick={() => startMethod(primaryMethod?.id)}
+                onClick={() => startMethod(primaryActionMethodId)}
               >
                 {primaryButtonLabel}
               </Button>

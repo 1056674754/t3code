@@ -74,8 +74,13 @@ const makeHarness = Effect.fn("providerInstallation.test.makeHarness")(function*
     vendorPhase?: ProviderInstallState["phase"] | undefined;
     /** Active managed OpenCode binary path, if installed. */
     openCodeManagedBinary?: string | null;
-    /** Generation of local OpenCode found on PATH. */
-    openCodeLocalGeneration?: "v1" | "v2" | null;
+    /** Generation of local OpenCode found for a probed binary. */
+    openCodeLocalGeneration?:
+      | OpenCodeInstallation.OpenCodeLocalGeneration
+      | ((
+          env: NodeJS.ProcessEnv,
+          binaryPath?: string,
+        ) => OpenCodeInstallation.OpenCodeLocalGeneration);
   } = {},
 ) {
   const calls: string[] = [];
@@ -152,11 +157,26 @@ const makeHarness = Effect.fn("providerInstallation.test.makeHarness")(function*
       managedDirectory: "/unused-managed-opencode",
       canInstall: true,
       resolveBinaryPath: Effect.succeed(input.openCodeManagedBinary ?? null),
-      probeLocalGeneration: () => Effect.succeed(input.openCodeLocalGeneration ?? null),
+      acquireLease: () => Effect.void,
+      probeLocalGeneration: (env, binaryPath) =>
+        Effect.succeed(
+          typeof input.openCodeLocalGeneration === "function"
+            ? input.openCodeLocalGeneration(env, binaryPath)
+            : (input.openCodeLocalGeneration ?? "absent"),
+        ),
       start: Effect.sync(() => {
         calls.push("opencode-start");
         return { ...state, driver: ProviderDriverKind.make("opencode") };
       }),
+      startWithGuard: (beforeAdmit) =>
+        beforeAdmit(Boolean(input.openCodeManagedBinary)).pipe(
+          Effect.andThen(
+            Effect.sync(() => {
+              calls.push("opencode-start");
+              return { ...state, driver: ProviderDriverKind.make("opencode") };
+            }),
+          ),
+        ),
       cancel: () =>
         Effect.sync(() => {
           calls.push("opencode-cancel");
@@ -379,12 +399,20 @@ describe("provider installation routing", () => {
 
   it.effect("refuses managed OpenCode 2 install over OpenCode 1 on PATH", () =>
     Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const dataHome = yield* fs.makeTempDirectoryScoped({ prefix: "t3-opencode-data-" });
       const id = ProviderInstanceId.make("opencode");
       const harness = yield* makeHarness({
         openCodeLocalGeneration: "v1",
         instance: instance(ProviderDriverKind.make("opencode"), id),
         settings: {
-          providerInstances: { [id]: { driver: ProviderDriverKind.make("opencode"), config: {} } },
+          providerInstances: {
+            [id]: {
+              driver: ProviderDriverKind.make("opencode"),
+              config: {},
+              environment: [{ name: "XDG_DATA_HOME", value: dataHome, sensitive: false }],
+            },
+          },
         },
       });
       const error = yield* Effect.flip(harness.router.start({ instanceId: id }));
@@ -393,8 +421,104 @@ describe("provider installation routing", () => {
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
+  it.effect("refuses managed OpenCode 2 install when local OpenCode probe is unknown", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const dataHome = yield* fs.makeTempDirectoryScoped({ prefix: "t3-opencode-data-" });
+      const id = ProviderInstanceId.make("opencode");
+      const harness = yield* makeHarness({
+        openCodeLocalGeneration: "unknown",
+        instance: instance(ProviderDriverKind.make("opencode"), id),
+        settings: {
+          providerInstances: {
+            [id]: {
+              driver: ProviderDriverKind.make("opencode"),
+              config: {},
+              environment: [{ name: "XDG_DATA_HOME", value: dataHome, sensitive: false }],
+            },
+          },
+        },
+      });
+      const error = yield* Effect.flip(harness.router.start({ instanceId: id }));
+      assert.include(error.detail, "version could not be determined");
+      assert.deepEqual(harness.calls, []);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "refuses managed OpenCode 2 install when an enabled custom-binary peer shares its database on OpenCode 1",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const sharedDataHome = yield* fs.makeTempDirectoryScoped({ prefix: "t3-opencode-shared-" });
+        const id = ProviderInstanceId.make("opencode");
+        const peerId = ProviderInstanceId.make("opencode-custom");
+        const harness = yield* makeHarness({
+          openCodeLocalGeneration: (_env, binaryPath) =>
+            binaryPath === "/opt/opencode-v1/bin/opencode" ? "v1" : "absent",
+          instance: instance(ProviderDriverKind.make("opencode"), id),
+          others: [
+            Object.assign(instance(ProviderDriverKind.make("opencode"), peerId), { enabled: true }),
+          ],
+          settings: {
+            providerInstances: {
+              [id]: {
+                driver: ProviderDriverKind.make("opencode"),
+                config: {},
+                environment: [{ name: "XDG_DATA_HOME", value: sharedDataHome, sensitive: false }],
+              },
+              [peerId]: {
+                driver: ProviderDriverKind.make("opencode"),
+                config: { binaryPath: "/opt/opencode-v1/bin/opencode" },
+                environment: [{ name: "XDG_DATA_HOME", value: sharedDataHome, sensitive: false }],
+              },
+            },
+          },
+        });
+        const error = yield* Effect.flip(harness.router.start({ instanceId: id }));
+        assert.include(error.detail, "OpenCode 1");
+        assert.deepEqual(harness.calls, []);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "allows managed OpenCode 2 install when an enabled custom-binary peer on OpenCode 1 uses its own database",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const targetDataHome = yield* fs.makeTempDirectoryScoped({ prefix: "t3-opencode-target-" });
+        const peerDataHome = yield* fs.makeTempDirectoryScoped({ prefix: "t3-opencode-peer-" });
+        const id = ProviderInstanceId.make("opencode");
+        const peerId = ProviderInstanceId.make("opencode-custom");
+        const harness = yield* makeHarness({
+          openCodeLocalGeneration: (_env, binaryPath) =>
+            binaryPath === "/opt/opencode-v1/bin/opencode" ? "v1" : "absent",
+          instance: instance(ProviderDriverKind.make("opencode"), id),
+          others: [
+            Object.assign(instance(ProviderDriverKind.make("opencode"), peerId), { enabled: true }),
+          ],
+          settings: {
+            providerInstances: {
+              [id]: {
+                driver: ProviderDriverKind.make("opencode"),
+                config: {},
+                environment: [{ name: "XDG_DATA_HOME", value: targetDataHome, sensitive: false }],
+              },
+              [peerId]: {
+                driver: ProviderDriverKind.make("opencode"),
+                config: { binaryPath: "/opt/opencode-v1/bin/opencode" },
+                environment: [{ name: "XDG_DATA_HOME", value: peerDataHome, sensitive: false }],
+              },
+            },
+          },
+        });
+        yield* harness.router.start({ instanceId: id });
+        assert.deepEqual(harness.calls, ["opencode-start"]);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
   it.effect.each([
-    { label: "fresh install", openCodeManagedBinary: null, openCodeLocalGeneration: null },
+    { label: "fresh install", openCodeManagedBinary: null, openCodeLocalGeneration: "absent" },
     { label: "existing local v2", openCodeManagedBinary: null, openCodeLocalGeneration: "v2" },
     {
       label: "existing managed v2",
@@ -405,6 +529,8 @@ describe("provider installation routing", () => {
     "allows managed OpenCode install for $label",
     ({ openCodeManagedBinary, openCodeLocalGeneration }) =>
       Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const dataHome = yield* fs.makeTempDirectoryScoped({ prefix: "t3-opencode-data-" });
         const id = ProviderInstanceId.make("opencode");
         const harness = yield* makeHarness({
           openCodeManagedBinary,
@@ -412,7 +538,11 @@ describe("provider installation routing", () => {
           instance: instance(ProviderDriverKind.make("opencode"), id),
           settings: {
             providerInstances: {
-              [id]: { driver: ProviderDriverKind.make("opencode"), config: {} },
+              [id]: {
+                driver: ProviderDriverKind.make("opencode"),
+                config: {},
+                environment: [{ name: "XDG_DATA_HOME", value: dataHome, sensitive: false }],
+              },
             },
           },
         });

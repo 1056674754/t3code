@@ -27,6 +27,8 @@ interface OpenCodeSetupSectionProps {
   readonly provider: ServerProvider | undefined;
   readonly binaryPath?: string | undefined;
   readonly serverUrl?: string | undefined;
+  readonly enabled?: boolean | undefined;
+  readonly onEnable?: (() => void) | undefined;
   readonly readOnly: boolean;
 }
 
@@ -37,19 +39,33 @@ export function OpenCodeSetupSection({
   provider,
   binaryPath,
   serverUrl,
+  enabled,
+  onEnable,
   readOnly,
 }: OpenCodeSetupSectionProps) {
   const gt = useGT();
   const target = { environmentId, input: { instanceId } };
+  const isEnabled = enabled ?? provider?.enabled ?? true;
   const usesCustomBinary = Boolean(binaryPath?.trim() && binaryPath.trim() !== "opencode");
   const usesExternalServer = Boolean(serverUrl?.trim());
   const canManageInstall =
-    Boolean(provider?.setup?.canInstall) && !usesCustomBinary && !usesExternalServer;
+    !readOnly &&
+    isEnabled &&
+    Boolean(provider?.setup?.canInstall) &&
+    !usesCustomBinary &&
+    !usesExternalServer;
+  const canSubscribeAuth =
+    !readOnly && isEnabled && Boolean(provider?.enabled && provider?.setup?.canAuthenticate);
   const installQuery = useEnvironmentQuery(
     canManageInstall ? serverEnvironment.providerInstallState(target) : null,
     useMessages(),
   );
+  const authQuery = useEnvironmentQuery(
+    canSubscribeAuth ? serverEnvironment.providerAuthState(target) : null,
+    useMessages(),
+  );
   const installation = installQuery.data;
+  const auth = authQuery.data;
   const commandOptions = { reportFailure: false, reportDefect: false };
   const startInstall = useAtomCommand(serverEnvironment.startProviderInstall, commandOptions);
   const cancelInstall = useAtomCommand(serverEnvironment.cancelProviderInstall, commandOptions);
@@ -61,6 +77,8 @@ export function OpenCodeSetupSection({
   const pendingRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
 
+  const authActive =
+    auth?.phase === "starting" || auth?.phase === "waiting" || auth?.phase === "verifying";
   const installActive =
     installation?.phase === "downloading" ||
     installation?.phase === "extracting" ||
@@ -136,6 +154,46 @@ export function OpenCodeSetupSection({
     }
   }
 
+  if (readOnly) {
+    return (
+      <section
+        aria-label={gt`OpenCode setup`}
+        className="@container/setup divide-y divide-border/50 text-xs [&_[data-slot=settings-row]]:rounded-none"
+      >
+        <SettingsRow title={gt`Setup unavailable`} description={gt`Provider setup is read-only.`} />
+      </section>
+    );
+  }
+
+  if (!isEnabled) {
+    if (!onEnable) return null;
+    return (
+      <section
+        aria-label={gt`OpenCode setup`}
+        className="@container/setup divide-y divide-border/50 text-xs [&_[data-slot=settings-row]]:rounded-none"
+      >
+        <SettingsRow
+          title={gt`Environment`}
+          description={gt`Device that runs this provider.`}
+          control={
+            <div className="flex min-w-0 flex-col gap-2 sm:items-end">
+              <span className="text-muted-foreground [overflow-wrap:anywhere]">
+                {environmentLabel}
+              </span>
+              <Button size="sm" variant="outline" onClick={onEnable}>
+                {gt`Enable ${{ name: "OpenCode" }}`}
+              </Button>
+            </div>
+          }
+        />
+      </section>
+    );
+  }
+
+  if (!canManageInstall && !canSubscribeAuth && !error && !installQuery.error) {
+    return null;
+  }
+
   return (
     <section
       aria-label={gt`OpenCode setup`}
@@ -179,7 +237,7 @@ export function OpenCodeSetupSection({
                     <Button
                       size="sm"
                       variant="outline"
-                      disabled={actionsDisabled}
+                      disabled={actionsDisabled || authActive}
                       onClick={() => void runCommand(() => startInstall(target))}
                     >
                       {installation?.installedVersion
@@ -201,7 +259,7 @@ export function OpenCodeSetupSection({
                         variant="ghost"
                         className="col-start-1 row-start-1"
                         aria-label={gt`Remove downloaded runtime`}
-                        disabled={actionsDisabled}
+                        disabled={actionsDisabled || authActive}
                         onClick={() => void removeRuntime()}
                       />
                     }
@@ -220,7 +278,7 @@ export function OpenCodeSetupSection({
         />
       ) : null}
 
-      {provider && provider.setup?.canAuthenticate !== false ? (
+      {provider && canSubscribeAuth ? (
         <ProviderAuthenticationSection
           environmentId={environmentId}
           environmentLabel={environmentLabel}

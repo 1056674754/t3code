@@ -569,22 +569,15 @@ function AgentsSection({
     provider.driver === "opencode" &&
     stateOf(provider) === "ready" &&
     provider.auth.type === "opencode-free";
-  if (
-    optionalSignInIds.size > 0 &&
-    [...optionalSignInIds].some(
-      (id) =>
-        !firstClass.some((provider) => provider.instanceId === id && isOpenCodeFreeReady(provider)),
-    )
-  ) {
-    setOptionalSignInIds(
-      new Set(
-        [...optionalSignInIds].filter((id) =>
-          firstClass.some(
-            (provider) => provider.instanceId === id && isOpenCodeFreeReady(provider),
-          ),
-        ),
-      ),
-    );
+  const keepOptionalSignIn = (id: ProviderInstanceId) => {
+    const provider = firstClass.find((entry) => entry.instanceId === id);
+    if (!provider || provider.driver !== "opencode") return false;
+    const state = stateOf(provider);
+    if (state === "ready" && provider.auth.type !== "opencode-free") return false;
+    return state === "checking" || isOpenCodeFreeReady(provider);
+  };
+  if (optionalSignInIds.size > 0 && [...optionalSignInIds].some((id) => !keepOptionalSignIn(id))) {
+    setOptionalSignInIds(new Set([...optionalSignInIds].filter(keepOptionalSignIn)));
   }
   const setupModeLocked = (provider: ServerProvider) =>
     managedInstanceLocks(managedPolicy, provider.driver, m)?.configKeys.has("setupMode") ?? false;
@@ -597,10 +590,14 @@ function AgentsSection({
       ? "done"
       : step;
   };
-  // Free-ready OpenCode can still open the optional Zen & Go sign-in step on demand.
+  // Free-ready OpenCode can still open the optional Zen & Go sign-in step on demand,
+  // and keeps that step open across transient "checking" refreshes.
   const phaseOf = (provider: ServerProvider): WelcomeSetupStep => {
-    if (optionalSignInIds.has(provider.instanceId) && isOpenCodeFreeReady(provider)) {
-      return provider.setup?.canAuthenticate ? "signIn" : "done";
+    if (optionalSignInIds.has(provider.instanceId)) {
+      if (stateOf(provider) === "checking") return "signIn";
+      if (isOpenCodeFreeReady(provider)) {
+        return provider.setup?.canAuthenticate ? "signIn" : "done";
+      }
     }
     return stepOf(provider);
   };

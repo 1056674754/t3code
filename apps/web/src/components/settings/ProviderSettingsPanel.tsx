@@ -1439,6 +1439,8 @@ function ProviderInstanceRow({
                 ? instance.config.serverUrl
                 : undefined
             }
+            enabled={resolveProviderInstanceEnabled(instance)}
+            onEnable={() => actions.enableInstance(instanceId, { ...instance, enabled: true })}
             readOnly={readOnly}
           />
         ) : mode === "editor" && codexSetupMode === "managed" ? (

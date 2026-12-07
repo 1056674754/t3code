@@ -275,6 +275,18 @@ describe("agentSetupSteps", () => {
     // Already installed: install is done and the sign-in is current.
     expect(steps("signIn", null)).toEqual({ kinds: ["install", "signIn"], current: 1 });
     expect(steps("signIn", auth({ phase: "failed", message: "Expired." })).current).toBe(1);
+    expect(
+      agentSetupSteps({
+        phase: "signIn",
+        auth: auth({ phase: "waiting", message: "Waiting for OpenCode Zen authorization…" }),
+        marks: NO_SETUP_MARKS,
+        canAuthenticate: true,
+      }).steps[1],
+    ).toEqual({
+      kind: "signIn",
+      status: "starting",
+      message: "Waiting for OpenCode Zen authorization…",
+    });
     expect(steps("done", null).current).toBe(2);
   });
 

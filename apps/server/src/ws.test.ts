@@ -1635,7 +1635,15 @@ const layerUnusedConfigRpcServices = Layer.mergeAll(
     managedDirectory: "/unused",
     canInstall: false,
     resolveBinaryPath: Effect.succeed(null),
-    probeLocalGeneration: () => Effect.succeed(null),
+    acquireLease: () => Effect.void,
+    probeLocalGeneration: () => Effect.succeed("absent" as const),
+    startWithGuard: () =>
+      Effect.fail(
+        new OpenCodeInstallation.OpenCodeInstallationError({
+          operation: "start",
+          detail: "unused",
+        }),
+      ),
   }),
   Layer.mock(DeviceService.DeviceService)({}),
   Layer.mock(EnvironmentTheme.EnvironmentThemeService)({}),

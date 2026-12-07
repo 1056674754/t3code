@@ -17652,6 +17652,10 @@
     "? Stored credentials and thread history are kept."
   ],
   "1d57aca56b0483b8": "OpenCode setup",
+  "c5dc359ae97ce1e9": "Setup unavailable",
+  "a7480b33edca5a5a": "Provider setup is read-only.",
+  "adee23dfba3ea5b5": "Device that runs this provider.",
+  "1d487dc5b3bc2704": ["Enable ", ["name"]],
   "7785b9c923092c58": "Runtime",
   "e0c364990314baaa": "Install and manage standalone OpenCode 2.",
   "310cafef11133af5": "Update OpenCode",
@@ -18199,10 +18203,6 @@
   "1a0c999db1e9896a": "Add provider",
   "5f4280344b1853ea": "Refresh provider status",
   "2aa206bd0360e04e": [["name"], " setup"],
-  "adee23dfba3ea5b5": "Device that runs this provider.",
-  "1d487dc5b3bc2704": ["Enable ", ["name"]],
-  "c5dc359ae97ce1e9": "Setup unavailable",
-  "a7480b33edca5a5a": "Provider setup is read-only.",
   "4a5322248e3eb6a1": "Update required",
   "fb86ececef091faa": ["Update this environment to manage ", ["name"], "."],
   "4737b0dad5c901c7": ["Checking ", ["name"], "."],
@@ -18217,6 +18217,13 @@
     "Remove the downloaded Antigravity runtime from ",
     ["environment"],
     "? Google sign-in and thread history are kept."
+  ],
+  "f82588b7e017fbe7": [
+    "Remove the downloaded ",
+    ["name"],
+    " runtime from ",
+    ["environment"],
+    "? Stored credentials and thread history are kept."
   ],
   "f4bdaf05eef27e2a": "Removing runtime",
   "5238c68d252eb7bf": ["Install and manage ", ["name"], "."],

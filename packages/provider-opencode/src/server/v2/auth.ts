@@ -27,7 +27,9 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import type * as OpenCode2Server from "./OpenCode2Server.ts";
 
 const MAX_AUTH_METHODS = 32;
-const POLL_INTERVAL = "1500 millis";
+const MAX_FORM_FIELDS = 16;
+const MAX_INTERACTION_ID_LENGTH = 128;
+const POLL_INTERVAL_MS = 1_500;
 const DISCOVERY_TIMEOUT = "15 seconds";
 const AUTH_DEFAULT_EXPIRES_MS = 10 * 60_000;
 
@@ -69,8 +71,27 @@ function isOpenCodeConsoleIntegration(id: string): boolean {
 function validHttpUrl(value: string | null | undefined): string | null {
   if (!value) return null;
   const trimmed = value.trim();
-  if (!/^https?:\/\//i.test(trimmed) || trimmed.length > 16_384) return null;
+  if (trimmed.length === 0 || trimmed.length > 16_384) return null;
+  const parsed = URL.parse(trimmed);
+  if (parsed === null || (parsed.protocol !== "http:" && parsed.protocol !== "https:")) {
+    return null;
+  }
   return trimmed;
+}
+
+function safeInteractionId(candidate: string, fallback: string): string {
+  const trimmed = candidate.trim();
+  if (trimmed.length > 0 && trimmed.length <= MAX_INTERACTION_ID_LENGTH) {
+    return trimmed;
+  }
+  return fallback.slice(0, MAX_INTERACTION_ID_LENGTH);
+}
+
+function extractOAuthCode(raw: string): string {
+  const trimmed = raw.trim();
+  const parsed = URL.parse(trimmed);
+  const fromQuery = parsed?.searchParams.get("code")?.trim();
+  return fromQuery || trimmed;
 }
 
 function extractDeviceUserCode(
@@ -79,8 +100,7 @@ function extractDeviceUserCode(
 ): string | null {
   if (url) {
     const parsed = URL.parse(url.trim());
-    const fromQuery =
-      parsed?.searchParams.get("user_code") ?? parsed?.searchParams.get("code") ?? null;
+    const fromQuery = parsed?.searchParams.get("user_code") ?? null;
     if (fromQuery && /^[A-Za-z0-9_-]{4,64}$/.test(fromQuery.trim())) {
       return fromQuery.trim();
     }
@@ -109,7 +129,7 @@ function encodeMethodId(
 ): string | null {
   const raw =
     method.type === "key" ? `key:${integrationId}` : `${method.type}:${integrationId}:${method.id}`;
-  return raw.length > 0 && raw.length <= 128 ? raw : null;
+  return raw.length > 0 && raw.length <= MAX_INTERACTION_ID_LENGTH ? raw : null;
 }
 
 function formatMethodLabel(
@@ -151,6 +171,39 @@ function formatMethodLabel(
   };
 }
 
+/**
+ * Exclude methods whose form fields cannot round-trip through T3's credentials interaction
+ * (boolean, multiselect, external links, conditional fields, or required hidden fields without defaults).
+ */
+function isSupportedForm(fields: Form.Fields | undefined, includeApiKey: boolean): boolean {
+  if (!fields || fields.length === 0) return true;
+  let visibleCount = includeApiKey ? 1 : 0;
+  for (const field of fields) {
+    if (field.type === "external") return false;
+    if ((field.when?.length ?? 0) > 0) return false;
+    if (field.hidden === true) {
+      if (field.required === true && field.default === undefined) return false;
+      continue;
+    }
+    if (field.type !== "string" && field.type !== "number" && field.type !== "integer") {
+      return false;
+    }
+    if (field.key === "key" && includeApiKey) continue;
+    const trimmedKey = field.key.trim();
+    if (trimmedKey.length === 0 || trimmedKey.length > MAX_INTERACTION_ID_LENGTH) return false;
+    visibleCount += 1;
+    if (visibleCount > MAX_FORM_FIELDS) return false;
+  }
+  return true;
+}
+
+function isSupportedMethodForm(
+  method: Exclude<Integration.Method, { readonly type: "env" }>,
+): boolean {
+  if (method.type === "command") return true;
+  return isSupportedForm(method.form, method.type === "key");
+}
+
 function collectIntegrationMethods(
   integrations: ReadonlyArray<Integration.Info>,
 ): ReadonlyArray<ResolvedIntegrationMethod> {
@@ -168,7 +221,7 @@ function collectIntegrationMethods(
     const methods = integration.methods
       .filter(
         (method): method is Exclude<Integration.Method, { readonly type: "env" }> =>
-          method.type !== "env",
+          method.type !== "env" && isSupportedMethodForm(method),
       )
       .toSorted((left, right) => {
         const order = { oauth: 0, key: 1, external: 2, command: 3 } as const;
@@ -211,8 +264,8 @@ function credentialFieldsFromForm(
     result.push({ name: "key", label: includeApiKey.label, secret: true });
   }
   for (const field of fields ?? []) {
-    if (result.length >= 16) break;
-    if ("hidden" in field && field.hidden === true) continue;
+    if (result.length >= MAX_FORM_FIELDS) break;
+    if (field.type === "external" || field.hidden === true) continue;
     if (field.type !== "string" && field.type !== "number" && field.type !== "integer") continue;
     if (field.key === "key" && includeApiKey) continue;
     const label = (field.title ?? field.description ?? field.key).trim() || field.key;
@@ -226,24 +279,47 @@ function credentialFieldsFromForm(
 function buildFormAnswer(
   fields: Form.Fields | undefined,
   values: Readonly<Record<string, string>>,
-): Form.Answer | undefined {
-  if (!fields || fields.length === 0) return undefined;
+):
+  | { readonly _tag: "ok"; readonly answer: Form.Answer | undefined }
+  | { readonly _tag: "error"; readonly detail: string } {
+  if (!fields || fields.length === 0) return { _tag: "ok", answer: undefined };
   const answer: Record<string, string | number | boolean | ReadonlyArray<string>> = {};
   for (const field of fields) {
+    if (field.type === "external") continue;
+    if (field.hidden === true) {
+      if (field.default !== undefined) {
+        answer[field.key] = field.default;
+      }
+      continue;
+    }
+    const label = (field.title ?? field.description ?? field.key).trim() || field.key;
     const raw = values[field.key];
-    if (raw === undefined) continue;
-    const trimmed = raw.trim();
-    if (trimmed.length === 0) continue;
+    const trimmed = raw?.trim() ?? "";
+    if (trimmed.length === 0) {
+      if (field.default !== undefined) {
+        answer[field.key] = field.default;
+      } else if (field.required === true) {
+        return { _tag: "error", detail: `Enter ${label} to continue.` };
+      }
+      continue;
+    }
     if (field.type === "number" || field.type === "integer") {
       const parsed = Number(trimmed);
-      if (Number.isFinite(parsed)) answer[field.key] = parsed;
-    } else if (field.type === "boolean") {
-      answer[field.key] = trimmed.toLowerCase() === "true";
+      if (!Number.isFinite(parsed) || (field.type === "integer" && !Number.isInteger(parsed))) {
+        return {
+          _tag: "error",
+          detail:
+            field.type === "integer"
+              ? `${label} must be a whole number.`
+              : `${label} must be a valid number.`,
+        };
+      }
+      answer[field.key] = parsed;
     } else if (field.type === "string") {
       answer[field.key] = trimmed;
     }
   }
-  return Object.keys(answer).length > 0 ? answer : undefined;
+  return { _tag: "ok", answer: Object.keys(answer).length > 0 ? answer : undefined };
 }
 
 interface AuthSnapshot {
@@ -265,30 +341,38 @@ function visibleSnapshot(snapshot: AuthSnapshot, ownerSessionId: string): Provid
     authorizationUrl: null,
     interaction: null,
     expiresAt: null,
-    ...(busy ? { message: "Sign-in is in progress in another client." } : {}),
+    message: busy ? "Sign-in is in progress in another client." : null,
   };
 }
+
+type PendingAwaiting =
+  | { readonly kind: "code"; readonly deferred: Deferred.Deferred<string> }
+  | {
+      readonly kind: "credentials";
+      readonly deferred: Deferred.Deferred<ProviderAuthRespondInput["response"]>;
+    };
 
 interface ActiveFlow {
   readonly id: string;
   readonly ownerSessionId: string;
-  readonly method: ResolvedIntegrationMethod;
-  readonly pendingResponse: Deferred.Deferred<ProviderAuthRespondInput["response"]>;
-  codeDeferred: Deferred.Deferred<string> | null;
+  selectedMethodName: string | null;
+  awaiting: PendingAwaiting | null;
   activeInteractionId: string | null;
+  interactionExpiresAtMs: number | null;
   fiber: Fiber.Fiber<void> | undefined;
   cancelRemote: Effect.Effect<void> | undefined;
+  completed: boolean;
 }
 
-interface OpenCode2AuthSummary {
+export interface OpenCode2AuthSummary {
   readonly connectedCount: number;
   readonly labels: ReadonlyArray<string>;
   readonly canLogout: boolean;
 }
 
-interface OpenCode2Auth {
+export interface OpenCode2Auth {
   readonly controller: ProviderAuthController;
-  readonly readAuthSummary: Effect.Effect<OpenCode2AuthSummary>;
+  readonly readAuthSummary: Effect.Effect<OpenCode2AuthSummary | null>;
 }
 
 export const makeOpenCode2Auth = Effect.fn("makeOpenCode2Auth")(function* (options: {
@@ -298,6 +382,9 @@ export const makeOpenCode2Auth = Effect.fn("makeOpenCode2Auth")(function* (optio
   readonly directoryForConnection: (
     connection: OpenCode2Server.OpenCode2Connection,
   ) => string | undefined;
+  readonly isEnabled: () => boolean;
+  readonly isV2Ready: Effect.Effect<boolean>;
+  readonly ensureV2Ready: (operation: string) => Effect.Effect<void, ProviderSetupError>;
   readonly onAuthChanged: Effect.Effect<void>;
 }) {
   const random = yield* SecureRandom.SecureRandom;
@@ -307,7 +394,7 @@ export const makeOpenCode2Auth = Effect.fn("makeOpenCode2Auth")(function* (optio
   let discoveredMethods: ReadonlyArray<ResolvedIntegrationMethod> = [];
   let hasDiscovered = false;
   let activeFlow: ActiveFlow | undefined;
-  let loggingOut = false;
+  let operation: "idle" | "auth" | "stopping" | "closed" = "idle";
   const sessions = new Set<Scope.Closeable>();
   const stopOwnedSessions = Effect.suspend(() =>
     Effect.forEach(Array.from(sessions), (session) => Scope.close(session, Exit.void), {
@@ -334,10 +421,10 @@ export const makeOpenCode2Auth = Effect.fn("makeOpenCode2Auth")(function* (optio
     state: baseState(),
   });
 
-  const setupError = (operation: string, detail: string, cause?: unknown) =>
+  const setupError = (operationName: string, detail: string, cause?: unknown) =>
     new ProviderSetupError({
       instanceId: options.instanceId,
-      operation,
+      operation: operationName,
       detail,
       ...(cause === undefined ? {} : { cause }),
     });
@@ -356,76 +443,87 @@ export const makeOpenCode2Auth = Effect.fn("makeOpenCode2Auth")(function* (optio
       },
     });
 
+  const recordDiscoveredIntegrations = Effect.fn("OpenCode2Auth.recordDiscoveredIntegrations")(
+    function* (integrations: ReadonlyArray<Integration.Info>) {
+      discoveredMethods = collectIntegrationMethods(integrations);
+      hasDiscovered = true;
+      yield* SubscriptionRef.update(snapshot, (current) => ({
+        ...current,
+        state: {
+          ...current.state,
+          methods: discoveredMethods.map((entry) => entry.descriptor),
+        },
+      }));
+      return discoveredMethods;
+    },
+  );
+
   const discoverMethodsFromClient = Effect.fn("OpenCode2Auth.discoverMethodsFromClient")(function* (
     client: OpenCodeClient,
     location: { readonly directory: string } | undefined,
   ) {
     const listed = yield* client.integration.list(location ? { location } : undefined);
-    discoveredMethods = collectIntegrationMethods(listed.data);
-    hasDiscovered = true;
-    yield* SubscriptionRef.update(snapshot, (current) => ({
-      ...current,
-      state: {
-        ...current.state,
-        methods: discoveredMethods.map((entry) => entry.descriptor),
-      },
-    }));
-    return discoveredMethods;
+    return yield* recordDiscoveredIntegrations(listed.data);
   });
 
-  const refreshMethods = options.server
-    .withConnection((connection) =>
-      discoverMethodsFromClient(connection.client, locationOf(connection)),
-    )
-    .pipe(Effect.timeout(DISCOVERY_TIMEOUT), Effect.asVoid, Effect.ignore);
+  const refreshMethods = Effect.gen(function* () {
+    if (!(yield* options.isV2Ready)) return;
+    yield* options.server
+      .withConnection((connection) =>
+        discoverMethodsFromClient(connection.client, locationOf(connection)),
+      )
+      .pipe(Effect.timeout(DISCOVERY_TIMEOUT), Effect.asVoid, Effect.ignore);
+  });
 
-  const readAuthSummary: Effect.Effect<OpenCode2AuthSummary> = options.server
-    .withConnection((connection) =>
-      Effect.all(
-        {
-          credentials: connection.client.credential.list().pipe(Effect.orElseSucceed(() => [])),
-          integrations: connection.client.integration
-            .list(locationOf(connection) ? { location: locationOf(connection) } : undefined)
-            .pipe(
-              Effect.map((response) => response.data),
-              Effect.orElseSucceed(() => [] as ReadonlyArray<Integration.Info>),
+  const readAuthSummary: Effect.Effect<OpenCode2AuthSummary | null> = Effect.gen(function* () {
+    if (!(yield* options.isV2Ready)) return null;
+    return yield* options.server
+      .withConnection((connection) =>
+        Effect.all(
+          {
+            credentials: connection.client.credential.list(),
+            integrations: connection.client.integration
+              .list(locationOf(connection) ? { location: locationOf(connection) } : undefined)
+              .pipe(Effect.map((response) => response.data)),
+          },
+          { concurrency: "unbounded" },
+        ).pipe(
+          Effect.flatMap(({ credentials, integrations }) =>
+            recordDiscoveredIntegrations(integrations).pipe(
+              Effect.map(() => {
+                const namesById = new Map(
+                  integrations.map((entry) => [entry.id, entry.name.trim() || entry.id]),
+                );
+                const labels = new Set<string>();
+                for (const entry of credentials) {
+                  if (!entry.active) continue;
+                  labels.add(namesById.get(entry.integrationID) ?? entry.integrationID);
+                }
+                for (const integration of integrations) {
+                  if (
+                    integration.connections.some(
+                      (entry) =>
+                        (entry.type === "credential" || entry.type === "env") && !entry.status,
+                    )
+                  ) {
+                    labels.add(integration.name.trim() || integration.id);
+                  }
+                }
+                return {
+                  connectedCount: labels.size,
+                  labels: [...labels],
+                  canLogout: credentials.length > 0,
+                } satisfies OpenCode2AuthSummary;
+              }),
             ),
-        },
-        { concurrency: "unbounded" },
-      ).pipe(
-        Effect.map(({ credentials, integrations }) => {
-          const namesById = new Map(integrations.map((entry) => [entry.id, entry.name]));
-          const labels = new Set<string>();
-          for (const entry of credentials) {
-            if (!entry.active) continue;
-            const name = namesById.get(entry.integrationID) ?? entry.integrationID;
-            labels.add(name);
-          }
-          for (const integration of integrations) {
-            if (
-              integration.connections.some(
-                (connection) => connection.type === "credential" && !connection.status,
-              )
-            ) {
-              labels.add(integration.name);
-            }
-          }
-          return {
-            connectedCount: labels.size,
-            labels: [...labels],
-            canLogout: credentials.length > 0,
-          } satisfies OpenCode2AuthSummary;
-        }),
-      ),
-    )
-    .pipe(
-      Effect.timeout("5 seconds"),
-      Effect.orElseSucceed((): OpenCode2AuthSummary => ({
-        connectedCount: 0,
-        labels: [],
-        canLogout: false,
-      })),
-    );
+          ),
+        ),
+      )
+      .pipe(
+        Effect.timeout("5 seconds"),
+        Effect.orElseSucceed((): OpenCode2AuthSummary | null => null),
+      );
+  });
 
   const cancelRemoteAttempt = (flow: ActiveFlow) =>
     Effect.suspend(() => {
@@ -434,24 +532,85 @@ export const makeOpenCode2Auth = Effect.fn("makeOpenCode2Auth")(function* (optio
       return cancel ? cancel.pipe(Effect.timeout("5 seconds"), Effect.ignore) : Effect.void;
     });
 
-  const awaitPendingResponse = Effect.fn("OpenCode2Auth.awaitPendingResponse")(function* (
+  const clearPendingInteraction = (flow: ActiveFlow) =>
+    gate.withPermit(
+      Effect.sync(() => {
+        flow.awaiting = null;
+        flow.activeInteractionId = null;
+        flow.interactionExpiresAtMs = null;
+      }),
+    );
+
+  const awaitCredentialsResponse = Effect.fn("OpenCode2Auth.awaitCredentialsResponse")(function* (
     flow: ActiveFlow,
+    interactionId: string,
     expiresAtMs: number,
     integrationName: string,
+    statePatch: Partial<ProviderAuthState>,
   ) {
-    const remainingMs = Math.max(0, expiresAtMs - (yield* Clock.currentTimeMillis));
-    const responseOption = yield* Deferred.await(flow.pendingResponse).pipe(
-      Effect.timeoutOption(Duration.millis(remainingMs)),
+    const deferred = yield* Deferred.make<ProviderAuthRespondInput["response"]>();
+    const armed = yield* gate.withPermit(
+      Effect.gen(function* () {
+        if (activeFlow !== flow) return false;
+        flow.awaiting = { kind: "credentials", deferred };
+        flow.activeInteractionId = interactionId;
+        flow.interactionExpiresAtMs = expiresAtMs;
+        yield* publish(flow.ownerSessionId, baseState(statePatch));
+        return true;
+      }),
     );
-    flow.activeInteractionId = null;
+    if (!armed) {
+      return yield* setupError("start", "Sign-in was cancelled.");
+    }
+    const remainingMs = Math.max(0, expiresAtMs - (yield* Clock.currentTimeMillis));
+    const responseOption = yield* Deferred.await(deferred).pipe(
+      Effect.timeoutOption(Duration.millis(remainingMs)),
+      Effect.ensuring(clearPendingInteraction(flow)),
+    );
     if (Option.isNone(responseOption)) {
       return yield* setupError("start", `${integrationName} sign-in expired. Try again.`);
     }
     return responseOption.value;
   });
 
-  const runFlow = Effect.fn("OpenCode2Auth.runFlow")(function* (flow: ActiveFlow) {
-    const { integration, method } = flow.method;
+  const awaitOAuthCodeResponse = Effect.fn("OpenCode2Auth.awaitOAuthCodeResponse")(function* (
+    flow: ActiveFlow,
+    interactionId: string,
+    expiresAtMs: number,
+    integrationName: string,
+    statePatch: Partial<ProviderAuthState>,
+  ) {
+    const deferred = yield* Deferred.make<string>();
+    const armed = yield* gate.withPermit(
+      Effect.gen(function* () {
+        if (activeFlow !== flow) return false;
+        flow.awaiting = { kind: "code", deferred };
+        flow.activeInteractionId = interactionId;
+        flow.interactionExpiresAtMs = expiresAtMs;
+        yield* publish(flow.ownerSessionId, baseState(statePatch));
+        return true;
+      }),
+    );
+    if (!armed) {
+      return yield* setupError("start", "Sign-in was cancelled.");
+    }
+    const remainingMs = Math.max(0, expiresAtMs - (yield* Clock.currentTimeMillis));
+    const codeOption = yield* Deferred.await(deferred).pipe(
+      Effect.timeoutOption(Duration.millis(remainingMs)),
+      Effect.ensuring(clearPendingInteraction(flow)),
+    );
+    if (Option.isNone(codeOption)) {
+      yield* cancelRemoteAttempt(flow);
+      return yield* setupError("start", `${integrationName} sign-in expired. Try again.`);
+    }
+    return codeOption.value;
+  });
+
+  const runFlow = Effect.fn("OpenCode2Auth.runFlow")(function* (
+    flow: ActiveFlow,
+    selected: ResolvedIntegrationMethod,
+  ) {
+    const { integration, method } = selected;
     const integrationID = integration.id;
     const integrationName = integration.name.trim() || integration.id;
 
@@ -459,17 +618,44 @@ export const makeOpenCode2Auth = Effect.fn("makeOpenCode2Auth")(function* (optio
       client: OpenCodeClient,
       location: { readonly directory: string } | undefined,
     ) {
-      yield* discoverMethodsFromClient(client, location).pipe(Effect.ignore);
-      yield* publish(
-        flow.ownerSessionId,
-        baseState({
-          phase: "succeeded",
-          flowId: flow.id,
-          message: `Connected to ${integrationName}.`,
+      yield* discoverMethodsFromClient(client, location).pipe(
+        Effect.timeout(DISCOVERY_TIMEOUT),
+        Effect.ignore,
+      );
+      // Release credential-change ownership before publishing succeeded so callers reacting to
+      // success can immediately open sessions through `withAccess`.
+      const published = yield* gate.withPermit(
+        Effect.gen(function* () {
+          if (activeFlow !== flow) return false;
+          activeFlow = undefined;
+          operation = "idle";
+          flow.completed = true;
+          yield* publish(
+            flow.ownerSessionId,
+            baseState({
+              phase: "succeeded",
+              flowId: flow.id,
+              message: `Connected to ${integrationName}.`,
+            }),
+          );
+          return true;
         }),
       );
-      yield* options.onAuthChanged.pipe(Effect.ignore);
+      if (published) {
+        yield* options.onAuthChanged.pipe(Effect.timeout(DISCOVERY_TIMEOUT), Effect.ignore);
+      }
     });
+
+    const parseFormOrFail = (
+      fields: Form.Fields | undefined,
+      values: Readonly<Record<string, string>>,
+    ) => {
+      const built = buildFormAnswer(fields, values);
+      if (built._tag === "error") {
+        return Effect.fail(setupError("respond", built.detail));
+      }
+      return Effect.succeed(built.answer);
+    };
 
     yield* options.server.withConnection((connection) =>
       Effect.gen(function* () {
@@ -480,12 +666,14 @@ export const makeOpenCode2Auth = Effect.fn("makeOpenCode2Auth")(function* (optio
           const fields = credentialFieldsFromForm(method.form, {
             label: method.label?.trim() || `${integrationName} API key`,
           });
-          const interactionId = `key-${flow.id}`;
+          const interactionId = safeInteractionId(`key-${flow.id}`, flow.id);
           const expiresAtMs = (yield* Clock.currentTimeMillis) + AUTH_DEFAULT_EXPIRES_MS;
-          flow.activeInteractionId = interactionId;
-          yield* publish(
-            flow.ownerSessionId,
-            baseState({
+          const response = yield* awaitCredentialsResponse(
+            flow,
+            interactionId,
+            expiresAtMs,
+            integrationName,
+            {
               phase: "waiting",
               flowId: flow.id,
               expiresAt: DateTime.formatIso(DateTime.makeUnsafe(expiresAtMs)),
@@ -495,17 +683,16 @@ export const makeOpenCode2Auth = Effect.fn("makeOpenCode2Auth")(function* (optio
                 id: interactionId,
                 fields,
               },
-            }),
+            },
           );
-          const response = yield* awaitPendingResponse(flow, expiresAtMs, integrationName);
           if (response.type !== "credentials") {
             return yield* setupError("respond", "Expected credentials input.");
           }
           const key = (response.values.key ?? "").trim();
-          const answer = buildFormAnswer(method.form, response.values);
-          if (key.length === 0 && answer === undefined) {
+          if (key.length === 0) {
             return yield* setupError("respond", `Enter your ${integrationName} API key.`);
           }
+          const answer = yield* parseFormOrFail(method.form, response.values);
           yield* publish(
             flow.ownerSessionId,
             baseState({
@@ -528,12 +715,14 @@ export const makeOpenCode2Auth = Effect.fn("makeOpenCode2Auth")(function* (optio
           let answer: Form.Answer | undefined;
           const fields = credentialFieldsFromForm(method.form);
           if (fields.length > 0) {
-            const interactionId = `external-${flow.id}`;
+            const interactionId = safeInteractionId(`external-${flow.id}`, flow.id);
             const expiresAtMs = (yield* Clock.currentTimeMillis) + AUTH_DEFAULT_EXPIRES_MS;
-            flow.activeInteractionId = interactionId;
-            yield* publish(
-              flow.ownerSessionId,
-              baseState({
+            const response = yield* awaitCredentialsResponse(
+              flow,
+              interactionId,
+              expiresAtMs,
+              integrationName,
+              {
                 phase: "waiting",
                 flowId: flow.id,
                 expiresAt: DateTime.formatIso(DateTime.makeUnsafe(expiresAtMs)),
@@ -543,13 +732,14 @@ export const makeOpenCode2Auth = Effect.fn("makeOpenCode2Auth")(function* (optio
                   id: interactionId,
                   fields,
                 },
-              }),
+              },
             );
-            const response = yield* awaitPendingResponse(flow, expiresAtMs, integrationName);
             if (response.type !== "credentials") {
               return yield* setupError("respond", "Expected form values.");
             }
-            answer = buildFormAnswer(method.form, response.values);
+            answer = yield* parseFormOrFail(method.form, response.values);
+          } else {
+            answer = yield* parseFormOrFail(method.form, {});
           }
           yield* publish(
             flow.ownerSessionId,
@@ -599,11 +789,19 @@ export const makeOpenCode2Auth = Effect.fn("makeOpenCode2Auth")(function* (optio
             }),
           );
           while (true) {
-            const status = yield* client.integration.command.status({
-              integrationID,
-              attemptID,
-              ...(location ? { location } : {}),
-            });
+            const remainingMs = Math.max(0, expiresAtMs - (yield* Clock.currentTimeMillis));
+            const statusOption = yield* client.integration.command
+              .status({
+                integrationID,
+                attemptID,
+                ...(location ? { location } : {}),
+              })
+              .pipe(Effect.timeoutOption(Duration.millis(remainingMs)));
+            if (Option.isNone(statusOption)) {
+              yield* cancelRemoteAttempt(flow);
+              return yield* setupError("start", `${integrationName} sign-in expired. Try again.`);
+            }
+            const status = statusOption.value;
             if (status.data.status === "complete") {
               flow.cancelRemote = undefined;
               yield* finishSuccess(client, location);
@@ -631,11 +829,12 @@ export const makeOpenCode2Auth = Effect.fn("makeOpenCode2Auth")(function* (optio
                 }),
               );
             }
-            if ((yield* Clock.currentTimeMillis) >= expiresAtMs) {
+            const remainingAfterPollMs = expiresAtMs - (yield* Clock.currentTimeMillis);
+            if (remainingAfterPollMs <= 0) {
               yield* cancelRemoteAttempt(flow);
               return yield* setupError("start", `${integrationName} sign-in expired. Try again.`);
             }
-            yield* Effect.sleep(POLL_INTERVAL);
+            yield* Effect.sleep(Duration.millis(Math.min(POLL_INTERVAL_MS, remainingAfterPollMs)));
           }
         }
 
@@ -643,12 +842,14 @@ export const makeOpenCode2Auth = Effect.fn("makeOpenCode2Auth")(function* (optio
         let answer: Form.Answer | undefined;
         const fields = credentialFieldsFromForm(method.form);
         if (fields.length > 0) {
-          const interactionId = `oauth-form-${flow.id}`;
+          const interactionId = safeInteractionId(`oauth-form-${flow.id}`, flow.id);
           const expiresAtMs = (yield* Clock.currentTimeMillis) + AUTH_DEFAULT_EXPIRES_MS;
-          flow.activeInteractionId = interactionId;
-          yield* publish(
-            flow.ownerSessionId,
-            baseState({
+          const response = yield* awaitCredentialsResponse(
+            flow,
+            interactionId,
+            expiresAtMs,
+            integrationName,
+            {
               phase: "waiting",
               flowId: flow.id,
               expiresAt: DateTime.formatIso(DateTime.makeUnsafe(expiresAtMs)),
@@ -658,13 +859,14 @@ export const makeOpenCode2Auth = Effect.fn("makeOpenCode2Auth")(function* (optio
                 id: interactionId,
                 fields,
               },
-            }),
+            },
           );
-          const response = yield* awaitPendingResponse(flow, expiresAtMs, integrationName);
           if (response.type !== "credentials") {
             return yield* setupError("respond", "Expected form values.");
           }
-          answer = buildFormAnswer(method.form, response.values);
+          answer = yield* parseFormOrFail(method.form, response.values);
+        } else {
+          answer = yield* parseFormOrFail(method.form, {});
         }
 
         const started = yield* client.integration.oauth.connect({
@@ -690,38 +892,28 @@ export const makeOpenCode2Auth = Effect.fn("makeOpenCode2Auth")(function* (optio
         const authUrl = validHttpUrl(attempt.url);
         const instructions =
           attempt.instructions.trim() || `Complete ${integrationName} sign-in in your browser.`;
+        const interactionId = safeInteractionId(attemptID, `oauth-${flow.id}`);
 
         if (attempt.mode === "code") {
-          const codeDeferred = yield* Deferred.make<string>();
-          flow.codeDeferred = codeDeferred;
-          flow.activeInteractionId = attemptID;
           const interaction: ProviderAuthInteraction = {
             type: "credentials",
-            id: attemptID,
-            fields: [{ name: "code", label: "Authorization code", secret: false }],
+            id: interactionId,
+            fields: [{ name: "code", label: "Authorization code", secret: true }],
           };
-          yield* publish(
-            flow.ownerSessionId,
-            baseState({
+          const code = yield* awaitOAuthCodeResponse(
+            flow,
+            interactionId,
+            expiresAtMs,
+            integrationName,
+            {
               phase: "waiting",
               flowId: flow.id,
               authorizationUrl: authUrl,
               expiresAt,
               message: instructions,
               interaction,
-            }),
+            },
           );
-          const remainingMs = Math.max(0, expiresAtMs - (yield* Clock.currentTimeMillis));
-          const codeOption = yield* Deferred.await(codeDeferred).pipe(
-            Effect.timeoutOption(Duration.millis(remainingMs)),
-          );
-          flow.codeDeferred = null;
-          flow.activeInteractionId = null;
-          if (Option.isNone(codeOption)) {
-            yield* cancelRemoteAttempt(flow);
-            return yield* setupError("start", `${integrationName} sign-in expired. Try again.`);
-          }
-          const code = codeOption.value;
           yield* publish(
             flow.ownerSessionId,
             baseState({
@@ -730,14 +922,12 @@ export const makeOpenCode2Auth = Effect.fn("makeOpenCode2Auth")(function* (optio
               message: `Verifying ${integrationName} sign-in…`,
             }),
           );
-          yield* client.integration.oauth
-            .complete({
-              integrationID,
-              attemptID,
-              code,
-              ...(location ? { location } : {}),
-            })
-            .pipe(Effect.onError(() => cancelRemoteAttempt(flow)));
+          yield* client.integration.oauth.complete({
+            integrationID,
+            attemptID,
+            code,
+            ...(location ? { location } : {}),
+          });
           flow.cancelRemote = undefined;
           yield* finishSuccess(client, location);
           return;
@@ -749,19 +939,18 @@ export const makeOpenCode2Auth = Effect.fn("makeOpenCode2Auth")(function* (optio
           authUrl && userCode
             ? {
                 type: "deviceCode",
-                id: attemptID,
+                id: interactionId,
                 url: authUrl,
                 userCode,
               }
             : authUrl
               ? {
                   type: "browser",
-                  id: attemptID,
+                  id: interactionId,
                   url: authUrl,
                   requiresConsent: false,
                 }
               : null;
-        flow.activeInteractionId = attemptID;
         yield* publish(
           flow.ownerSessionId,
           baseState({
@@ -775,11 +964,19 @@ export const makeOpenCode2Auth = Effect.fn("makeOpenCode2Auth")(function* (optio
         );
 
         while (true) {
-          const status = yield* client.integration.oauth.status({
-            integrationID,
-            attemptID,
-            ...(location ? { location } : {}),
-          });
+          const remainingMs = Math.max(0, expiresAtMs - (yield* Clock.currentTimeMillis));
+          const statusOption = yield* client.integration.oauth
+            .status({
+              integrationID,
+              attemptID,
+              ...(location ? { location } : {}),
+            })
+            .pipe(Effect.timeoutOption(Duration.millis(remainingMs)));
+          if (Option.isNone(statusOption)) {
+            yield* cancelRemoteAttempt(flow);
+            return yield* setupError("start", `${integrationName} sign-in expired. Try again.`);
+          }
+          const status = statusOption.value;
           if (status.data.status === "complete") {
             flow.cancelRemote = undefined;
             yield* finishSuccess(client, location);
@@ -796,11 +993,12 @@ export const makeOpenCode2Auth = Effect.fn("makeOpenCode2Auth")(function* (optio
             flow.cancelRemote = undefined;
             return yield* setupError("start", `${integrationName} sign-in expired. Try again.`);
           }
-          if ((yield* Clock.currentTimeMillis) >= expiresAtMs) {
+          const remainingAfterPollMs = expiresAtMs - (yield* Clock.currentTimeMillis);
+          if (remainingAfterPollMs <= 0) {
             yield* cancelRemoteAttempt(flow);
             return yield* setupError("start", `${integrationName} sign-in expired. Try again.`);
           }
-          yield* Effect.sleep(POLL_INTERVAL);
+          yield* Effect.sleep(Duration.millis(Math.min(POLL_INTERVAL_MS, remainingAfterPollMs)));
         }
       }),
     );
@@ -813,21 +1011,28 @@ export const makeOpenCode2Auth = Effect.fn("makeOpenCode2Auth")(function* (optio
     }
   });
 
-  const cancelActiveFlow = Effect.fn("OpenCode2Auth.cancelActiveFlow")(function* () {
-    const flow = activeFlow;
-    if (!flow) return;
-    activeFlow = undefined;
-    yield* stopFlow(flow);
-  });
-
-  yield* Effect.addFinalizer(() => cancelActiveFlow());
+  yield* Effect.addFinalizer(() =>
+    Effect.gen(function* () {
+      const flow = yield* gate.withPermit(
+        Effect.sync(() => {
+          operation = "closed";
+          const current = activeFlow;
+          activeFlow = undefined;
+          return current;
+        }),
+      );
+      if (flow) {
+        yield* stopFlow(flow);
+      }
+    }),
+  );
 
   const controller: ProviderAuthController = {
     credentialBinding: options.credentialBinding,
-    isChangingCredentials: Effect.sync(() => activeFlow !== undefined || loggingOut),
+    isChangingCredentials: Effect.sync(() => operation === "auth" || operation === "stopping"),
     invalidate: gate.withPermit(
       Effect.gen(function* () {
-        if (activeFlow !== undefined || loggingOut) return;
+        if (operation !== "idle") return;
         yield* stopOwnedSessions;
         yield* publish(
           null,
@@ -844,7 +1049,7 @@ export const makeOpenCode2Auth = Effect.fn("makeOpenCode2Auth")(function* (optio
           const parent = yield* Scope.Scope;
           const child = yield* gate.withPermit(
             Effect.gen(function* () {
-              if (activeFlow !== undefined || loggingOut) {
+              if (operation !== "idle") {
                 return yield* setupError(
                   "session",
                   "Provider sign-in is changing. Try again after it finishes.",
@@ -882,267 +1087,430 @@ export const makeOpenCode2Auth = Effect.fn("makeOpenCode2Auth")(function* (optio
     ) {
       return yield* gate.withPermit(
         Effect.gen(function* () {
-          if (loggingOut) {
+          if (operation === "auth" && activeFlow?.ownerSessionId === ownerSessionId) {
+            return visibleSnapshot(yield* SubscriptionRef.get(snapshot), ownerSessionId);
+          }
+          if (operation !== "idle") {
             return yield* setupError(
               "start",
-              "Sign-out is in progress. Try again after it finishes.",
+              operation === "stopping"
+                ? "Sign-out or cancellation is in progress. Try again after it finishes."
+                : "Sign-in is already in progress in another client.",
             );
           }
+          if (!options.isEnabled()) {
+            return yield* setupError("start", "Enable OpenCode before signing in.");
+          }
 
-          const methods =
+          const cachedSelected =
             hasDiscovered && discoveredMethods.length > 0
-              ? discoveredMethods
-              : yield* options.server
-                  .withConnection((connection) =>
-                    discoverMethodsFromClient(connection.client, locationOf(connection)),
-                  )
-                  .pipe(
-                    Effect.timeout(DISCOVERY_TIMEOUT),
-                    Effect.mapError((cause) =>
-                      setupError(
-                        "start",
-                        "Could not connect to OpenCode to load sign-in methods. Make sure OpenCode 2 is installed and running.",
-                        cause,
-                      ),
-                    ),
-                  );
+              ? ((requestedMethodId
+                  ? discoveredMethods.find((entry) => entry.methodId === requestedMethodId)
+                  : discoveredMethods[0]) ?? null)
+              : null;
 
-          const selected =
-            (requestedMethodId
-              ? methods.find((entry) => entry.methodId === requestedMethodId)
-              : methods[0]) ?? null;
-
-          if (selected === null) {
-            return yield* setupError(
-              "start",
-              requestedMethodId
-                ? "That OpenCode sign-in method is no longer available. Refresh and try again."
-                : "No OpenCode sign-in methods were reported by the server.",
+          const flowId = yield* random
+            .uuidV4()
+            .pipe(
+              Effect.mapError(() => setupError("start", "Could not start sign-in. Try again.")),
             );
-          }
-
-          const flowId = yield* random.uuidV4();
-          const pendingResponse = yield* Deferred.make<ProviderAuthRespondInput["response"]>();
-
-          yield* cancelActiveFlow();
-
           const flow: ActiveFlow = {
             id: flowId,
             ownerSessionId,
-            method: selected,
-            pendingResponse,
-            codeDeferred: null,
+            selectedMethodName: cachedSelected?.descriptor.name ?? null,
+            awaiting: null,
             activeInteractionId: null,
+            interactionExpiresAtMs: null,
             fiber: undefined,
             cancelRemote: undefined,
+            completed: false,
           };
           activeFlow = flow;
+          operation = "auth";
 
           const startingState = baseState({
             phase: "starting",
             flowId,
-            message: `Starting ${selected.descriptor.name}…`,
+            message: cachedSelected
+              ? `Starting ${cachedSelected.descriptor.name}…`
+              : "Starting OpenCode sign-in…",
           });
           yield* publish(ownerSessionId, startingState);
 
-          const work = stopSessions.pipe(
-            Effect.ensuring(stopOwnedSessions),
-            Effect.andThen(runFlow(flow)),
+          const work = Effect.gen(function* () {
+            yield* options.ensureV2Ready("start");
+            const methods =
+              hasDiscovered && discoveredMethods.length > 0
+                ? discoveredMethods
+                : yield* options.server
+                    .withConnection((connection) =>
+                      discoverMethodsFromClient(connection.client, locationOf(connection)),
+                    )
+                    .pipe(
+                      Effect.timeout(DISCOVERY_TIMEOUT),
+                      Effect.mapError((cause) =>
+                        setupError(
+                          "start",
+                          "Could not connect to OpenCode to load sign-in methods. Make sure OpenCode 2 is installed and running.",
+                          cause,
+                        ),
+                      ),
+                    );
+            const selected =
+              (requestedMethodId
+                ? methods.find((entry) => entry.methodId === requestedMethodId)
+                : methods[0]) ?? null;
+            if (selected === null) {
+              return yield* setupError(
+                "start",
+                requestedMethodId
+                  ? "That OpenCode sign-in method is no longer available. Refresh and try again."
+                  : "No OpenCode sign-in methods were reported by the server.",
+              );
+            }
+            flow.selectedMethodName = selected.descriptor.name;
+            yield* stopSessions.pipe(Effect.ensuring(stopOwnedSessions));
+            yield* runFlow(flow, selected);
+          }).pipe(
             Effect.onExit((exit) =>
               Exit.isFailure(exit)
                 ? Effect.gen(function* () {
-                    if (activeFlow !== flow) return;
-                    activeFlow = undefined;
+                    const shouldFinish = yield* gate.withPermit(
+                      Effect.sync(() => {
+                        if (activeFlow !== flow) return false;
+                        operation = "stopping";
+                        return true;
+                      }),
+                    );
+                    if (!shouldFinish) return;
+                    // Cancel any remote attempt before releasing credential ownership.
+                    yield* cancelRemoteAttempt(flow);
                     const cancelled = Cause.hasInterruptsOnly(exit.cause);
                     const error = Cause.findErrorOption(exit.cause);
                     const detail = cancelled
                       ? "Sign-in cancelled."
                       : Option.isSome(error) && isSetupError(error.value)
                         ? error.value.detail
-                        : Option.isSome(error) && error.value instanceof Error
-                          ? error.value.message
-                          : `Could not complete ${selected.descriptor.name}. Try again.`;
-                    yield* publish(
-                      ownerSessionId,
-                      baseState({
-                        phase: cancelled ? "cancelled" : "failed",
-                        flowId,
-                        message: detail,
+                        : flow.selectedMethodName
+                          ? `Could not complete ${flow.selectedMethodName}. Try again.`
+                          : "Could not complete OpenCode sign-in. Try again.";
+                    yield* gate.withPermit(
+                      Effect.gen(function* () {
+                        if (activeFlow !== flow) return;
+                        activeFlow = undefined;
+                        operation = "idle";
+                        yield* publish(
+                          ownerSessionId,
+                          baseState({
+                            phase: cancelled ? "cancelled" : "failed",
+                            flowId,
+                            message: detail,
+                          }),
+                        );
                       }),
                     );
                   })
-                : Effect.sync(() => {
-                    if (activeFlow === flow) activeFlow = undefined;
-                  }),
+                : gate.withPermit(
+                    Effect.sync(() => {
+                      if (!flow.completed && activeFlow === flow) {
+                        activeFlow = undefined;
+                        operation = "idle";
+                      }
+                    }),
+                  ),
             ),
             Effect.ignoreCause,
           );
           flow.fiber = yield* Effect.forkIn(Effect.interruptible(work), scope);
           return startingState;
-        }),
+        }).pipe(Effect.uninterruptible),
       );
     }),
 
     respond: Effect.fn("OpenCode2Auth.respond")(function* (ownerSessionId, input) {
-      const flow = activeFlow;
-      if (!flow || flow.id !== input.flowId || flow.ownerSessionId !== ownerSessionId) {
-        return yield* setupError("respond", "This sign-in flow is no longer active.");
-      }
-      if (flow.activeInteractionId !== null && input.interactionId !== flow.activeInteractionId) {
-        return yield* setupError("respond", "This sign-in step is no longer active.");
-      }
-      if (flow.codeDeferred !== null && input.response.type === "credentials") {
-        const code = (input.response.values.code ?? "").trim();
-        if (!code) {
-          return yield* setupError("respond", "Enter the authorization code to continue.");
-        }
-        yield* Deferred.succeed(flow.codeDeferred, code);
-      } else {
-        yield* Deferred.succeed(flow.pendingResponse, input.response);
-      }
-      return visibleSnapshot(yield* SubscriptionRef.get(snapshot), ownerSessionId);
-    }),
-
-    complete: Effect.fn("OpenCode2Auth.complete")(function* (ownerSessionId, input) {
-      const flow = activeFlow;
-      if (!flow || flow.id !== input.flowId || flow.ownerSessionId !== ownerSessionId) {
-        return yield* setupError("complete", "This sign-in flow is no longer active.");
-      }
-      if (flow.codeDeferred === null) {
-        return yield* setupError(
-          "complete",
-          "This sign-in completes automatically in your browser.",
-        );
-      }
-      const parsed = URL.parse(input.callbackUrl.trim());
-      const code = parsed?.searchParams.get("code")?.trim() || input.callbackUrl.trim();
-      yield* Deferred.succeed(flow.codeDeferred, code);
-      return visibleSnapshot(yield* SubscriptionRef.get(snapshot), ownerSessionId);
-    }),
-
-    cancel: Effect.fn("OpenCode2Auth.cancel")(function* (ownerSessionId, flowId) {
       return yield* gate.withPermit(
         Effect.gen(function* () {
           const flow = activeFlow;
-          if (!flow || flow.id !== flowId || flow.ownerSessionId !== ownerSessionId) {
+          if (!flow || flow.id !== input.flowId || flow.ownerSessionId !== ownerSessionId) {
+            return yield* setupError("respond", "This sign-in flow is no longer active.");
+          }
+          if (
+            flow.interactionExpiresAtMs !== null &&
+            (yield* Clock.currentTimeMillis) >= flow.interactionExpiresAtMs
+          ) {
+            return yield* setupError("respond", "This sign-in step has expired. Try again.");
+          }
+          if (
+            flow.activeInteractionId === null ||
+            input.interactionId !== flow.activeInteractionId ||
+            flow.awaiting === null
+          ) {
+            return yield* setupError("respond", "This sign-in step is no longer active.");
+          }
+          if (input.response.type !== "credentials") {
+            return yield* setupError("respond", "Expected credentials input.");
+          }
+          if (flow.awaiting.kind === "code") {
+            const code = extractOAuthCode(input.response.values.code ?? "");
+            if (!code) {
+              return yield* setupError("respond", "Enter the authorization code to continue.");
+            }
+            const accepted = yield* Deferred.succeed(flow.awaiting.deferred, code);
+            if (!accepted) {
+              return yield* setupError("respond", "This sign-in step was already submitted.");
+            }
+          } else {
+            const accepted = yield* Deferred.succeed(flow.awaiting.deferred, input.response);
+            if (!accepted) {
+              return yield* setupError("respond", "This sign-in step was already submitted.");
+            }
+          }
+          flow.awaiting = null;
+          flow.activeInteractionId = null;
+          flow.interactionExpiresAtMs = null;
+          return visibleSnapshot(yield* SubscriptionRef.get(snapshot), ownerSessionId);
+        }),
+      );
+    }),
+
+    complete: Effect.fn("OpenCode2Auth.complete")(function* (ownerSessionId, input) {
+      return yield* gate.withPermit(
+        Effect.gen(function* () {
+          const flow = activeFlow;
+          if (!flow || flow.id !== input.flowId || flow.ownerSessionId !== ownerSessionId) {
+            return yield* setupError("complete", "This sign-in flow is no longer active.");
+          }
+          if (
+            flow.interactionExpiresAtMs !== null &&
+            (yield* Clock.currentTimeMillis) >= flow.interactionExpiresAtMs
+          ) {
+            return yield* setupError("complete", "This sign-in step has expired. Try again.");
+          }
+          if (flow.awaiting?.kind !== "code") {
+            return yield* setupError(
+              "complete",
+              "This sign-in completes automatically in your browser.",
+            );
+          }
+          const code = extractOAuthCode(input.callbackUrl);
+          if (!code) {
+            return yield* setupError("complete", "Enter the authorization code to continue.");
+          }
+          const accepted = yield* Deferred.succeed(flow.awaiting.deferred, code);
+          if (!accepted) {
+            return yield* setupError("complete", "This sign-in step was already submitted.");
+          }
+          flow.awaiting = null;
+          flow.activeInteractionId = null;
+          flow.interactionExpiresAtMs = null;
+          return visibleSnapshot(yield* SubscriptionRef.get(snapshot), ownerSessionId);
+        }),
+      );
+    }),
+
+    cancel: Effect.fn("OpenCode2Auth.cancel")(function* (ownerSessionId, flowId) {
+      return yield* Effect.uninterruptibleMask((restore) =>
+        Effect.gen(function* () {
+          const flow = yield* gate.withPermit(
+            Effect.sync(() => {
+              const current = activeFlow;
+              if (!current || current.id !== flowId || current.ownerSessionId !== ownerSessionId) {
+                return null;
+              }
+              activeFlow = undefined;
+              operation = "stopping";
+              return current;
+            }),
+          );
+          if (flow === null) {
             return visibleSnapshot(yield* SubscriptionRef.get(snapshot), ownerSessionId);
           }
-          yield* cancelActiveFlow();
-          const cancelledState = baseState({
-            phase: "cancelled",
-            flowId,
-            message: "Sign-in cancelled.",
-          });
-          yield* publish(ownerSessionId, cancelledState);
-          return cancelledState;
+          return yield* restore(stopFlow(flow)).pipe(
+            Effect.ensuring(
+              gate.withPermit(
+                Effect.gen(function* () {
+                  if (operation === "stopping") operation = "idle";
+                  yield* publish(
+                    ownerSessionId,
+                    baseState({
+                      phase: "cancelled",
+                      flowId,
+                      message: "Sign-in cancelled.",
+                    }),
+                  );
+                }),
+              ),
+            ),
+            Effect.andThen(
+              SubscriptionRef.get(snapshot).pipe(
+                Effect.map((current) => visibleSnapshot(current, ownerSessionId)),
+              ),
+            ),
+          );
         }),
       );
     }),
 
     logout: Effect.fn("OpenCode2Auth.logout")(function* (stopSessions) {
-      const flow = yield* gate.withPermit(
+      return yield* Effect.uninterruptibleMask((restore) =>
         Effect.gen(function* () {
-          if (loggingOut) {
-            return yield* setupError("logout", "Sign-out is already in progress.");
-          }
-          loggingOut = true;
-          const current = activeFlow;
-          activeFlow = undefined;
-          return current;
-        }),
-      );
-      return yield* Effect.gen(function* () {
-        const result = yield* Effect.gen(function* () {
-          if (flow) {
-            yield* stopFlow(flow);
-          }
-          yield* stopSessions.pipe(Effect.ensuring(stopOwnedSessions));
-          return yield* options.server
-            .withConnection((connection) =>
+          const flow = yield* gate.withPermit(
+            Effect.gen(function* () {
+              if (operation === "stopping") {
+                return yield* setupError("logout", "Sign-out is already in progress.");
+              }
+              if (operation === "closed") {
+                return yield* setupError("logout", "This provider is no longer available.");
+              }
+              operation = "stopping";
+              const current = activeFlow;
+              activeFlow = undefined;
+              return current;
+            }),
+          );
+
+          const result = yield* restore(
+            Effect.gen(function* () {
+              if (flow) {
+                yield* stopFlow(flow);
+              }
+              yield* options.ensureV2Ready("logout");
+              yield* stopSessions.pipe(Effect.ensuring(stopOwnedSessions));
+              const connected = yield* Deferred.make<void>();
+              const runLogout = options.server.withConnection((connection) =>
+                Deferred.succeed(connected, undefined).pipe(
+                  Effect.andThen(
+                    Effect.gen(function* () {
+                      const credentials = yield* connection.client.credential
+                        .list()
+                        .pipe(Effect.timeout(DISCOVERY_TIMEOUT));
+                      let removedCount = 0;
+                      const failures: Array<unknown> = [];
+                      for (const entry of credentials) {
+                        const outcome = yield* Effect.exit(
+                          connection.client.credential
+                            .remove({ credentialID: entry.id })
+                            .pipe(Effect.timeout(DISCOVERY_TIMEOUT)),
+                        );
+                        if (Exit.isSuccess(outcome)) {
+                          removedCount += 1;
+                        } else {
+                          if (Cause.hasInterrupts(outcome.cause)) {
+                            return yield* Effect.failCause(outcome.cause);
+                          }
+                          failures.push(Cause.squash(outcome.cause));
+                        }
+                      }
+                      yield* discoverMethodsFromClient(
+                        connection.client,
+                        locationOf(connection),
+                      ).pipe(Effect.timeout(DISCOVERY_TIMEOUT), Effect.ignore);
+                      return { total: credentials.length, removedCount, failures };
+                    }),
+                  ),
+                ),
+              );
+              return yield* Effect.raceFirst(
+                runLogout,
+                Deferred.await(connected).pipe(
+                  Effect.timeoutOption(DISCOVERY_TIMEOUT),
+                  Effect.flatMap((entered) =>
+                    Option.isSome(entered)
+                      ? Effect.never
+                      : Effect.fail(
+                          setupError(
+                            "logout",
+                            "Timed out connecting to OpenCode to remove credentials.",
+                          ),
+                        ),
+                  ),
+                ),
+              ).pipe(
+                Effect.mapError((cause) =>
+                  isSetupError(cause)
+                    ? cause
+                    : setupError("logout", "Could not remove OpenCode credentials.", cause),
+                ),
+              );
+            }),
+          ).pipe(Effect.exit);
+
+          if (Exit.isFailure(result)) {
+            const cancelled = Cause.hasInterruptsOnly(result.cause);
+            const error = Cause.findErrorOption(result.cause);
+            const detail = cancelled
+              ? "Sign-out cancelled."
+              : Option.isSome(error) && isSetupError(error.value)
+                ? error.value.detail
+                : "Could not remove OpenCode credentials.";
+            yield* gate.withPermit(
               Effect.gen(function* () {
-                const credentials = yield* connection.client.credential.list();
-                let removedCount = 0;
-                const failures: Array<unknown> = [];
-                for (const entry of credentials) {
-                  const outcome = yield* Effect.exit(
-                    connection.client.credential.remove({ credentialID: entry.id }),
-                  );
-                  if (Exit.isSuccess(outcome)) {
-                    removedCount += 1;
-                  } else {
-                    if (Cause.hasInterrupts(outcome.cause)) {
-                      return yield* Effect.failCause(outcome.cause);
-                    }
-                    failures.push(Cause.squash(outcome.cause));
-                  }
-                }
-                yield* discoverMethodsFromClient(connection.client, locationOf(connection)).pipe(
-                  Effect.ignore,
+                if (operation === "stopping") operation = "idle";
+                yield* publish(
+                  null,
+                  baseState({
+                    phase: cancelled ? "cancelled" : "failed",
+                    message: detail,
+                  }),
                 );
-                return { total: credentials.length, removedCount, failures };
               }),
-            )
-            .pipe(
-              Effect.mapError((cause) =>
-                setupError("logout", "Could not remove OpenCode credentials.", cause),
-              ),
             );
-        }).pipe(Effect.exit);
+            yield* Effect.forkIn(options.onAuthChanged.pipe(Effect.ignore), scope);
+            return yield* Effect.failCause(result.cause);
+          }
 
-        if (Exit.isFailure(result)) {
-          const error = Cause.findErrorOption(result.cause);
-          const detail =
-            Option.isSome(error) && isSetupError(error.value)
-              ? error.value.detail
-              : "Could not remove OpenCode credentials.";
-          yield* publish(
-            null,
-            baseState({
-              phase: "failed",
-              message: detail,
+          const { total, removedCount, failures } = result.value;
+          if (failures.length > 0) {
+            const detail =
+              removedCount > 0
+                ? `Removed ${removedCount} of ${total} OpenCode credentials, but ${failures.length} could not be removed. Try signing out again.`
+                : "Could not remove OpenCode credentials. Try signing out again.";
+            yield* gate.withPermit(
+              Effect.gen(function* () {
+                if (operation === "stopping") operation = "idle";
+                yield* publish(
+                  null,
+                  baseState({
+                    phase: "failed",
+                    message: detail,
+                  }),
+                );
+              }),
+            );
+            yield* Effect.forkIn(options.onAuthChanged.pipe(Effect.ignore), scope);
+            return yield* setupError("logout", detail, failures[0]);
+          }
+
+          const next = baseState({
+            phase: "idle",
+            message: null,
+          });
+          yield* gate.withPermit(
+            Effect.gen(function* () {
+              if (operation === "stopping") operation = "idle";
+              yield* publish(null, next);
             }),
           );
-          yield* options.onAuthChanged.pipe(Effect.ignore);
-          return yield* Effect.failCause(result.cause);
-        }
-
-        const { total, removedCount, failures } = result.value;
-        if (failures.length > 0) {
-          const detail =
-            removedCount > 0
-              ? `Removed ${removedCount} of ${total} OpenCode credentials, but ${failures.length} could not be removed. Try signing out again.`
-              : "Could not remove OpenCode credentials. Try signing out again.";
-          yield* publish(
-            null,
-            baseState({
-              phase: "failed",
-              message: detail,
-            }),
-          );
-          yield* options.onAuthChanged.pipe(Effect.ignore);
-          return yield* setupError("logout", detail, failures[0]);
-        }
-
-        const next = baseState({
-          phase: "idle",
-          message: null,
-        });
-        yield* publish(null, next);
-        yield* options.onAuthChanged.pipe(Effect.ignore);
-        return next;
-      }).pipe(
-        Effect.ensuring(
-          Effect.sync(() => {
-            loggingOut = false;
-          }),
+          yield* Effect.forkIn(options.onAuthChanged.pipe(Effect.ignore), scope);
+          return next;
+        }).pipe(
+          Effect.onExit((exit) =>
+            Exit.isFailure(exit) && Cause.hasInterrupts(exit.cause)
+              ? gate.withPermit(
+                  Effect.sync(() => {
+                    if (operation === "stopping") operation = "idle";
+                  }),
+                )
+              : Effect.void,
+          ),
         ),
       );
-    }, Effect.uninterruptible),
+    }),
 
     subscribe: (ownerSessionId) =>
       Stream.unwrap(
         Effect.gen(function* () {
-          if (!hasDiscovered) {
+          if (!hasDiscovered && (yield* options.isV2Ready)) {
             yield* Effect.forkIn(refreshMethods, scope);
           }
           return SubscriptionRef.changes(snapshot).pipe(

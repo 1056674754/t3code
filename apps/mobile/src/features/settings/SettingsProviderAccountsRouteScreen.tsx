@@ -357,7 +357,9 @@ function ProviderAccount({
                     : gt`Not installed`
                   : usesCredentials
                     ? gt`Connect to load models`
-                    : gt`Not signed in`;
+                    : primaryMethod && methods.length > 1
+                      ? gt`Not signed in · ${{ method: primaryMethod.name }}`
+                      : gt`Not signed in`;
 
   const methodActions: MenuAction[] = methods.map((method) => ({
     id: `method:${method.id}`,
@@ -437,14 +439,14 @@ function ProviderAccount({
 
   function onMenuAction(id: string) {
     if (id === "signOut") signOut();
-    // iOS keeps a disabled submenu's children selectable, so sign-in guards here too.
-    else if (signInDisabled) return;
     else if (id.startsWith("remove:")) {
-      if (active || !canRemoveMethod) return;
+      if (disabled || active || !canRemoveMethod) return;
       const methodId = id.slice("remove:".length);
       if (!removableMethods.some((method) => method.id === methodId)) return;
       void run(() => removeMethod({ environmentId, input: { instanceId, methodId } }));
-    } else if (id.startsWith("method:")) startSignIn(id.slice("method:".length));
+      // iOS keeps a disabled submenu's children selectable, so sign-in guards here too.
+    } else if (signInDisabled) return;
+    else if (id.startsWith("method:")) startSignIn(id.slice("method:".length));
     else if (id === "change") startSignIn(primaryMethod?.id);
   }
 
@@ -480,7 +482,11 @@ function ProviderAccount({
       : []),
   ];
 
-  const showOtherMethods = canSignIn && otherMethods.length > 0 && !signInDisabled;
+  const showOtherMethods =
+    canSignIn &&
+    (!signedIn || provider.driver === "opencode") &&
+    otherMethods.length > 0 &&
+    !signInDisabled;
   const visibleOtherMethods = otherMethods.slice(0, INITIAL_OTHER_METHODS_VISIBLE);
   const codeCopied = copiedCodeId !== null && copiedCodeId === draftId;
 
@@ -550,27 +556,49 @@ function ProviderAccount({
       <ControlPill icon="ellipsis" accessibilityLabel={gt`${{ provider: name }} account options`} />
     </Menu>
   ) : canSignIn && !signedIn ? (
-    <ControlPill
-      variant="primary"
-      label={
-        usesCredentials
-          ? gt`Connect`
-          : primaryMethod && methods.length > 1
-            ? primaryMethod.name
-            : gt`Sign in`
-      }
-      accessibilityLabel={
-        usesCredentials
-          ? gt`Connect to ${{ provider: name }}`
-          : primaryMethod && methods.length > 1
-            ? /^sign in\b/i.test(primaryMethod.name)
-              ? primaryMethod.name
-              : gt`Sign in with ${{ method: primaryMethod.name }}`
-            : gt`Sign in to ${{ provider: name }}`
-      }
-      disabled={signInDisabled}
-      onPress={() => startSignIn(primaryMethod?.id)}
-    />
+    <View className="flex-row items-center gap-2">
+      <ControlPill
+        variant="primary"
+        label={usesCredentials ? gt`Connect` : gt`Sign in`}
+        accessibilityLabel={
+          usesCredentials
+            ? gt`Connect to ${{ provider: name }}`
+            : primaryMethod && methods.length > 1
+              ? /^sign in\b/i.test(primaryMethod.name)
+                ? primaryMethod.name
+                : gt`Sign in with ${{ method: primaryMethod.name }}`
+              : gt`Sign in to ${{ provider: name }}`
+        }
+        disabled={signInDisabled}
+        onPress={() => startSignIn(primaryMethod?.id)}
+      />
+      {removeActions.length > 0 ? (
+        <Menu
+          accessible
+          accessibilityRole="button"
+          accessibilityLabel={gt`${{ provider: name }} account options`}
+          title={name}
+          actions={removeActions}
+          onPressAction={({ nativeEvent }) => onMenuAction(nativeEvent.event)}
+        >
+          <ControlPill
+            icon="ellipsis"
+            accessibilityLabel={gt`${{ provider: name }} account options`}
+          />
+        </Menu>
+      ) : null}
+    </View>
+  ) : !signedIn && !active && removeActions.length > 0 ? (
+    <Menu
+      accessible
+      accessibilityRole="button"
+      accessibilityLabel={gt`${{ provider: name }} account options`}
+      title={name}
+      actions={removeActions}
+      onPressAction={({ nativeEvent }) => onMenuAction(nativeEvent.event)}
+    >
+      <ControlPill icon="ellipsis" accessibilityLabel={gt`${{ provider: name }} account options`} />
+    </Menu>
   ) : null;
 
   return (
