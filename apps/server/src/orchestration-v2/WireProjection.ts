@@ -24,6 +24,7 @@ import {
   commandIndicatesFailure,
   compactDynamicToolOutput,
   omitToolOutputImageData,
+  previewRecordingIdFromToolItem,
   toolOutputImageBlocks,
   toolOutputImages,
 } from "@t3tools/shared/toolOutput";
@@ -416,7 +417,8 @@ function measureAndCollectLargeStrings(
   largeStrings: Array<number>,
   depth: number,
 ): number {
-  if (depth > MAX_TOOL_OUTPUT_WALK_DEPTH || value === null || value === undefined) return 4;
+  if (value === null || value === undefined) return 4;
+  if (depth > MAX_TOOL_OUTPUT_WALK_DEPTH) return MAX_PERSISTED_TOOL_OUTPUT_BYTES + 1;
   if (typeof value === "string") {
     const bytes = Buffer.byteLength(value, "utf8");
     if (bytes > 512) largeStrings.push(bytes);
@@ -482,7 +484,20 @@ function capStringsInToolOutput(
   return next ?? record;
 }
 
-function boundDynamicToolResultForStorage(output: unknown): unknown {
+function preservedToolOutputMetadata(
+  output: unknown,
+  toolName: string | null | undefined,
+): Record<string, unknown> | undefined {
+  const compact = compactDynamicToolOutput(output, toolName);
+  const recordingId =
+    compact?.isError === true ? undefined : previewRecordingIdFromToolItem({ toolName, output });
+  if (recordingId !== undefined) {
+    return { ...compact, id: recordingId };
+  }
+  return compact === undefined ? undefined : { ...compact };
+}
+
+function boundDynamicToolResultForStorage(output: unknown, toolName?: string | null): unknown {
   if (output === undefined || output === null) return output;
   if (typeof output === "string") {
     return truncateToolOutputText(output, MAX_PERSISTED_TOOL_OUTPUT_BYTES);
@@ -495,6 +510,7 @@ function boundDynamicToolResultForStorage(output: unknown): unknown {
     if (app !== undefined) {
       const boundedResult = boundDynamicToolResultForStorage(
         (output as Record<string, unknown>).result,
+        toolName,
       );
       return boundedResult === (output as Record<string, unknown>).result
         ? output
@@ -519,21 +535,50 @@ function boundDynamicToolResultForStorage(output: unknown): unknown {
     return stringCapped;
   }
 
-  // Fallback when an array/object has thousands of tiny entries with no single large string.
-  let serialized: string;
+  // Fallback when an object has many tiny entries or exceeds the walk depth limit.
+  let serialized: string | undefined;
   try {
     serialized =
       JSON.stringify(
         servedImages.size === 0 ? stringCapped : omitToolOutputImageData(stringCapped),
       ) ?? String(stringCapped);
   } catch {
-    return "Unserializable tool output";
+    serialized = undefined;
   }
-  const boundedText = truncateToolOutputText(serialized, MAX_PERSISTED_TOOL_OUTPUT_BYTES);
-  if (servedImages.size === 0) {
-    return boundedText;
+  if (
+    serialized !== undefined &&
+    serialized.length <= MAX_PERSISTED_TOOL_OUTPUT_BYTES &&
+    Buffer.byteLength(serialized, "utf8") <= MAX_PERSISTED_TOOL_OUTPUT_BYTES
+  ) {
+    return stringCapped;
   }
-  return [{ type: "text", text: boundedText }, ...servedImages];
+
+  const metadata = preservedToolOutputMetadata(output, toolName);
+  if (metadata === undefined) {
+    const boundedText =
+      serialized === undefined
+        ? "Unserializable tool output"
+        : truncateToolOutputText(serialized, MAX_PERSISTED_TOOL_OUTPUT_BYTES);
+    return servedImages.size === 0
+      ? boundedText
+      : [{ type: "text", text: boundedText }, ...servedImages];
+  }
+
+  const { isError, ...rest } = metadata;
+  const hasStructuredContent = Object.keys(rest).length > 0;
+  const metadataOverhead = hasStructuredContent
+    ? measureAndCollectLargeStrings(rest, new Set(), [], 1)
+    : 0;
+  const textBudget = Math.max(1_024, MAX_PERSISTED_TOOL_OUTPUT_BYTES - metadataOverhead - 96);
+  const boundedText =
+    serialized === undefined
+      ? "Unserializable tool output"
+      : truncateToolOutputText(serialized, textBudget);
+  return {
+    ...(isError === true ? { isError: true as const } : {}),
+    ...(hasStructuredContent ? { structuredContent: rest } : {}),
+    content: [{ type: "text", text: boundedText }, ...servedImages],
+  };
 }
 
 /** Cap persisted command and dynamic tool outputs at 50 KiB in SQLite while preserving head + tail. */
@@ -545,7 +590,7 @@ export function boundToolOutputForStorage(item: OrchestrationV2TurnItem): Orches
   }
   if (item.type === "dynamic_tool") {
     if (item.output === undefined || item.output === null) return item;
-    const output = boundDynamicToolResultForStorage(item.output);
+    const output = boundDynamicToolResultForStorage(item.output, item.toolName);
     return output === item.output ? item : { ...item, output };
   }
   return item;

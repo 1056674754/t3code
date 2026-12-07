@@ -26,6 +26,7 @@ import * as Schema from "effect/Schema";
 import { restoreSubagentBodies } from "@t3tools/shared/orchestrationV2DedupedBodies";
 import { coalesceLiveUpdatedEvents } from "./ThreadLiveEventCoalescer.ts";
 import {
+  boundToolOutputForStorage,
   compactHistoryPageForWire,
   compactThreadStreamItemForWire,
   makeLiveBodyDeduper,
@@ -336,6 +337,63 @@ describe("orchestration V2 wire projection", () => {
     expect(JSON.stringify(projected)).not.toContain("PRIVATE_BODY");
     expect(event.payload.output).toBe(output);
     expect(projectDomainEventForWire(projected)).toEqual(projected);
+  });
+
+  it("preserves tool failure and compact metadata when oversized dynamic output falls back to bounded text", () => {
+    const rows = Array.from({ length: 10_000 }, (_, index) => ({ i: index, ok: false }));
+    const failedItem: OrchestrationV2TurnItem = {
+      ...base,
+      output: { isError: true, rows },
+    };
+    const storedFailed = boundToolOutputForStorage(failedItem);
+    expect(storedFailed).not.toBe(failedItem);
+    expect(boundToolOutputForStorage(storedFailed)).toBe(storedFailed);
+    expect(projectTurnItemForWire(storedFailed)).toMatchObject({
+      output: { isError: true },
+      outputOmitted: true,
+    });
+
+    const structuredItem: OrchestrationV2TurnItem = {
+      ...base,
+      output: { isError: true, threadId: "child-thread", rows },
+    };
+    const storedStructured = boundToolOutputForStorage(structuredItem);
+    expect(boundToolOutputForStorage(storedStructured)).toBe(storedStructured);
+    expect(projectTurnItemForWire(storedStructured)).toMatchObject({
+      output: { isError: true, threadId: "child-thread" },
+      outputOmitted: true,
+    });
+  });
+
+  it("bounds large dynamic tool strings nested deeper than the walk depth limit", () => {
+    const nest = (leaf: unknown, depth: number): unknown => {
+      let current = leaf;
+      for (let level = 0; level < depth; level += 1) {
+        current = { nested: current };
+      }
+      return current;
+    };
+
+    const deepLarge: OrchestrationV2TurnItem = {
+      ...base,
+      output: { isError: true, payload: nest("x".repeat(120_000), 36) },
+    };
+    const storedLarge = boundToolOutputForStorage(deepLarge);
+    expect(storedLarge.type).toBe("dynamic_tool");
+    if (storedLarge.type !== "dynamic_tool") return;
+    expect(Buffer.byteLength(JSON.stringify(storedLarge.output), "utf8")).toBeLessThanOrEqual(
+      60_000,
+    );
+    expect(projectTurnItemForWire(storedLarge)).toMatchObject({
+      output: { isError: true },
+      outputOmitted: true,
+    });
+
+    const deepSmall: OrchestrationV2TurnItem = {
+      ...base,
+      output: { ok: true, payload: nest("tiny", 36) },
+    };
+    expect(boundToolOutputForStorage(deepSmall)).toBe(deepSmall);
   });
 });
 

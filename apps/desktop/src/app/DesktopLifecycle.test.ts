@@ -1,17 +1,27 @@
 import { assert, describe, it } from "@effect/vitest";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import { HttpClient, HttpClientResponse } from "effect/http";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as TestClock from "effect/testing/TestClock";
 
+import {
+  DESKTOP_ACTIVE_RUNS_PATH,
+  isValidDesktopActiveRunsToken,
+} from "@t3tools/shared/desktopBootstrapToken";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
 import type * as Electron from "electron";
 
+import type * as DesktopBackendManager from "../backend/DesktopBackendManager.ts";
+import * as DesktopBackendPool from "../backend/DesktopBackendPool.ts";
 import * as ElectronApp from "../electron/ElectronApp.ts";
 import * as ElectronTheme from "../electron/ElectronTheme.ts";
+import * as ElectronTray from "../electron/ElectronTray.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
 import * as DesktopLifecycle from "./DesktopLifecycle.ts";
@@ -325,5 +335,121 @@ describe("DesktopLifecycle", () => {
         }),
       ).pipe(Effect.provide(layer));
     }),
+  );
+
+  it.effect(
+    "keeps the app alive in tray when a managed WSL backend reports active runs and quits once idle",
+    () =>
+      Effect.gen(function* () {
+        const appListeners = new Map<string, (...args: readonly unknown[]) => void>();
+        const trayShown = yield* Deferred.make<void>();
+        const quitRequested = yield* Deferred.make<void>();
+        const activeRef = yield* Ref.make(true);
+        const requests: Array<{
+          readonly url: string;
+          readonly authorization: string | undefined;
+        }> = [];
+        let quitCount = 0;
+
+        const wslInstance: DesktopBackendPool.DesktopBackendInstance = {
+          id: DesktopBackendPool.BackendInstanceId("wsl:Ubuntu"),
+          label: Effect.succeed("WSL (Ubuntu)"),
+          start: Effect.void,
+          stop: () => Effect.void,
+          currentConfig: Effect.succeedSome({
+            httpBaseUrl: new URL("http://172.27.0.99:3774"),
+            runningDistro: "Ubuntu",
+            bootstrap: { desktopBootstrapSecret: "wsl-launch-secret" },
+          } as unknown as DesktopBackendManager.DesktopBackendStartConfig),
+          snapshot: Effect.succeed({
+            desiredRunning: true,
+            ready: true,
+            activePid: Option.some(42),
+            restartAttempt: 0,
+            restartScheduled: false,
+          }),
+          waitForReady: () => Effect.succeed(true),
+        };
+
+        const layerEnvironment = Layer.succeed(DesktopEnvironment.DesktopEnvironment, {
+          platform: "win32",
+          isDevelopment: false,
+          baseDir: undefined,
+          stateDir: undefined,
+        } as unknown as DesktopEnvironment.DesktopEnvironment["Service"]);
+
+        const layerTray = Layer.succeed(ElectronTray.ElectronTray, {
+          show: () => Deferred.succeed(trayShown, undefined).pipe(Effect.asVoid),
+          destroy: Effect.void,
+        });
+
+        const layerHttpClient = Layer.succeed(
+          HttpClient.HttpClient,
+          HttpClient.make((request) =>
+            Ref.get(activeRef).pipe(
+              Effect.map((active) => {
+                requests.push({
+                  url: request.url,
+                  authorization: request.headers.authorization,
+                });
+                return HttpClientResponse.fromWeb(
+                  request,
+                  new Response(JSON.stringify({ active }), {
+                    status: 200,
+                    headers: { "content-type": "application/json" },
+                  }),
+                );
+              }),
+            ),
+          ),
+        );
+
+        const layer = DesktopLifecycle.layer.pipe(
+          Layer.provideMerge(
+            layerElectronApp(
+              appListeners,
+              Effect.sync(() => {
+                quitCount += 1;
+              }).pipe(Effect.andThen(Deferred.succeed(quitRequested, undefined)), Effect.asVoid),
+            ),
+          ),
+          Layer.provideMerge(layerElectronTheme),
+          Layer.provideMerge(layerElectronWindow()),
+          Layer.provideMerge(layerDesktopWindow()),
+          Layer.provideMerge(layerEnvironment),
+          Layer.provideMerge(layerTray),
+          Layer.provideMerge(DesktopBackendPool.layerTest([wslInstance])),
+          Layer.provideMerge(layerHttpClient),
+          Layer.provideMerge(NodeCrypto.layerMac),
+          Layer.provideMerge(DesktopShutdown.layer),
+          Layer.provideMerge(DesktopState.layer),
+        );
+
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const lifecycle = yield* DesktopLifecycle.DesktopLifecycle;
+            yield* lifecycle.register;
+
+            appListeners.get("window-all-closed")?.();
+            yield* Deferred.await(trayShown);
+            assert.equal(quitCount, 0);
+            assert.equal(requests.length, 1);
+            assert.equal(requests[0]?.url, `http://172.27.0.99:3774${DESKTOP_ACTIVE_RUNS_PATH}`);
+            const token = requests[0]?.authorization?.replace(/^Bearer /, "") ?? "";
+            assert.isTrue(
+              yield* isValidDesktopActiveRunsToken(
+                "wsl-launch-secret",
+                token,
+                yield* Clock.currentTimeMillis,
+              ),
+            );
+
+            yield* Ref.set(activeRef, false);
+            appListeners.get("window-all-closed")?.();
+            yield* Deferred.await(quitRequested);
+            assert.equal(quitCount, 1);
+          }),
+        ).pipe(Effect.provide(layer));
+      }),
   );
 });

@@ -5,8 +5,10 @@ import * as NodeSqlite from "node:sqlite";
 
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as Mac from "effect/crypto/Mac";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import { HttpClient, HttpClientRequest } from "effect/http";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
@@ -16,6 +18,10 @@ import * as Scope from "effect/Scope";
 import type * as Electron from "electron";
 import { msg } from "gt-i18n";
 
+import {
+  DESKTOP_ACTIVE_RUNS_PATH,
+  currentDesktopActiveRunsToken,
+} from "@t3tools/shared/desktopBootstrapToken";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
 import * as DesktopAssets from "./DesktopAssets.ts";
@@ -23,6 +29,8 @@ import * as DesktopEnvironment from "./DesktopEnvironment.ts";
 import { stopChildProcessesBeforeExit, stopZygotesBeforeExit } from "./DesktopExitChildren.ts";
 import { makeComponentLogger } from "./DesktopObservability.ts";
 import * as DesktopShutdown from "./DesktopShutdown.ts";
+import type * as DesktopBackendManager from "../backend/DesktopBackendManager.ts";
+import * as DesktopBackendPool from "../backend/DesktopBackendPool.ts";
 import { m } from "../i18n/messages.ts";
 import * as ElectronApp from "../electron/ElectronApp.ts";
 import * as ElectronProtocol from "../electron/ElectronProtocol.ts";
@@ -130,10 +138,115 @@ function isServiceManagedHome(stateDir: string | undefined): boolean {
   }
 }
 
-function shouldKeepAliveForActiveRuns(stateDir: string | undefined): boolean {
+const ACTIVE_RUNS_PROBE_TIMEOUT = Duration.seconds(2);
+
+const decodeActiveRunsResponse = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(Schema.Struct({ active: Schema.Boolean })),
+);
+
+function shouldKeepAliveForLocalHome(stateDir: string | undefined): boolean {
   if (isServiceManagedHome(stateDir)) return false;
   return hasActiveLocalAgentRuns(stateDir);
 }
+
+const probeManagedBackendActiveRuns = Effect.fn("desktop.lifecycle.probeManagedBackendActiveRuns")(
+  function* (
+    httpClient: HttpClient.HttpClient,
+    mac: Mac.Mac["Service"],
+    config: DesktopBackendManager.DesktopBackendStartConfig,
+  ) {
+    const secret = config.bootstrap.desktopBootstrapSecret;
+    if (secret === undefined) return false;
+    const token = yield* currentDesktopActiveRunsToken(secret, yield* Clock.currentTimeMillis).pipe(
+      Effect.provideService(Mac.Mac, mac),
+    );
+    const url = new URL(DESKTOP_ACTIVE_RUNS_PATH, config.httpBaseUrl).href;
+    const request = HttpClientRequest.get(url).pipe(HttpClientRequest.bearerToken(token));
+    return yield* httpClient.execute(request).pipe(
+      Effect.flatMap((response) =>
+        response.status === 200
+          ? response.text.pipe(
+              Effect.flatMap(decodeActiveRunsResponse),
+              Effect.map((payload) => payload.active),
+            )
+          : response.text.pipe(Effect.ignore, Effect.as(false)),
+      ),
+      Effect.timeoutOption(ACTIVE_RUNS_PROBE_TIMEOUT),
+      Effect.map(Option.getOrElse(() => false)),
+      Effect.orElseSucceed(() => false),
+    );
+  },
+);
+
+const shouldKeepAliveForActiveRuns = Effect.fn("desktop.lifecycle.shouldKeepAliveForActiveRuns")(
+  function* (input: {
+    readonly stateDir: string | undefined;
+    readonly baseDir: string | undefined;
+    readonly backendPool: Option.Option<DesktopBackendPool.DesktopBackendPool["Service"]>;
+    readonly httpClient: Option.Option<HttpClient.HttpClient>;
+    readonly mac: Option.Option<Mac.Mac["Service"]>;
+  }) {
+    if (Option.isNone(input.backendPool)) {
+      return shouldKeepAliveForLocalHome(input.stateDir);
+    }
+
+    const instances = yield* input.backendPool.value.list;
+    let hostChecked = false;
+    let hasRunningHostBackend = false;
+    const separateHomeConfigs: Array<DesktopBackendManager.DesktopBackendStartConfig> = [];
+
+    for (const instance of instances) {
+      const [snapshot, configOption] = yield* Effect.all([
+        instance.snapshot,
+        instance.currentConfig,
+      ]);
+      if (!snapshot.ready && Option.isNone(snapshot.activePid)) continue;
+
+      if (Option.isNone(configOption)) {
+        hasRunningHostBackend = true;
+        continue;
+      }
+
+      const config = configOption.value;
+      const usesHostHome =
+        config.runningDistro === undefined &&
+        (config.bootstrap.t3Home === undefined || config.bootstrap.t3Home === input.baseDir);
+      if (usesHostHome) {
+        hasRunningHostBackend = true;
+        if (!hostChecked) {
+          hostChecked = true;
+          if (shouldKeepAliveForLocalHome(input.stateDir)) return true;
+        }
+        continue;
+      }
+
+      if (snapshot.ready) {
+        separateHomeConfigs.push(config);
+      }
+    }
+
+    if (hasRunningHostBackend && !hostChecked && shouldKeepAliveForLocalHome(input.stateDir)) {
+      return true;
+    }
+
+    if (
+      separateHomeConfigs.length === 0 ||
+      Option.isNone(input.httpClient) ||
+      Option.isNone(input.mac)
+    ) {
+      return false;
+    }
+
+    const httpClient = input.httpClient.value;
+    const mac = input.mac.value;
+    const results = yield* Effect.forEach(
+      separateHomeConfigs,
+      (config) => probeManagedBackendActiveRuns(httpClient, mac, config),
+      { concurrency: "unbounded" },
+    );
+    return results.some(Boolean);
+  },
+);
 
 function addScopedListener<Args extends ReadonlyArray<unknown>>(
   target: unknown,
@@ -351,6 +464,9 @@ export const make = DesktopLifecycle.of({
     });
     const desktopAssets = yield* Effect.serviceOption(DesktopAssets.DesktopAssets);
     const electronTray = yield* Effect.serviceOption(ElectronTray.ElectronTray);
+    const backendPool = yield* Effect.serviceOption(DesktopBackendPool.DesktopBackendPool);
+    const httpClient = yield* Effect.serviceOption(HttpClient.HttpClient);
+    const mac = yield* Effect.serviceOption(Mac.Mac);
     const destroyBackgroundTray = () => {
       if (Option.isNone(electronTray)) return;
       void runEffect(electronTray.value.destroy.pipe(Effect.ignore));
@@ -405,7 +521,9 @@ export const make = DesktopLifecycle.of({
       Option.isSome(electronTray) ? electronTray.value.destroy.pipe(Effect.ignore) : Effect.void,
     );
 
+    let windowActivityGeneration = 0;
     yield* electronApp.on("browser-window-created", () => {
+      windowActivityGeneration += 1;
       destroyBackgroundTray();
     });
     yield* electronApp.on("before-quit", (event: Electron.Event) => {
@@ -423,6 +541,7 @@ export const make = DesktopLifecycle.of({
       );
     });
     yield* electronApp.on("window-all-closed", () => {
+      const generation = ++windowActivityGeneration;
       void runEffect(
         Effect.gen(function* () {
           const app = yield* ElectronApp.ElectronApp;
@@ -430,7 +549,17 @@ export const make = DesktopLifecycle.of({
           if (environment.platform === "darwin" || (yield* Ref.get(state.quitting))) {
             return;
           }
-          if (shouldKeepAliveForActiveRuns(environment.stateDir)) {
+          const keepAlive = yield* shouldKeepAliveForActiveRuns({
+            stateDir: environment.stateDir,
+            baseDir: environment.baseDir,
+            backendPool,
+            httpClient,
+            mac,
+          });
+          if ((yield* Ref.get(state.quitting)) || generation !== windowActivityGeneration) {
+            return;
+          }
+          if (keepAlive) {
             yield* logLifecycleInfo(
               "keeping desktop backend alive in background for active agent runs",
             );

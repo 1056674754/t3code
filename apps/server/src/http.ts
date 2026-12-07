@@ -18,6 +18,10 @@ import {
 } from "@t3tools/shared/htmlRender";
 import { hostPreviewMimeTypeFromExtension } from "@t3tools/shared/filePreview";
 import {
+  DESKTOP_ACTIVE_RUNS_PATH,
+  isValidDesktopActiveRunsToken,
+} from "@t3tools/shared/desktopBootstrapToken";
+import {
   DESKTOP_READINESS_CHALLENGE_MAX_LENGTH,
   DESKTOP_READINESS_CHALLENGE_PARAM,
   DESKTOP_READINESS_PROOF_PATH,
@@ -26,6 +30,7 @@ import {
 import { decodeOtlpTraceRecords } from "@t3tools/shared/observability";
 import * as HttpObservability from "@t3tools/shared/httpObservability";
 import * as ByteSize from "effect/ByteSize";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
@@ -34,6 +39,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import * as Tracer from "effect/Tracer";
 import { cast, pipe } from "effect/Function";
@@ -601,6 +607,41 @@ export const layerDesktopReadinessProofRoute = HttpRouter.add(
       return HttpServerResponse.empty({ status: 404 });
     }
     return HttpServerResponse.text(yield* desktopReadinessProof(secret, challenge));
+  }),
+);
+
+// Answers only for desktop-launched backends, so Desktop can check managed homes (including WSL)
+// for active agent runs before quitting on window-all-closed.
+export const layerDesktopActiveRunsRoute = HttpRouter.add(
+  "GET",
+  DESKTOP_ACTIVE_RUNS_PATH,
+  Effect.gen(function* () {
+    const config = yield* ServerConfig.ServerConfig;
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const sql = yield* SqlClient.SqlClient;
+    const secret = config.desktopBootstrapSecret;
+    const authorization = request.headers.authorization?.trim();
+    const token =
+      authorization !== undefined && /^Bearer\s+/i.test(authorization)
+        ? authorization.replace(/^Bearer\s+/i, "").trim()
+        : undefined;
+    if (
+      secret === undefined ||
+      !token ||
+      !(yield* isValidDesktopActiveRunsToken(secret, token, yield* Clock.currentTimeMillis))
+    ) {
+      return HttpServerResponse.empty({ status: 404 });
+    }
+    const rows = yield* sql<{ readonly active: number }>`
+      SELECT EXISTS (
+        SELECT 1 FROM orchestration_v2_projection_runs
+        WHERE status IN ('preparing', 'starting', 'running')
+      ) AS active
+    `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly active: number }>));
+    return HttpServerResponse.jsonUnsafe(
+      { active: rows[0]?.active === 1 },
+      { headers: { "cache-control": "no-store" } },
+    );
   }),
 );
 
