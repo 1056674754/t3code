@@ -823,7 +823,7 @@ export default function ChatView(props: ChatViewProps) {
   const [isWorkspaceFileDragActive, setIsWorkspaceFileDragActive] = useState(false);
   const hostedBlobPreviews = use(OptimisticBlobPreviewsContext);
   const [localBlobPreviews] = useState(createOptimisticBlobPreviews);
-  const useHostedBlobPreviews = !embedded && hostedBlobPreviews !== null;
+  const useHostedBlobPreviews = hostedBlobPreviews !== null;
   const optimisticBlobPreviews = useHostedBlobPreviews ? hostedBlobPreviews : localBlobPreviews;
   const [heldOptimisticUserMessages, setHeldOptimisticUserMessages] = useState(() =>
     emptyOptimisticUserMessages(threadId),

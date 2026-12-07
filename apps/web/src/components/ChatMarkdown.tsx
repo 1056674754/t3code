@@ -848,7 +848,6 @@ function useChatMarkdownState(
     });
   // Subscribe so hydrated settings apply before the anchor synchronously decides whether to intercept _blank.
   const linkTargetPreference = useClientSettings((settings) => settings.browserLinkTarget);
-  const mathEnabled = useClientSettings((settings) => settings.mathRenderingEnabled);
   // Keyed by the file links found, not the text, so streamed text that adds none keeps the
   // renderer context, and every block reading it, unchanged.
   // A template literal marks the key as a string, so the compiler memoizes the maps on its value.
@@ -1168,7 +1167,6 @@ function useChatMarkdownState(
     workspaceMutationId,
     inlineCodeFileLinkMetaByText,
     inline,
-    mathEnabled,
     isStreaming,
     previewMarkdownFences,
     linkTargetPreference,
@@ -2276,7 +2274,7 @@ type WorkerMarkdownEvent =
       readonly modeKey: string;
       readonly outcome: WorkerOutcome<WorkerProjectionResult>;
     }
-  | { readonly type: "dispose"; readonly workerKey: string };
+  | { readonly type: "dispose" };
 
 type WorkerMarkdownEffect =
   | { readonly type: "request"; readonly attemptId: number }
@@ -2290,9 +2288,7 @@ function transitionWorkerMarkdown(
   readonly effects: ReadonlyArray<WorkerMarkdownEffect>;
 } {
   if (state.phase === "fallback") {
-    return event.type === "dispose"
-      ? { state, effects: [{ type: "dispose_worker", key: event.workerKey }] }
-      : { state, effects: [] };
+    return { state, effects: [] };
   }
   switch (event.type) {
     case "sync": {
@@ -2304,34 +2300,28 @@ function transitionWorkerMarkdown(
             nextAttemptId: state.nextAttemptId,
             snapshot: state.snapshot,
           },
-          effects:
-            state.workerKey !== event.workerKey
-              ? [{ type: "dispose_worker", key: state.workerKey }]
-              : [],
+          effects: [{ type: "dispose_worker", key: state.workerKey }],
         };
       }
       if (
-        state.phase === "idle" &&
+        !event.isStreaming &&
         state.snapshot.phase === "ready" &&
         state.snapshot.projection.key === event.workerKey &&
         state.snapshot.projection.optionsKey === event.optionsKey &&
         state.snapshot.projection.splitBlocks === event.splitBlocks &&
         state.snapshot.projection.text === event.text &&
-        !event.isStreaming
+        (state.phase === "idle" || state.activeAttemptId === state.appliedAttemptId)
       ) {
-        return {
-          state: {
-            phase: "active",
-            nextAttemptId: state.nextAttemptId,
-            workerKey: event.workerKey,
-            modeKey: event.modeKey,
-            activeAttemptId: state.nextAttemptId,
-            appliedAttemptId: state.nextAttemptId,
-            isStreaming: false,
-            snapshot: state.snapshot,
-          },
-          effects: [],
-        };
+        return state.phase === "active"
+          ? {
+              state: {
+                phase: "idle",
+                nextAttemptId: state.nextAttemptId,
+                snapshot: state.snapshot,
+              },
+              effects: [{ type: "dispose_worker", key: state.workerKey }],
+            }
+          : { state, effects: [] };
       }
       const attemptId = state.nextAttemptId + 1;
       const sameMode = state.phase === "active" && state.modeKey === event.modeKey;
@@ -2369,28 +2359,40 @@ function transitionWorkerMarkdown(
       if (!state.isStreaming && event.attemptId !== state.activeAttemptId) {
         return { state, effects: [] };
       }
+      const snapshot: WorkerMarkdownSnapshot = {
+        phase: "ready",
+        projection: event.outcome.value,
+      };
+      if (!state.isStreaming) {
+        return {
+          state: {
+            phase: "idle",
+            nextAttemptId: state.nextAttemptId,
+            snapshot,
+          },
+          effects: [{ type: "dispose_worker", key: state.workerKey }],
+        };
+      }
       return {
         state: {
           ...state,
           appliedAttemptId: event.attemptId,
-          snapshot: { phase: "ready", projection: event.outcome.value },
+          snapshot,
         },
         effects: [],
       };
     }
     case "dispose":
+      if (state.phase !== "active") {
+        return { state, effects: [] };
+      }
       return {
         state: {
           phase: "idle",
           nextAttemptId: state.nextAttemptId,
           snapshot: state.snapshot,
         },
-        effects: [
-          {
-            type: "dispose_worker",
-            key: state.phase === "active" ? state.workerKey : event.workerKey,
-          },
-        ],
+        effects: [{ type: "dispose_worker", key: state.workerKey }],
       };
   }
 }
@@ -2477,29 +2479,8 @@ function createMarkdownProjectionController() {
             },
       );
     },
-    dispose: (workerKey: string) => apply({ type: "dispose", workerKey }),
+    dispose: () => apply({ type: "dispose" }),
   };
-}
-
-function selectStreamingWorkerBlocks(
-  snapshot: WorkerMarkdownSnapshot,
-  input: {
-    readonly workerKey: string;
-    readonly text: string;
-    readonly canSplitStreamingBlocks: boolean;
-  },
-): ReadonlyArray<string> | null {
-  if (!input.canSplitStreamingBlocks) return null;
-  if (
-    snapshot.phase === "ready" &&
-    snapshot.projection.key === input.workerKey &&
-    snapshot.projection.splitBlocks &&
-    input.text.length >= WORKER_STREAMING_MIN_CHARS &&
-    (snapshot.projection.text === input.text || input.text.startsWith(snapshot.projection.text))
-  ) {
-    return snapshot.projection.blocks.map((block) => block.source);
-  }
-  return splitMarkdownBlocks(input.text) ?? [input.text];
 }
 
 function selectActiveWorkerBlocks(
@@ -2508,7 +2489,8 @@ function selectActiveWorkerBlocks(
     readonly workerKey: string;
     readonly workerOptionsKey: string | null;
     readonly text: string;
-    readonly canSplitStreamingBlocks: boolean;
+    readonly isStreaming: boolean;
+    readonly canSplitBlocks: boolean;
     readonly shouldOffloadToWorker: boolean;
     readonly hasTaskListChange: boolean;
   },
@@ -2525,14 +2507,21 @@ function selectActiveWorkerBlocks(
   ) {
     return projection.blocks;
   }
+  if (input.canSplitBlocks && projection.splitBlocks && projection.text === input.text) {
+    return projection.blocks;
+  }
   if (!input.shouldOffloadToWorker) return null;
-  if (input.canSplitStreamingBlocks) {
-    return projection.splitBlocks &&
-      (projection.text === input.text || input.text.startsWith(projection.text))
+  if (input.canSplitBlocks) {
+    return projection.splitBlocks && input.text.startsWith(projection.text)
       ? projection.blocks
       : null;
   }
-  if (!projection.splitBlocks && projection.blocks.length === 1) {
+  if (
+    !projection.splitBlocks &&
+    projection.blocks.length === 1 &&
+    input.isStreaming &&
+    input.text.startsWith(projection.text)
+  ) {
     return projection.blocks;
   }
   // Keep append-compatible streamed blocks while a settled large reply awaits its whole-doc parse.
@@ -2546,17 +2535,108 @@ function selectActiveWorkerBlocks(
   return null;
 }
 
+const shiftedSpeechTrees = new WeakMap<HastRoot, Map<number, HastRoot>>();
+
+function shiftSpeechElement(node: HastElement, offset: number): HastElement {
+  let nextChildren: HastElement["children"] | undefined;
+  for (let index = 0; index < node.children.length; index += 1) {
+    const child = node.children[index]!;
+    if (child.type !== "element") continue;
+    const shifted = shiftSpeechElement(child, offset);
+    if (shifted !== child) {
+      nextChildren ??= node.children.slice();
+      nextChildren[index] = shifted;
+    }
+  }
+  const { properties } = node;
+  const speechStart =
+    typeof properties.dataSpeechStart === "number" ? properties.dataSpeechStart + offset : null;
+  const speechEnd =
+    typeof properties.dataSpeechEnd === "number" ? properties.dataSpeechEnd + offset : null;
+  const mathStart =
+    typeof properties.dataMathStart === "number" ? properties.dataMathStart + offset : null;
+  const mathEnd =
+    typeof properties.dataMathEnd === "number" ? properties.dataMathEnd + offset : null;
+  if (speechStart === null && speechEnd === null && mathStart === null && mathEnd === null) {
+    return nextChildren ? { ...node, children: nextChildren } : node;
+  }
+  return {
+    ...node,
+    properties: {
+      ...properties,
+      ...(speechStart !== null ? { dataSpeechStart: speechStart } : {}),
+      ...(speechEnd !== null ? { dataSpeechEnd: speechEnd } : {}),
+      ...(mathStart !== null ? { dataMathStart: mathStart } : {}),
+      ...(mathEnd !== null ? { dataMathEnd: mathEnd } : {}),
+    },
+    ...(nextChildren ? { children: nextChildren } : {}),
+  };
+}
+
+function shiftSpeechOffsets(tree: HastRoot, offset: number): HastRoot {
+  if (offset === 0) return tree;
+  let byOffset = shiftedSpeechTrees.get(tree);
+  if (!byOffset) {
+    byOffset = new Map();
+    shiftedSpeechTrees.set(tree, byOffset);
+  }
+  const cached = byOffset.get(offset);
+  if (cached) return cached;
+  let nextChildren: HastRoot["children"] | undefined;
+  for (let index = 0; index < tree.children.length; index += 1) {
+    const child = tree.children[index]!;
+    if (child.type !== "element") continue;
+    const shifted = shiftSpeechElement(child, offset);
+    if (shifted !== child) {
+      nextChildren ??= tree.children.slice();
+      nextChildren[index] = shifted;
+    }
+  }
+  const shifted = nextChildren ? { ...tree, children: nextChildren } : tree;
+  byOffset.set(offset, shifted);
+  return shifted;
+}
+
+interface RenderedMarkdownBlock {
+  readonly source: string;
+  readonly tree?: HastRoot | undefined;
+  readonly sourceOffset: number;
+}
+
+function buildRenderedMarkdownBlocks(
+  activeWorkerBlocks: ReadonlyArray<MarkdownProjectedBlock> | null,
+  syncBlocks: ReadonlyArray<string> | null,
+): ReadonlyArray<RenderedMarkdownBlock> {
+  let offset = 0;
+  if (activeWorkerBlocks !== null) {
+    return activeWorkerBlocks.map((block) => {
+      const sourceOffset = offset;
+      offset += block.source.length;
+      return { source: block.source, tree: block.tree, sourceOffset };
+    });
+  }
+  if (syncBlocks === null) return [];
+  return syncBlocks.map((source) => {
+    const sourceOffset = offset;
+    offset += source.length;
+    return { source, sourceOffset };
+  });
+}
+
 const MarkdownSource = memo(function MarkdownSource({
   text,
   markdown,
   cache,
   preparsedTree,
+  sourceOffset = 0,
 }: {
   text: string;
   markdown: WordsHastOptions;
   /** The text will not change again; streamed text would only fill the cache with prefixes. */
   cache: boolean;
   preparsedTree?: HastRoot | undefined;
+  /** UTF-16 start offset of this block in the full message, for read-aloud range attributes. */
+  sourceOffset?: number | undefined;
 }) {
   const render = markdownRenderer(markdown);
   const entry = preparsedTree ? render.prepareTree(preparsedTree) : render.parse(text);
@@ -2565,11 +2645,14 @@ const MarkdownSource = memo(function MarkdownSource({
     if (cache) render.remember(text, entry);
   }, [render, text, entry, cache]);
   const islandState = use(ChatMarkdownRendererContext);
+  const tree = sourceOffset === 0 ? entry.tree : shiftSpeechOffsets(entry.tree, sourceOffset);
   return (
     <ChatMarkdownTextContext value={text}>
       {islandState
-        ? renderHastWithIslands(entry.tree, markdownIslandOptions(islandState))
-        : render.element(entry)}
+        ? renderHastWithIslands(tree, markdownIslandOptions(islandState))
+        : sourceOffset === 0
+          ? render.element(entry)
+          : render.element({ tree })}
     </ChatMarkdownTextContext>
   );
 });
@@ -2593,35 +2676,23 @@ function ChatMarkdown({
   const [remounted] = useState(
     () => streamingId !== undefined && shownStreamingIds.has(streamingId),
   );
+  const [hasStreamed, setHasStreamed] = useState(isStreaming === true);
+  if (isStreaming === true && !hasStreamed) setHasStreamed(true);
   const [workerController] = useState(createMarkdownProjectionController);
   const workerSnapshot = useSyncExternalStore(
     workerController.subscribe,
     workerController.getSnapshot,
   );
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Records the reply outside React so the next mount after a thread switch or virtualized scroll knows it was shown.
-  useEffect(() => {
-    if (isStreaming && streamingId !== undefined) shownStreamingIds.add(streamingId);
-  }, [isStreaming, streamingId]);
-  // Streaming re-renders only the last block; offsets for task edits, and extensions that read
-  // the whole message, need the whole text.
-  const canSplitStreamingBlocks =
-    props.isStreaming === true &&
+  const mathEnabled = useClientSettings((settings) => settings.mathRenderingEnabled);
+  // Streaming and stream completion keep split blocks so code blocks stay mounted and preserve
+  // selections; offsets for task edits and document-wide extensions need the whole text.
+  const canSplitBlocks =
+    (isStreaming === true || hasStreamed) &&
     !inline &&
     extensions === NO_EXTENSIONS &&
     !props.onTaskListChange;
-  const streamingBlocks = selectStreamingWorkerBlocks(workerSnapshot, {
-    workerKey,
-    text,
-    canSplitStreamingBlocks,
-  });
-  const { componentState, handleCopy, markdownRef, localMediaPreview, closeLocalMediaPreview } =
-    useChatMarkdownState({ text, inline, ...props }, streamingBlocks);
-  const Root = inline ? "span" : "div";
-  const bindMarkdownRef = (node: HTMLElement | null) => {
-    markdownRef.current = node;
-  };
   const markdown = wordsOptions(extensions, {
-    math: componentState.mathEnabled,
+    math: mathEnabled,
     breaks: lineBreaks,
     escapeHtml: !parseRawHtml,
     insights: renderInsights && text.includes("★ Insight"),
@@ -2643,11 +2714,41 @@ function ChatMarkdown({
         !renderer.hasCached(text));
   const workerModeKey =
     shouldOffloadToWorker && serializableMarkdown !== null && workerOptionsKey !== null
-      ? `${workerKey}\u0000${workerOptionsKey}\u0000${canSplitStreamingBlocks ? "1" : "0"}`
+      ? `${workerKey}\u0000${workerOptionsKey}\u0000${canSplitBlocks ? "1" : "0"}`
       : "";
+  const activeWorkerBlocks = selectActiveWorkerBlocks(workerSnapshot, {
+    workerKey,
+    workerOptionsKey,
+    text,
+    isStreaming: isStreaming === true,
+    canSplitBlocks,
+    shouldOffloadToWorker,
+    hasTaskListChange: Boolean(props.onTaskListChange),
+  });
+  const deferInitialLargeParse =
+    shouldOffloadToWorker &&
+    activeWorkerBlocks === null &&
+    text.length >= WORKER_STATIC_MIN_CHARS &&
+    staticOffloadAllowed;
+  const syncBlocks =
+    activeWorkerBlocks !== null || deferInitialLargeParse
+      ? null
+      : canSplitBlocks
+        ? (splitMarkdownBlocks(text) ?? [text])
+        : [text];
+  const streamingBlocks = canSplitBlocks
+    ? (activeWorkerBlocks?.map((block) => block.source) ?? syncBlocks)
+    : null;
+  const renderedBlocks = buildRenderedMarkdownBlocks(activeWorkerBlocks, syncBlocks);
+  const { componentState, handleCopy, markdownRef, localMediaPreview, closeLocalMediaPreview } =
+    useChatMarkdownState({ text, inline, ...props }, streamingBlocks);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Records the reply outside React so the next mount after a thread switch or virtualized scroll knows it was shown.
+  useEffect(() => {
+    if (isStreaming && streamingId !== undefined) shownStreamingIds.add(streamingId);
+  }, [isStreaming, streamingId]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- disposes the message's cached block projection in the Web Worker on unmount or Activity hide
-  useEffect(() => () => workerController.dispose(workerKey), [workerController, workerKey]);
+  useEffect(() => () => workerController.dispose(), [workerController]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- offloads streaming and large markdown parsing to the Web Worker with latest-wins deduplication
   useEffect(() => {
@@ -2656,13 +2757,13 @@ function ChatMarkdown({
       workerKey,
       optionsKey: workerOptionsKey,
       modeKey: workerModeKey,
-      splitBlocks: canSplitStreamingBlocks,
+      splitBlocks: canSplitBlocks,
       text,
       isStreaming: isStreaming === true,
       options: serializableMarkdown,
     });
   }, [
-    canSplitStreamingBlocks,
+    canSplitBlocks,
     isStreaming,
     serializableMarkdown,
     shouldOffloadToWorker,
@@ -2673,20 +2774,10 @@ function ChatMarkdown({
     workerOptionsKey,
   ]);
 
-  const activeWorkerBlocks = selectActiveWorkerBlocks(workerSnapshot, {
-    workerKey,
-    workerOptionsKey,
-    text,
-    canSplitStreamingBlocks,
-    shouldOffloadToWorker,
-    hasTaskListChange: Boolean(props.onTaskListChange),
-  });
-  const deferInitialLargeParse =
-    shouldOffloadToWorker &&
-    activeWorkerBlocks === null &&
-    text.length >= WORKER_STATIC_MIN_CHARS &&
-    staticOffloadAllowed;
-  const syncBlocks = streamingBlocks ?? [text];
+  const Root = inline ? "span" : "div";
+  const bindMarkdownRef = (node: HTMLElement | null) => {
+    markdownRef.current = node;
+  };
 
   return (
     <Root
@@ -2703,29 +2794,19 @@ function ChatMarkdown({
       onCopy={handleCopy}
     >
       <ChatMarkdownRendererContext value={componentState}>
-        {activeWorkerBlocks !== null ? (
-          activeWorkerBlocks.map((block, index) => (
+        {deferInitialLargeParse ? (
+          <div className="whitespace-pre-wrap">{text}</div>
+        ) : (
+          renderedBlocks.map((block, index) => (
             <MarkdownSource
-              // oxlint-disable-next-line react/no-array-index-key -- streamed blocks only change at the end
+              // oxlint-disable-next-line react/no-array-index-key -- split blocks only change at the end
               key={index}
               text={block.source}
               markdown={markdown}
               preparsedTree={block.tree}
+              sourceOffset={block.sourceOffset}
               // Every block before the last is finished, so its parse can be reused.
-              cache={!props.isStreaming || index < activeWorkerBlocks.length - 1}
-            />
-          ))
-        ) : deferInitialLargeParse ? (
-          <div className="whitespace-pre-wrap">{text}</div>
-        ) : (
-          syncBlocks.map((source, index) => (
-            <MarkdownSource
-              // oxlint-disable-next-line react/no-array-index-key -- streamed blocks only change at the end
-              key={index}
-              text={source}
-              markdown={markdown}
-              // Every block before the last is finished, so its parse can be reused.
-              cache={!props.isStreaming || index < syncBlocks.length - 1}
+              cache={!isStreaming || index < renderedBlocks.length - 1}
             />
           ))
         )}

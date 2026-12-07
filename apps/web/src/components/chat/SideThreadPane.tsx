@@ -10,7 +10,7 @@ import { AuthOrchestrationOperateScope, type ScopedThreadRef } from "@t3tools/co
 import { threadContextRecord } from "@t3tools/shared/composerContextReferences";
 import { T, useGT } from "gt-react";
 import { Trash2Icon, XIcon } from "lucide-react";
-import { useEffect, useState } from "react";
+import { use, useEffect, useState } from "react";
 
 import { useClosedViewStore } from "../../closedViewStore";
 import { useComposerDraftStore } from "../../composerDraftStore";
@@ -40,6 +40,7 @@ import { Button } from "../ui/button";
 import { toastManager } from "../ui/toast";
 import { BackgroundThreadContext } from "./backgroundThread";
 import { closeThreadFindIn } from "./threadFindStore";
+import { OptimisticBlobPreviewsContext } from "./useAttachmentPreviewHandoff";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 
 /**
@@ -58,6 +59,11 @@ export default function SideThreadPane(props: {
   const { threadId } = surface;
   const gt = useGT();
   const threadRef = scopeThreadRef(parentRef.environmentId, threadId);
+  const hostedBlobPreviews = use(OptimisticBlobPreviewsContext);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- links this side chat's blob previews to its parent thread's warm Activity cache eviction
+  useEffect(() => {
+    hostedBlobPreviews?.attachChild(parentRef.threadId, threadId);
+  }, [hostedBlobPreviews, parentRef.threadId, threadId]);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- registers the parent panel as host in the panel store, and closes this side chat's find with its pane
   useEffect(() => {
     const ref = scopeThreadRef(parentRef.environmentId, threadId);
@@ -135,6 +141,7 @@ export default function SideThreadPane(props: {
     });
     setDeleting(false);
     if (result._tag === "Success") {
+      hostedBlobPreviews?.revokeThread(threadId);
       releaseComposerDraftUploads(threadRef);
       useComposerDraftStore.getState().clearDraftThread(threadRef);
       useRightPanelStore.getState().closeSurface(parentRef, surface.id);

@@ -390,6 +390,7 @@ type WorkerCodeHighlightEvent =
       readonly type: "sync";
       readonly configKey: string;
       readonly code: string;
+      readonly cacheKey: string;
       readonly isStreaming: boolean;
     }
   | {
@@ -419,31 +420,30 @@ function transitionWorkerCodeHighlight(
   readonly effects: ReadonlyArray<WorkerCodeHighlightEffect>;
 } {
   if (state.phase === "fallback") {
-    return event.type === "dispose"
-      ? { state, effects: [{ type: "dispose_worker" }] }
-      : { state, effects: [] };
+    return { state, effects: [] };
   }
   switch (event.type) {
     case "sync": {
       if (
-        state.phase === "idle" &&
+        !event.isStreaming &&
         state.snapshot.phase === "ready" &&
         state.snapshot.configKey === event.configKey &&
         state.snapshot.code === event.code &&
-        !event.isStreaming
+        (state.phase === "idle" || state.activeAttemptId === state.appliedAttemptId)
       ) {
-        return {
-          state: {
-            phase: "active",
-            nextAttemptId: state.nextAttemptId,
-            configKey: event.configKey,
-            activeAttemptId: state.nextAttemptId,
-            appliedAttemptId: state.nextAttemptId,
-            isStreaming: false,
-            snapshot: state.snapshot,
-          },
-          effects: [],
-        };
+        return state.phase === "active"
+          ? {
+              state: {
+                phase: "idle",
+                nextAttemptId: state.nextAttemptId,
+                snapshot: state.snapshot,
+              },
+              effects: [
+                { type: "cache_html", cacheKey: event.cacheKey, result: state.snapshot.result },
+                { type: "dispose_worker" },
+              ],
+            }
+          : { state, effects: [] };
       }
       const attemptId = state.nextAttemptId + 1;
       const sameConfig = state.phase === "active" && state.configKey === event.configKey;
@@ -475,23 +475,38 @@ function transitionWorkerCodeHighlight(
       if (!state.isStreaming && event.attemptId !== state.activeAttemptId) {
         return { state, effects: [] };
       }
+      const snapshot: WorkerCodeHighlightSnapshot = {
+        phase: "ready",
+        configKey: event.configKey,
+        code: event.code,
+        result: event.outcome.value,
+      };
+      if (!state.isStreaming) {
+        return {
+          state: {
+            phase: "idle",
+            nextAttemptId: state.nextAttemptId,
+            snapshot,
+          },
+          effects: [
+            { type: "cache_html", cacheKey: event.cacheKey, result: event.outcome.value },
+            { type: "dispose_worker" },
+          ],
+        };
+      }
       return {
         state: {
           ...state,
           appliedAttemptId: event.attemptId,
-          snapshot: {
-            phase: "ready",
-            configKey: event.configKey,
-            code: event.code,
-            result: event.outcome.value,
-          },
+          snapshot,
         },
-        effects: state.isStreaming
-          ? []
-          : [{ type: "cache_html", cacheKey: event.cacheKey, result: event.outcome.value }],
+        effects: [],
       };
     }
     case "dispose":
+      if (state.phase !== "active") {
+        return { state, effects: [] };
+      }
       return {
         state: {
           phase: "idle",
@@ -592,6 +607,7 @@ function createWorkerHighlightController(streamKey: string) {
           type: "sync",
           configKey: input.configKey,
           code: input.code,
+          cacheKey: input.cacheKey,
           isStreaming: input.isStreaming,
         },
         input,

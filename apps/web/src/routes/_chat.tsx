@@ -91,8 +91,7 @@ function isCachedServerThreadInvalid(ref: ScopedThreadRef, seenInLiveShell: bool
   if (!seenInLiveShell) {
     return false;
   }
-  const shellStatus = appAtomRegistry.get(environmentShell.statusAtom(ref.environmentId));
-  if (!isThreadRouteSnapshotAuthoritative(shellStatus)) {
+  if (shellState === null || !isThreadRouteSnapshotAuthoritative(shellState.status)) {
     return false;
   }
   return useComposerDraftStore.getState().getDraftThreadByRef(ref) === null;
@@ -180,7 +179,7 @@ function ChatRouteLayout() {
     const current = new Set(JSON.parse(warmThreadIdsKey) as ThreadId[]);
     for (const previousThreadId of previousWarmThreadIdsRef.current) {
       if (!current.has(previousThreadId)) {
-        optimisticBlobPreviews.revokeThread(previousThreadId);
+        optimisticBlobPreviews.revokeThread(previousThreadId, current);
       }
     }
     previousWarmThreadIdsRef.current = current;

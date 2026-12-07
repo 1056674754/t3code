@@ -15,6 +15,8 @@ import {
 } from "./markdownWorkerProtocol";
 
 const WORKER_REQUEST_TIMEOUT_MS = 8_000;
+const WORKER_RESTART_COOLDOWN_MS = 2_000;
+const MAX_WORKER_RESTARTS = 3;
 
 export interface WorkerProjectionResult {
   readonly key: string;
@@ -72,13 +74,15 @@ interface ClientHighlightState {
   readonly completedLines: HighlightedLines;
 }
 
-type WorkerUnavailableReason = "unsupported" | "failed" | "timed_out";
+type TransientWorkerFailureReason = "failed" | "timed_out";
+type WorkerUnavailableReason = "unsupported" | TransientWorkerFailureReason;
 
 type WorkerClientState =
-  | { readonly phase: "idle"; readonly nextAttemptId: number }
+  | { readonly phase: "idle"; readonly nextAttemptId: number; readonly restartsUsed: number }
   | {
       readonly phase: "active";
       readonly nextAttemptId: number;
+      readonly restartsUsed: number;
       readonly projectLanes: ReadonlyMap<string, LaneState<ProjectPayload, WorkerProjectionResult>>;
       readonly highlightLanes: ReadonlyMap<
         string,
@@ -86,6 +90,12 @@ type WorkerClientState =
       >;
       readonly projectionStates: ReadonlyMap<string, WorkerProjectionResult>;
       readonly highlightStates: ReadonlyMap<string, ClientHighlightState>;
+    }
+  | {
+      readonly phase: "cooldown";
+      readonly nextAttemptId: number;
+      readonly restartsUsed: number;
+      readonly reason: TransientWorkerFailureReason;
     }
   | { readonly phase: "unavailable"; readonly reason: WorkerUnavailableReason };
 
@@ -116,7 +126,8 @@ type WorkerClientEvent =
       readonly key: string;
       readonly attemptId: number;
     }
-  | { readonly type: "worker_failed"; readonly reason: WorkerUnavailableReason };
+  | { readonly type: "worker_failed"; readonly reason: WorkerUnavailableReason }
+  | { readonly type: "cooldown_elapsed" };
 
 type WorkerClientEffect =
   | { readonly type: "ensure_worker" }
@@ -129,6 +140,8 @@ type WorkerClientEffect =
     }
   | { readonly type: "clear_timeout"; readonly lane: MarkdownWorkerLane; readonly key: string }
   | { readonly type: "clear_all_timeouts" }
+  | { readonly type: "arm_cooldown" }
+  | { readonly type: "clear_cooldown" }
   | { readonly type: "terminate_worker" }
   | { readonly type: "settle"; readonly run: () => void };
 
@@ -165,13 +178,41 @@ function buildHighlightRequest(
   };
 }
 
+function nextStateAfterFailure(
+  nextAttemptId: number,
+  restartsUsed: number,
+  reason: WorkerUnavailableReason,
+): { readonly state: WorkerClientState; readonly cooldownEffect: WorkerClientEffect } {
+  if (reason !== "unsupported" && restartsUsed < MAX_WORKER_RESTARTS) {
+    return {
+      state: {
+        phase: "cooldown",
+        nextAttemptId,
+        restartsUsed: restartsUsed + 1,
+        reason,
+      },
+      cooldownEffect: { type: "arm_cooldown" },
+    };
+  }
+  return {
+    state: { phase: "unavailable", reason },
+    cooldownEffect: { type: "clear_cooldown" },
+  };
+}
+
 function failActiveClient(
   state: ActiveWorkerClientState,
   reason: WorkerUnavailableReason,
 ): { readonly state: WorkerClientState; readonly effects: ReadonlyArray<WorkerClientEffect> } {
+  const { state: nextState, cooldownEffect } = nextStateAfterFailure(
+    state.nextAttemptId,
+    state.restartsUsed,
+    reason,
+  );
   const effects: WorkerClientEffect[] = [
     { type: "clear_all_timeouts" },
     { type: "terminate_worker" },
+    cooldownEffect,
   ];
   for (const lane of state.projectLanes.values()) {
     effects.push({ type: "settle", run: () => lane.resolve(UNAVAILABLE) });
@@ -185,7 +226,7 @@ function failActiveClient(
       effects.push({ type: "settle", run: () => lane.queuedResolve(UNAVAILABLE) });
     }
   }
-  return { state: { phase: "unavailable", reason }, effects };
+  return { state: nextState, effects };
 }
 
 function activateClient(
@@ -194,6 +235,7 @@ function activateClient(
   return {
     phase: "active",
     nextAttemptId: state.nextAttemptId,
+    restartsUsed: state.restartsUsed,
     projectLanes: new Map(),
     highlightLanes: new Map(),
     projectionStates: new Map(),
@@ -206,12 +248,36 @@ function transitionWorkerClient(
   event: WorkerClientEvent,
 ): { readonly state: WorkerClientState; readonly effects: ReadonlyArray<WorkerClientEffect> } {
   switch (event.type) {
+    case "cooldown_elapsed": {
+      if (state.phase !== "cooldown") return { state, effects: [] };
+      return {
+        state: {
+          phase: "idle",
+          nextAttemptId: state.nextAttemptId,
+          restartsUsed: state.restartsUsed,
+        },
+        effects: [],
+      };
+    }
+
     case "worker_failed": {
       if (state.phase === "unavailable") return { state, effects: [] };
-      if (state.phase === "idle") {
+      if (state.phase === "cooldown") {
+        if (event.reason !== "unsupported") return { state, effects: [] };
         return {
-          state: { phase: "unavailable", reason: event.reason },
-          effects: [{ type: "clear_all_timeouts" }, { type: "terminate_worker" }],
+          state: { phase: "unavailable", reason: "unsupported" },
+          effects: [{ type: "clear_cooldown" }],
+        };
+      }
+      if (state.phase === "idle") {
+        const { state: nextState, cooldownEffect } = nextStateAfterFailure(
+          state.nextAttemptId,
+          state.restartsUsed,
+          event.reason,
+        );
+        return {
+          state: nextState,
+          effects: [{ type: "clear_all_timeouts" }, { type: "terminate_worker" }, cooldownEffect],
         };
       }
       return failActiveClient(state, event.reason);
@@ -230,7 +296,7 @@ function transitionWorkerClient(
     }
 
     case "enqueue_project": {
-      if (state.phase === "unavailable") {
+      if (state.phase === "unavailable" || state.phase === "cooldown") {
         return { state, effects: [{ type: "settle", run: () => event.resolve(UNAVAILABLE) }] };
       }
       const effects: WorkerClientEffect[] = [];
@@ -270,7 +336,7 @@ function transitionWorkerClient(
     }
 
     case "enqueue_highlight": {
-      if (state.phase === "unavailable") {
+      if (state.phase === "unavailable" || state.phase === "cooldown") {
         return { state, effects: [{ type: "settle", run: () => event.resolve(UNAVAILABLE) }] };
       }
       const effects: WorkerClientEffect[] = [];
@@ -526,10 +592,18 @@ function transitionWorkerClient(
 
 let clientState: WorkerClientState =
   typeof Worker === "function"
-    ? { phase: "idle", nextAttemptId: 0 }
+    ? { phase: "idle", nextAttemptId: 0, restartsUsed: 0 }
     : { phase: "unavailable", reason: "unsupported" };
 let workerHandle: Worker | null = null;
 const requestTimers = new Map<string, ReturnType<typeof globalThis.setTimeout>>();
+let cooldownTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
+
+function clearCooldownTimer() {
+  if (cooldownTimer !== null) {
+    globalThis.clearTimeout(cooldownTimer);
+    cooldownTimer = null;
+  }
+}
 
 function timerKey(lane: MarkdownWorkerLane, key: string): string {
   return `${lane}\u0000${key}`;
@@ -622,6 +696,16 @@ function dispatch(event: WorkerClientEvent): void {
       case "clear_all_timeouts":
         clearAllTimers();
         break;
+      case "arm_cooldown":
+        clearCooldownTimer();
+        cooldownTimer = globalThis.setTimeout(() => {
+          cooldownTimer = null;
+          dispatch({ type: "cooldown_elapsed" });
+        }, WORKER_RESTART_COOLDOWN_MS);
+        break;
+      case "clear_cooldown":
+        clearCooldownTimer();
+        break;
       case "terminate_worker":
         terminateWorkerHandle();
         break;
@@ -633,7 +717,9 @@ function dispatch(event: WorkerClientEvent): void {
 }
 
 export function isMarkdownWorkerAvailable(): boolean {
-  return clientState.phase !== "unavailable" && typeof Worker === "function";
+  return (
+    (clientState.phase === "idle" || clientState.phase === "active") && typeof Worker === "function"
+  );
 }
 
 /**
