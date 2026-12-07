@@ -2272,6 +2272,10 @@ function ChatMarkdown({
   );
   const [workerProjection, setWorkerProjection] = useState<WorkerProjectionResult | null>(null);
   const [workerFailed, setWorkerFailed] = useState(false);
+  const workerMountedRef = useRef(false);
+  const workerModeKeyRef = useRef("");
+  const workerRequestSeqRef = useRef(0);
+  const workerAppliedSeqRef = useRef(0);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Records the reply outside React so the next mount after a thread switch or virtualized scroll knows it was shown.
   useEffect(() => {
     if (isStreaming && streamingId !== undefined) shownStreamingIds.add(streamingId);
@@ -2284,7 +2288,11 @@ function ChatMarkdown({
     extensions === NO_EXTENSIONS &&
     !props.onTaskListChange;
   const streamingBlocks = canSplitStreamingBlocks
-    ? workerProjection !== null && !workerFailed && text.length >= WORKER_STREAMING_MIN_CHARS
+    ? workerProjection !== null &&
+      !workerFailed &&
+      workerProjection.key === workerKey &&
+      text.length >= WORKER_STREAMING_MIN_CHARS &&
+      workerProjection.text === text
       ? workerProjection.blocks.map((block) => block.source)
       : (splitMarkdownBlocks(text) ?? [text])
     : null;
@@ -2313,40 +2321,69 @@ function ChatMarkdown({
       ? text.length >= WORKER_STREAMING_MIN_CHARS
       : text.length >= WORKER_STATIC_MIN_CHARS && !renderer.hasCached(text));
 
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tracks mount lifetime and disposes the message's cached block projection in the Web Worker on unmount
+  useEffect(() => {
+    workerMountedRef.current = true;
+    return () => {
+      workerMountedRef.current = false;
+      disposeMarkdownProjectionInWorker(workerKey);
+    };
+  }, [workerKey]);
+
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- offloads streaming and large markdown parsing to the Web Worker with latest-wins deduplication
   useEffect(() => {
-    if (!shouldOffloadToWorker || serializableMarkdown === null) return;
-    let active = true;
+    const modeKey =
+      shouldOffloadToWorker && serializableMarkdown !== null && workerOptionsKey !== null
+        ? `${workerKey}\u0000${workerOptionsKey}\u0000${canSplitStreamingBlocks ? "1" : "0"}`
+        : "";
+    workerModeKeyRef.current = modeKey;
+    if (!shouldOffloadToWorker || serializableMarkdown === null || workerOptionsKey === null) {
+      return;
+    }
+    const seq = ++workerRequestSeqRef.current;
     void projectMarkdownInWorker({
       key: workerKey,
       text,
       splitBlocks: canSplitStreamingBlocks,
       options: serializableMarkdown,
     }).then((outcome) => {
-      if (!active) return;
+      if (!workerMountedRef.current || workerModeKeyRef.current !== modeKey) return;
       if (outcome.status === "ok") {
+        if (seq <= workerAppliedSeqRef.current) return;
+        if (isStreaming !== true && seq !== workerRequestSeqRef.current) return;
+        workerAppliedSeqRef.current = seq;
         setWorkerProjection(outcome.value);
       } else if (outcome.status === "unavailable") {
         setWorkerFailed(true);
       }
     });
-    return () => {
-      active = false;
-    };
-  }, [canSplitStreamingBlocks, serializableMarkdown, shouldOffloadToWorker, text, workerKey]);
+  }, [
+    canSplitStreamingBlocks,
+    isStreaming,
+    serializableMarkdown,
+    shouldOffloadToWorker,
+    text,
+    workerKey,
+    workerOptionsKey,
+  ]);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- disposes the message's cached block projection in the Web Worker on unmount
-  useEffect(() => () => disposeMarkdownProjectionInWorker(workerKey), [workerKey]);
-
-  const activeWorkerBlocks =
+  const matchingWorkerProjection =
     !workerFailed &&
     workerProjection !== null &&
+    workerProjection.key === workerKey &&
     workerOptionsKey !== null &&
-    workerProjection.optionsKey === workerOptionsKey &&
-    (shouldOffloadToWorker ||
-      (workerProjection.blocks.length === 1 && workerProjection.blocks[0]!.source === text) ||
-      workerProjection.blocks.map((block) => block.source).join("") === text)
-      ? workerProjection.blocks
+    workerProjection.optionsKey === workerOptionsKey
+      ? workerProjection
+      : null;
+  const activeWorkerBlocks =
+    matchingWorkerProjection !== null &&
+    ((isStreaming === true && shouldOffloadToWorker && !props.onTaskListChange) ||
+      (matchingWorkerProjection.blocks.length === 1 &&
+        matchingWorkerProjection.blocks[0]!.source === text) ||
+      // Keep split blocks only while streaming or while a whole-doc worker parse is in flight.
+      (matchingWorkerProjection.text === text &&
+        (isStreaming === true || (shouldOffloadToWorker && !props.onTaskListChange))))
+      ? matchingWorkerProjection.blocks
       : null;
   const deferInitialLargeParse =
     shouldOffloadToWorker && activeWorkerBlocks === null && text.length >= WORKER_STATIC_MIN_CHARS;

@@ -12,6 +12,8 @@ export interface WarmThreadCacheEntry {
   readonly instanceKey: string;
   readonly targetKey: string;
   readonly target: ThreadRouteTarget;
+  /** Draft id this entry came from, preserving ChatView's key after promotion. */
+  readonly promotedDraftId?: DraftId | undefined;
   readonly lastUsedSeq: number;
   readonly seenInLiveShell: boolean;
 }
@@ -57,6 +59,12 @@ export function reconcileWarmThreadCache(
 
   for (const entry of state.entries) {
     if (entry.target.kind === "draft") {
+      // Defer promotion while the draft route is active so ThreadRouteView can render <Navigate>
+      // and reconciliation does not re-append the draft on every render.
+      if (entry.targetKey === activeTargetKey) {
+        nextEntries.push(entry);
+        continue;
+      }
       const redirect = input.promotedDraftRedirect(entry.target.draftId);
       if (redirect !== null) {
         const promotedTarget: ThreadRouteTarget = { kind: "server", threadRef: redirect };
@@ -73,16 +81,17 @@ export function reconcileWarmThreadCache(
           instanceKey: entry.instanceKey,
           targetKey: promotedKey,
           target: promotedTarget,
+          promotedDraftId: entry.target.draftId,
           lastUsedSeq: entry.lastUsedSeq,
           seenInLiveShell: inLive,
         });
         continue;
       }
       // Evict inactive drafts; they have no timeline to keep warm and would leave hidden draft DOM behind.
-      if (entry.targetKey !== activeTargetKey && entry.target.draftId !== activeServerDraftId) {
+      if (entry.target.draftId !== activeServerDraftId) {
         continue;
       }
-      if (!input.draftExists(entry.target.draftId) && entry.targetKey !== activeTargetKey) {
+      if (!input.draftExists(entry.target.draftId)) {
         continue;
       }
       nextEntries.push(entry);
@@ -138,15 +147,25 @@ export function reconcileWarmThreadCache(
 
     if (activeIndex >= 0) {
       const current = deduped[activeIndex]!;
+      const promotedDraftId =
+        current.promotedDraftId ??
+        (current.target.kind === "draft" && activeTarget.kind === "server"
+          ? current.target.draftId
+          : undefined);
       const alreadyMostRecent =
         current.lastUsedSeq === seq && current.targetKey === activeTargetKey;
       const nextSeenInLive = current.seenInLiveShell || activeSeenInLive;
-      if (!alreadyMostRecent || nextSeenInLive !== current.seenInLiveShell) {
+      if (
+        !alreadyMostRecent ||
+        nextSeenInLive !== current.seenInLiveShell ||
+        promotedDraftId !== current.promotedDraftId
+      ) {
         if (!alreadyMostRecent) seq += 1;
         deduped[activeIndex] = {
           instanceKey: current.instanceKey,
           targetKey: activeTargetKey,
           target: activeTarget,
+          ...(promotedDraftId !== undefined ? { promotedDraftId } : {}),
           lastUsedSeq: alreadyMostRecent ? current.lastUsedSeq : seq,
           seenInLiveShell: nextSeenInLive,
         };

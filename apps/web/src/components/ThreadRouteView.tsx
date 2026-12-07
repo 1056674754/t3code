@@ -13,7 +13,7 @@ import { BackgroundThreadContext, HiddenThreadContext } from "./chat/backgroundT
 import { Button } from "./ui/button";
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle } from "./ui/empty";
 import { SidebarInset } from "./ui/sidebar";
-import { useComposerDraftStore } from "../composerDraftStore";
+import { useComposerDraftStore, type DraftId } from "../composerDraftStore";
 import { useSidebarPendingFileDropStore } from "../sidebarPendingFileDropStore";
 import { useAnyEnvironmentHiding, useQuietThreadShell } from "../state/entities";
 import { environmentUnreachableAtom } from "../state/presentation";
@@ -79,10 +79,12 @@ export function ThreadRouteView({
   target,
   background = false,
   isActive = true,
+  promotedDraftId = null,
 }: {
   target: ThreadRouteTarget;
   background?: boolean;
   isActive?: boolean;
+  promotedDraftId?: DraftId | null | undefined;
 }) {
   const effectiveBackground = background || !isActive;
   const navigate = useNavigate();
@@ -112,6 +114,7 @@ export function ThreadRouteView({
   // The ChatView that carried a draft keeps its key through the redirect to its thread, and only
   // until the route leaves that thread, so later visits reuse the shared unkeyed ChatView.
   const [handoffKey, setHandoffKey] = useState<{ threadKey: string; key: string } | null>(null);
+  const effectiveServerDraftId = promotedDraftId ?? serverThreadDraftId;
   const nextHandoffKey =
     draftId !== null && draftSession === null && draftRedirect
       ? handoffKey?.key === draftId
@@ -119,8 +122,8 @@ export function ThreadRouteView({
         : { threadKey: scopedThreadKey(draftRedirect), key: draftId }
       : serverThreadRef && handoffKey?.threadKey === scopedThreadKey(serverThreadRef)
         ? handoffKey
-        : serverThreadRef && serverThreadDraftId
-          ? { threadKey: scopedThreadKey(serverThreadRef), key: serverThreadDraftId }
+        : serverThreadRef && effectiveServerDraftId
+          ? { threadKey: scopedThreadKey(serverThreadRef), key: effectiveServerDraftId }
           : null;
   if (nextHandoffKey !== handoffKey) {
     setHandoffKey(nextHandoffKey);

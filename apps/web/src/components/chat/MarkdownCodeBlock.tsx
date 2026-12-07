@@ -1,7 +1,7 @@
 import { useGT } from "gt-react";
 import { PlayIcon, WrapTextIcon, CheckIcon, CopyIcon } from "lucide-react";
 import { toHtml } from "hast-util-to-html";
-import React, { Suspense, use, useEffect, useId, useState, type ReactNode } from "react";
+import React, { Suspense, use, useEffect, useId, useRef, useState, type ReactNode } from "react";
 
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import { useClientSettings } from "../../hooks/useSettings";
@@ -343,6 +343,11 @@ interface UncachedShikiCodeBlockProps {
   preserveLines: boolean;
 }
 
+interface WorkerHighlightedState {
+  readonly code: string;
+  readonly result: WorkerHighlightResult;
+}
+
 function WorkerShikiCodeBlock({
   code,
   language,
@@ -352,13 +357,31 @@ function WorkerShikiCodeBlock({
   preserveLines,
 }: UncachedShikiCodeBlockProps) {
   const streamKey = useId();
-  const [highlighted, setHighlighted] = useState<WorkerHighlightResult | null>(null);
+  const mountedRef = useRef(false);
+  const configKeyRef = useRef("");
+  const requestSeqRef = useRef(0);
+  const appliedSeqRef = useRef(0);
+  const [highlighted, setHighlighted] = useState<WorkerHighlightedState | null>(null);
   const [fallbackToMainThread, setFallbackToMainThread] = useState(false);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tracks mount lifetime and disposes the code block's incremental tokenizer in the Web Worker on unmount
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      disposeHighlightInWorker(streamKey);
+    };
+  }, [streamKey]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- offloads code syntax highlighting to the markdown Web Worker with latest-wins deduplication
   useEffect(() => {
-    if (fallbackToMainThread) return;
-    let active = true;
+    if (fallbackToMainThread) {
+      configKeyRef.current = "";
+      return;
+    }
+    const configKey = `${language}\u0000${themeName}\u0000${preserveLines ? "1" : "0"}`;
+    configKeyRef.current = configKey;
+    const seq = ++requestSeqRef.current;
     const customTheme = resolveWorkerSyntaxTheme(themeName);
     void highlightCodeInWorker({
       key: streamKey,
@@ -368,21 +391,21 @@ function WorkerShikiCodeBlock({
       customTheme,
       incremental: preserveLines,
     }).then((outcome) => {
-      if (!active) return;
+      if (!mountedRef.current || configKeyRef.current !== configKey) return;
       if (outcome.status === "ok") {
+        if (seq <= appliedSeqRef.current) return;
+        if (!isStreaming && seq !== requestSeqRef.current) return;
+        appliedSeqRef.current = seq;
         const result = outcome.value;
         if (!isStreaming) {
           const html = result.kind === "html" ? result.html : toHtml(result.root);
           highlightedCodeCache.set(cacheKey, html, estimateHighlightedSize(html, cacheKey));
         }
-        setHighlighted(result);
+        setHighlighted({ code, result });
       } else if (outcome.status === "unavailable") {
         setFallbackToMainThread(true);
       }
     });
-    return () => {
-      active = false;
-    };
   }, [
     cacheKey,
     code,
@@ -393,9 +416,6 @@ function WorkerShikiCodeBlock({
     streamKey,
     themeName,
   ]);
-
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- disposes the code block's incremental tokenizer in the Web Worker on unmount
-  useEffect(() => () => disposeHighlightInWorker(streamKey), [streamKey]);
 
   if (fallbackToMainThread) {
     // Isolate fallback suspension so React unmounts the worker placeholder
@@ -420,7 +440,10 @@ function WorkerShikiCodeBlock({
     );
   }
 
-  if (highlighted === null) {
+  const activeResult =
+    highlighted !== null && (isStreaming || highlighted.code === code) ? highlighted.result : null;
+
+  if (activeResult === null) {
     return (
       <pre className="diffs" tabIndex={0}>
         <code>{code}</code>
@@ -428,11 +451,11 @@ function WorkerShikiCodeBlock({
     );
   }
 
-  return highlighted.kind === "html" ? (
-    <div className="chat-markdown-shiki" dangerouslySetInnerHTML={{ __html: highlighted.html }} />
+  return activeResult.kind === "html" ? (
+    <div className="chat-markdown-shiki" dangerouslySetInnerHTML={{ __html: activeResult.html }} />
   ) : (
     <div className="chat-markdown-shiki">
-      <HighlightedCodeLines root={highlighted.root} />
+      <HighlightedCodeLines root={activeResult.root} />
     </div>
   );
 }

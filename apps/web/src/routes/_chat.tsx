@@ -93,8 +93,11 @@ function useWarmThreadCache(shownTarget: ThreadRouteTarget | null): {
       warmThreadKeys.add(scopedThreadKey(entry.target.threadRef));
     } else {
       const draft = draftThreadsByThreadKey[entry.target.draftId];
-      if (draft) {
-        warmThreadKeys.add(scopedThreadKey(scopeThreadRef(draft.environmentId, draft.threadId)));
+      const ref = draft
+        ? scopeThreadRef(draft.environmentId, draft.threadId)
+        : promotedDraftRedirects[entry.target.draftId];
+      if (ref) {
+        warmThreadKeys.add(scopedThreadKey(ref));
       }
     }
   }
@@ -121,6 +124,7 @@ function ChatRouteLayout() {
                 target={entry.target}
                 background={modalOpen || !isActive}
                 isActive={isActive}
+                promotedDraftId={entry.promotedDraftId ?? null}
               />
             </Activity>
           );

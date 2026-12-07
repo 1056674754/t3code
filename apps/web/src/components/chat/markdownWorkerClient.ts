@@ -15,7 +15,9 @@ import {
 } from "./markdownWorkerProtocol";
 
 export interface WorkerProjectionResult {
+  readonly key: string;
   readonly optionsKey: string;
+  readonly text: string;
   readonly blocks: ReadonlyArray<MarkdownProjectedBlock>;
 }
 
@@ -31,8 +33,9 @@ type WorkerOutcome<T> =
 const SUPERSEDED: WorkerOutcome<never> = { status: "superseded" };
 const UNAVAILABLE: WorkerOutcome<never> = { status: "unavailable" };
 
-interface LaneResolver<T> {
+interface LaneResolver<Payload, T> {
   readonly id: number;
+  readonly payload: Payload;
   readonly resolve: (outcome: WorkerOutcome<T>) => void;
 }
 
@@ -57,7 +60,7 @@ interface HighlightPayload {
 }
 
 interface LaneState<Payload, T> {
-  inFlight: LaneResolver<T> | null;
+  inFlight: LaneResolver<Payload, T> | null;
   queued: QueuedTask<Payload, T> | null;
 }
 
@@ -67,7 +70,9 @@ interface ClientHighlightState {
 }
 
 interface ClientProjectionState {
+  key: string;
   optionsKey: string;
+  text: string;
   blocks: ReadonlyArray<MarkdownProjectedBlock>;
 }
 
@@ -149,7 +154,7 @@ function flushProjectLane(key: string, lane: LaneState<ProjectPayload, WorkerPro
     return;
   }
   const id = ++nextRequestId;
-  lane.inFlight = { id, resolve: next.resolve };
+  lane.inFlight = { id, payload: next.payload, resolve: next.resolve };
   try {
     postProject(activeWorker, key, next.payload, id);
   } catch {
@@ -172,7 +177,7 @@ function flushHighlightLane(key: string, lane: LaneState<HighlightPayload, Worke
     return;
   }
   const id = ++nextRequestId;
-  lane.inFlight = { id, resolve: next.resolve };
+  lane.inFlight = { id, payload: next.payload, resolve: next.resolve };
   try {
     postHighlight(activeWorker, key, next.payload, id);
   } catch {
@@ -196,7 +201,9 @@ function handleWorkerMessage(event: MessageEvent<MarkdownWorkerResponse>) {
       response.blocks,
     );
     const nextState: ClientProjectionState = {
+      key: response.key,
       optionsKey: response.optionsKey,
+      text: resolver.payload.text,
       blocks,
     };
     projectionStates.set(response.key, nextState);
@@ -322,7 +329,7 @@ export function projectMarkdownInWorker(input: {
       return;
     }
     const id = ++nextRequestId;
-    lane.inFlight = { id, resolve };
+    lane.inFlight = { id, payload, resolve };
     try {
       postProject(activeWorker, input.key, payload, id);
     } catch {
@@ -377,7 +384,7 @@ export function highlightCodeInWorker(input: {
       return;
     }
     const id = ++nextRequestId;
-    lane.inFlight = { id, resolve };
+    lane.inFlight = { id, payload, resolve };
     try {
       postHighlight(activeWorker, input.key, payload, id);
     } catch {
