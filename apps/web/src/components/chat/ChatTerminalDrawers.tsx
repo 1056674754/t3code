@@ -4,7 +4,7 @@ import {
   scopedThreadKey,
   scopeThreadRef,
 } from "@t3tools/client-runtime/environment";
-import { useState } from "react";
+import { use, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { useComposerDraftStore } from "../../composerDraftStore";
 import type { TerminalContextSelection } from "../../lib/terminalContext";
@@ -19,6 +19,7 @@ import {
   PersistentThreadTerminalDrawer,
   type PersistentTerminalLaunchContext,
 } from "../PersistentThreadTerminals";
+import { HiddenThreadContext, WarmThreadCacheKeysContext } from "./backgroundThread";
 
 interface ChatTerminalDrawersProps {
   readonly activeThreadKey: string | null;
@@ -40,6 +41,8 @@ interface ChatTerminalDrawersProps {
  */
 export function ChatTerminalDrawers(props: ChatTerminalDrawersProps) {
   const { activeThreadKey } = props;
+  const hiddenThread = use(HiddenThreadContext);
+  const warmThreadCacheKeys = use(WarmThreadCacheKeysContext);
   const openTerminalThreadKeys = useTerminalUiStateStore(
     useShallow((state) =>
       Object.entries(state.terminalUiStateByThreadKey).flatMap(
@@ -66,7 +69,12 @@ export function ChatTerminalDrawers(props: ChatTerminalDrawersProps) {
   const [mountedTerminalThreadKeys, setMountedTerminalThreadKeys] = useState<string[]>([]);
   const existingOpenTerminalThreadKeys = (() => {
     const existingThreadKeys = new Set<string>([...serverThreadKeys, ...draftThreadKeys]);
-    return openTerminalThreadKeys.filter((nextThreadKey) => existingThreadKeys.has(nextThreadKey));
+    return openTerminalThreadKeys.filter((nextThreadKey) => {
+      if (!existingThreadKeys.has(nextThreadKey)) return false;
+      if (warmThreadCacheKeys === null) return true;
+      if (hiddenThread) return nextThreadKey === activeThreadKey;
+      return nextThreadKey === activeThreadKey || !warmThreadCacheKeys.has(nextThreadKey);
+    });
   })();
   const reconciledMountedTerminalThreadKeys = reconcileMountedTerminalThreadIds({
     currentThreadIds: mountedTerminalThreadKeys,

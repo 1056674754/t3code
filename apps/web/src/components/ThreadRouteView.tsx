@@ -78,10 +78,13 @@ export function useThreadLoadFailure(
 export function ThreadRouteView({
   target,
   background = false,
+  isActive = true,
 }: {
   target: ThreadRouteTarget;
   background?: boolean;
+  isActive?: boolean;
 }) {
+  const effectiveBackground = background || !isActive;
   const navigate = useNavigate();
   // Matches still name the thread being left while a navigation away from it loads.
   const navigating = useRouterState({ select: (state) => state.isLoading });
@@ -179,11 +182,11 @@ export function ThreadRouteView({
       const { clearPendingFileDropsForThread } = useSidebarPendingFileDropStore.getState();
       clearPendingFileDropsForThread(target.threadRef);
       // A navigation under way, such as archive opening the project's draft, is not replaced.
-      if (!background && !navigating) {
+      if (!effectiveBackground && !navigating) {
         void navigate({ to: "/", replace: true });
       }
     }
-  }, [background, bootstrapComplete, navigate, navigating, renderState, target]);
+  }, [bootstrapComplete, effectiveBackground, navigate, navigating, renderState, target]);
 
   let view: React.ReactNode = null;
   let redirect: React.ReactNode = null;
@@ -262,12 +265,12 @@ export function ThreadRouteView({
   return (
     <SidebarInset
       className="h-svh min-h-0 overflow-hidden overscroll-y-none md:h-dvh"
-      inert={background}
+      inert={effectiveBackground}
     >
-      <BackgroundThreadContext value={background}>
-        <HiddenThreadContext value={background}>{view}</HiddenThreadContext>
+      <BackgroundThreadContext value={effectiveBackground}>
+        <HiddenThreadContext value={effectiveBackground}>{view}</HiddenThreadContext>
       </BackgroundThreadContext>
-      {background ? null : redirect}
+      {effectiveBackground ? null : redirect}
     </SidebarInset>
   );
 }
