@@ -3,10 +3,12 @@ import { KiroSettings } from "../settings.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
-import type * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
+import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
+import { makeKiroAuth } from "./auth.ts";
 import {
   defaultProviderContinuationIdentity,
   type ProviderDriver,
@@ -82,20 +84,62 @@ export const KiroDriver: ProviderDriver<KiroSettings, KiroDriverEnv> = {
   }) {
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
     const crypto = yield* SecureRandom.SecureRandom;
+    const host = yield* ProviderHost.ProviderHost;
     const processEnv = yield* mergeProviderInstanceEnvironment(
       environment,
       yield* HostProcess.Environment,
     );
+    const baseKiroApiKey = processEnv.KIRO_API_KEY;
+    const applyStoredCredentials = (stored: { readonly kiroApiKey: string } | null) => {
+      if (stored?.kiroApiKey) {
+        processEnv.KIRO_API_KEY = stored.kiroApiKey;
+      } else if (baseKiroApiKey !== undefined) {
+        processEnv.KIRO_API_KEY = baseKiroApiKey;
+      } else {
+        delete processEnv.KIRO_API_KEY;
+      }
+    };
+    const credentials = yield* host.credentials("kiro", instanceId);
+    const initialStoredCredentials = yield* credentials.get.pipe(
+      Effect.map((raw) => {
+        if (Option.isNone(raw)) return null;
+        try {
+          const parsed = JSON.parse(new TextDecoder().decode(raw.value)) as {
+            readonly kiroApiKey?: unknown;
+          };
+          return typeof parsed.kiroApiKey === "string" ? { kiroApiKey: parsed.kiroApiKey } : null;
+        } catch {
+          return null;
+        }
+      }),
+      Effect.catchCause(() => Effect.succeed(null)),
+    );
+    applyStoredCredentials(initialStoredCredentials);
+    const adapterEnvironment = [
+      ...environment,
+      ...(initialStoredCredentials?.kiroApiKey && !baseKiroApiKey
+        ? [
+            {
+              name: "KIRO_API_KEY",
+              value: initialStoredCredentials.kiroApiKey,
+              sensitive: true,
+            },
+          ]
+        : []),
+    ];
     const continuationIdentity = defaultProviderContinuationIdentity({
       driverKind: DRIVER_KIND,
       instanceId,
     });
-    const stampIdentity = withInstanceIdentity({
-      instanceId,
-      driverKind: DRIVER_KIND,
-      displayName,
-      accentColor,
-      continuationGroupKey: continuationIdentity.continuationKey,
+    const stampIdentity = (draft: Parameters<ReturnType<typeof withInstanceIdentity>>[0]) => ({
+      ...withInstanceIdentity({
+        instanceId,
+        driverKind: DRIVER_KIND,
+        displayName,
+        accentColor,
+        continuationGroupKey: continuationIdentity.continuationKey,
+      })(draft),
+      setup: { canAuthenticate: true, canInstall: false },
     });
     const effectiveConfig = {
       ...config,
@@ -136,7 +180,7 @@ export const KiroDriver: ProviderDriver<KiroSettings, KiroDriverEnv> = {
         instanceId,
         displayName,
         accentColor,
-        environment,
+        environment: adapterEnvironment,
         enabled,
         config: effectiveConfig,
       })
@@ -152,6 +196,17 @@ export const KiroDriver: ProviderDriver<KiroSettings, KiroDriverEnv> = {
         ),
       );
 
+    const refreshAfterAuthChange = snapshot.refresh.pipe(Effect.ignore);
+    const kiroAuth = yield* makeKiroAuth({
+      instanceId,
+      binaryPath: effectiveConfig.binaryPath,
+      processEnv,
+      credentials,
+      onCredentialsChanged: (stored) => Effect.sync(() => applyStoredCredentials(stored)),
+      onAuthenticated: refreshAfterAuthChange,
+      onSignedOut: refreshAfterAuthChange,
+    });
+
     return {
       instanceId,
       driverKind: DRIVER_KIND,
@@ -162,6 +217,7 @@ export const KiroDriver: ProviderDriver<KiroSettings, KiroDriverEnv> = {
       snapshot,
       orchestrationAdapter,
       textGeneration: unsupportedTextGeneration,
+      auth: kiroAuth.controller,
     } satisfies ProviderInstance;
   }),
 };

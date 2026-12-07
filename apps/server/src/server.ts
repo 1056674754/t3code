@@ -146,6 +146,9 @@ import * as ManagedPolicy from "./policy/ManagedPolicy.ts";
 import * as ProjectEnrichmentService from "./project/ProjectEnrichmentService.ts";
 import * as NativeAppIconResolver from "./assets/NativeAppIconResolver.ts";
 import * as AntigravityInstallation from "./provider/AntigravityInstallation.ts";
+import * as ClaudeInstallation from "./provider/ClaudeInstallation.ts";
+import * as FxInstallation from "./provider/FxInstallation.ts";
+import * as HarnessAutoUpdater from "./provider/HarnessAutoUpdater.ts";
 import * as ProviderInstallation from "./provider/providerInstallation.ts";
 import * as VendorCliInstallation from "./provider/VendorCliInstallation.ts";
 import * as CodexInstallation from "./provider/CodexInstallation.ts";
@@ -710,20 +713,17 @@ const layerThreadPullRequestWorker = Layer.effectDiscard(
 
 const layerProviderInstallationRefresh = Layer.effectDiscard(
   Effect.gen(function* () {
-    const antigravity = yield* AntigravityInstallation.AntigravityInstallation;
-    const codex = yield* CodexInstallation.CodexInstallation;
+    const providerInstallation = yield* ProviderInstallation.ProviderInstallation;
     const instances = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
     const providers = yield* ProviderRegistry.ProviderRegistry;
-    yield* Stream.merge(
-      antigravity.changes.pipe(
+    const versionStreams = (yield* providerInstallation.listInstallers).map((installer) =>
+      installer.changes.pipe(
         Stream.changesWith((a, b) => a.installedVersion === b.installedVersion),
         Stream.drop(1),
       ),
-      codex.changes.pipe(
-        Stream.changesWith((a, b) => a.installedVersion === b.installedVersion),
-        Stream.drop(1),
-      ),
-    ).pipe(
+    );
+    if (versionStreams.length === 0) return;
+    yield* Stream.mergeAll(versionStreams, { concurrency: "unbounded" }).pipe(
       Stream.runForEach((state) =>
         instances.listInstances.pipe(
           Effect.flatMap((entries) =>
@@ -739,6 +739,13 @@ const layerProviderInstallationRefresh = Layer.effectDiscard(
     );
   }),
 );
+
+const layerHarnessAutoUpdater = Layer.effectDiscard(
+  Effect.gen(function* () {
+    const updater = yield* HarnessAutoUpdater.HarnessAutoUpdater;
+    yield* updater.start();
+  }),
+).pipe(Layer.provide(HarnessAutoUpdater.layer), Layer.provide(ProjectionStoreV2.layer));
 
 // The desktop app and the background service start the server again after it exits.
 const layerServerRestart = Layer.effect(
@@ -800,8 +807,9 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
     }),
   ).pipe(Layer.provide(OrchestrationMilestones.layer), Layer.provide(ProjectionStoreV2.layer)),
   ProviderUsageLimitsIngestion.layer,
-  layerProviderInstallationRefresh,
-  ProviderInstallation.layer,
+  Layer.mergeAll(layerProviderInstallationRefresh, layerHarnessAutoUpdater).pipe(
+    Layer.provideMerge(ProviderInstallation.layer),
+  ),
   ReplayMarkers.layer,
   Layer.effectDiscard(ProjectSettingsOverrideSweep.sweep),
 ).pipe(
@@ -844,6 +852,8 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
         Layer.provide(layerServerSettings),
       ),
       CodexInstallation.CodexInstallation.layer,
+      ClaudeInstallation.ClaudeInstallation.layer,
+      FxInstallation.FxInstallation.layer,
       VendorCliInstallation.layer,
     ),
   ),

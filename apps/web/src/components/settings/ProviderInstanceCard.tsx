@@ -71,6 +71,7 @@ import { UsageAccessReads } from "../usage/UsageAccessReads";
 import { SettingResetButton, SettingsRow, SettingsSection } from "./settingsLayout";
 import { AcpSessionManagementSection } from "./AcpSessionManagementSection";
 import { FoldedSettingsSection } from "./FoldedSettingsSection";
+import { isManagedHarnessDriver, ManagedHarnessRuntimeRow } from "./ManagedHarnessRuntimeRow";
 import { readCodexSetupMode } from "./CodexSetupSection.logic";
 import {
   type CustomModelSave,
@@ -761,6 +762,8 @@ interface ProviderInstanceCardProps {
   readonly headerAction?: ReactNode | undefined;
   readonly setup?: ReactNode;
   readonly runtime?: ReactNode;
+  readonly managedHarnessPinnedVersion?: string | null | undefined;
+  readonly onPinManagedHarnessVersion?: ((version: string | null) => void) | undefined;
   readonly hiddenModels: ReadonlyArray<string>;
   readonly favoriteModels: ReadonlyArray<string>;
   readonly modelOrder: ReadonlyArray<string>;
@@ -835,6 +838,8 @@ export function ProviderInstanceCard({
   headerAction,
   setup,
   runtime,
+  managedHarnessPinnedVersion,
+  onPinManagedHarnessVersion,
   hiddenModels,
   favoriteModels,
   modelOrder,
@@ -1414,6 +1419,25 @@ export function ProviderInstanceCard({
     />
   );
 
+  const hasRuntimeFields =
+    !driverOption || deriveProviderSettingsFields(driverOption, undefined, m).length > 0;
+  const managedHarnessNode =
+    environmentId !== undefined &&
+    driverKind !== null &&
+    isManagedHarnessDriver(driverKind) &&
+    onPinManagedHarnessVersion !== undefined ? (
+      <ManagedHarnessRuntimeRow
+        environmentId={environmentId}
+        instanceId={instanceId}
+        driver={driverKind}
+        label={driverOption?.label ?? displayName}
+        liveProvider={liveProvider}
+        pinnedVersion={managedHarnessPinnedVersion ?? null}
+        readOnly={readOnly}
+        onPinVersion={onPinManagedHarnessVersion}
+      />
+    ) : null;
+
   return (
     <>
       <SettingsSection title={displayName} icon={titleIconNode} headerAction={editorHeaderAction}>
@@ -1508,17 +1532,19 @@ export function ProviderInstanceCard({
             title={gt`Runtime`}
             headerPlacement="outside"
           >
+            {managedHarnessNode}
             {runtime ?? runtimeFields}
           </FoldedSettingsSection>
         </div>
-      ) : !driverOption || deriveProviderSettingsFields(driverOption, undefined, m).length > 0 ? (
+      ) : managedHarnessNode !== null || hasRuntimeFields ? (
         <SettingsSection
           title={gt`Runtime`}
           inert={readOnly}
           aria-disabled={readOnly || undefined}
           className={readOnly ? "opacity-50 select-none" : undefined}
         >
-          {runtimeFields}
+          {managedHarnessNode}
+          {hasRuntimeFields ? runtimeFields : null}
         </SettingsSection>
       ) : null}
 

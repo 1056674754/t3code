@@ -1,0 +1,367 @@
+import { useAtomValue } from "@effect/atom-react";
+import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import {
+  isAtomCommandInterrupted,
+  squashAtomCommandFailure,
+  type AtomCommandResult,
+} from "@t3tools/client-runtime/state/runtime";
+import {
+  type EnvironmentId,
+  ProviderDriverKind,
+  type ProviderInstanceId,
+  type ServerProvider,
+} from "@t3tools/contracts";
+import { compareSemverVersions } from "@t3tools/shared/semver";
+import { T, useGT, useMessages, Var } from "gt-react";
+import { useRef, useState } from "react";
+
+import { m } from "~/i18n/messages";
+import { useEnvironmentQuery } from "../../state/query";
+import { serverEnvironment } from "../../state/server";
+import { useAtomCommand } from "../../state/use-atom-command";
+import { Badge } from "../ui/badge";
+import { Button } from "../ui/button";
+import { Input } from "../ui/input";
+import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
+import { SettingsRow } from "./settingsLayout";
+
+const CUSTOM_PIN_VALUE = "__custom__";
+const SEMVER_PATTERN = /^\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?$/u;
+
+export const MANAGED_HARNESS_DRIVERS: ReadonlyArray<ProviderDriverKind> = [
+  ProviderDriverKind.make("codex"),
+  ProviderDriverKind.make("antigravity"),
+  ProviderDriverKind.make("opencode"),
+  ProviderDriverKind.make("claudeAgent"),
+  ProviderDriverKind.make("fx"),
+];
+
+const MANAGED_HARNESS_DRIVER_SET: ReadonlySet<string> = new Set(MANAGED_HARNESS_DRIVERS);
+
+export function isManagedHarnessDriver(driver: ProviderDriverKind | string): boolean {
+  return MANAGED_HARNESS_DRIVER_SET.has(driver);
+}
+
+export function ManagedHarnessRuntimeRow({
+  environmentId,
+  instanceId,
+  driver,
+  label,
+  liveProvider,
+  pinnedVersion,
+  readOnly,
+  onPinVersion,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly instanceId: ProviderInstanceId;
+  readonly driver: ProviderDriverKind;
+  readonly label: string;
+  readonly liveProvider: ServerProvider | undefined;
+  readonly pinnedVersion: string | null;
+  readonly readOnly: boolean;
+  readonly onPinVersion: (version: string | null) => void;
+}) {
+  const gt = useGT();
+  const messages = useMessages();
+  const target = { environmentId, input: { instanceId } };
+  const installQuery = useEnvironmentQuery(
+    serverEnvironment.providerInstallState(target),
+    messages,
+  );
+  const installation = installQuery.data;
+
+  const commandOptions = { reportFailure: false, reportDefect: false };
+  const startInstall = useAtomCommand(serverEnvironment.startProviderInstall, commandOptions);
+  const cancelInstall = useAtomCommand(serverEnvironment.cancelProviderInstall, commandOptions);
+  const canStartInstall = useAtomValue(
+    serverEnvironment.startProviderInstall.permissionAtom(environmentId),
+  );
+  const canCancelInstall = useAtomValue(
+    serverEnvironment.cancelProviderInstall.permissionAtom(environmentId),
+  );
+
+  const [pending, setPending] = useState(false);
+  const pendingRef = useRef(false);
+  const [error, setError] = useState<string | null>(null);
+  const [editingCustomPin, setEditingCustomPin] = useState(false);
+  const [customVersionInput, setCustomVersionInput] = useState(pinnedVersion ?? "");
+
+  const isUnavailable = installQuery.error !== null && installation === null;
+  const isActive =
+    installation?.phase === "downloading" ||
+    installation?.phase === "extracting" ||
+    installation?.phase === "verifying";
+  const installedVersion = installation?.installedVersion ?? liveProvider?.version ?? null;
+  const latestVersion = installation?.latestVersion ?? installation?.version ?? null;
+  const effectivePin = pinnedVersion ?? installation?.pinnedVersion ?? null;
+  const updateAvailable =
+    effectivePin === null &&
+    (Boolean(installation?.updateAvailable) ||
+      (installedVersion !== null &&
+        latestVersion !== null &&
+        compareSemverVersions(latestVersion, installedVersion) > 0));
+  const pinMismatch =
+    effectivePin !== null && installedVersion !== null && installedVersion !== effectivePin;
+
+  const versionChoices = [
+    ...new Set(
+      [
+        ...(installation?.availableVersions ?? []),
+        installedVersion,
+        latestVersion,
+        effectivePin,
+      ].filter((value): value is string => Boolean(value)),
+    ),
+  ];
+
+  async function runCommand<A, E>(request: () => Promise<AtomCommandResult<A, E>>) {
+    if (pendingRef.current) return;
+    pendingRef.current = true;
+    setPending(true);
+    setError(null);
+    let result: AtomCommandResult<A, E> | null = null;
+    let thrown: unknown = null;
+    try {
+      result = await request();
+    } catch (cause) {
+      thrown = cause;
+    }
+    if (thrown !== null) {
+      setError(
+        thrown instanceof Error
+          ? (thrownErrorMessage(thrown, m) ?? thrown.message)
+          : gt`Managed harness operation failed.`,
+      );
+    } else if (result && result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+      const failure = squashAtomCommandFailure(result);
+      setError(
+        failure instanceof Error
+          ? (thrownErrorMessage(failure, m) ?? failure.message)
+          : gt`Managed harness operation failed.`,
+      );
+    }
+    pendingRef.current = false;
+    setPending(false);
+  }
+
+  function handleVersionSelect(nextValue: string | null) {
+    if (nextValue === null || nextValue === "") {
+      setEditingCustomPin(false);
+      onPinVersion(null);
+      return;
+    }
+    if (nextValue === CUSTOM_PIN_VALUE) {
+      setCustomVersionInput(effectivePin ?? installedVersion ?? latestVersion ?? "");
+      setEditingCustomPin(true);
+      return;
+    }
+    setEditingCustomPin(false);
+    onPinVersion(nextValue);
+  }
+
+  function commitCustomPin() {
+    const trimmed = customVersionInput.trim().replace(/^v/u, "");
+    if (!SEMVER_PATTERN.test(trimmed)) {
+      setError(gt`Enter a valid semantic version such as 1.2.3.`);
+      return;
+    }
+    setError(null);
+    setEditingCustomPin(false);
+    onPinVersion(trimmed);
+  }
+
+  const progressText =
+    installation?.phase === "downloading"
+      ? installation.totalBytes !== null && installation.totalBytes > 0
+        ? gt`Downloading ${{ downloaded: (installation.downloadedBytes / 1_000_000).toFixed(1) }} MB of ${{ total: (installation.totalBytes / 1_000_000).toFixed(1) }} MB`
+        : gt`Downloading ${{ downloaded: (installation.downloadedBytes / 1_000_000).toFixed(1) }} MB`
+      : installation?.phase === "extracting"
+        ? gt`Extracting`
+        : installation?.phase === "verifying"
+          ? gt`Verifying`
+          : null;
+
+  const canMutate = !readOnly && canStartInstall && !isUnavailable;
+  const actionLabel =
+    installedVersion === null
+      ? gt`Install`
+      : updateAvailable || pinMismatch
+        ? gt`Update now`
+        : gt`Reinstall`;
+
+  return (
+    <SettingsRow
+      title={
+        <span className="inline-flex flex-wrap items-center gap-1.5">
+          <span>
+            <T>Managed runtime</T>
+          </span>
+          {installedVersion ? (
+            <Badge size="sm" variant="secondary">
+              <T>
+                v<Var>{installedVersion}</Var>
+              </T>
+            </Badge>
+          ) : (
+            <Badge size="sm" variant="outline">
+              <T>Not installed</T>
+            </Badge>
+          )}
+          {updateAvailable && latestVersion ? (
+            <Badge size="sm" variant="info">
+              <T>
+                Update v<Var>{latestVersion}</Var>
+              </T>
+            </Badge>
+          ) : null}
+          {effectivePin ? (
+            <Badge size="sm" variant="warning">
+              <T>
+                Pinned v<Var>{effectivePin}</Var>
+              </T>
+            </Badge>
+          ) : null}
+        </span>
+      }
+      description={
+        progressText ? (
+          <span className="tabular-nums">{progressText}</span>
+        ) : isUnavailable ? (
+          gt`Managed installation is not registered for ${{ harness: label }} on this server.`
+        ) : effectivePin ? (
+          gt`Pinned to v${{ version: effectivePin }}. Background auto-updates are paused.`
+        ) : latestVersion ? (
+          gt`Tracks latest release (v${{ version: latestVersion }}).`
+        ) : (
+          gt`Tracks latest release automatically.`
+        )
+      }
+      status={
+        isActive &&
+        installation?.phase === "downloading" &&
+        installation.totalBytes !== null &&
+        installation.totalBytes > 0 ? (
+          <progress
+            aria-label={gt`${{ harness: label }} download progress`}
+            className="block h-1 w-full appearance-none overflow-hidden rounded-full bg-muted [&::-moz-progress-bar]:rounded-full [&::-moz-progress-bar]:bg-primary [&::-webkit-progress-bar]:rounded-full [&::-webkit-progress-bar]:bg-muted [&::-webkit-progress-value]:rounded-full [&::-webkit-progress-value]:bg-primary"
+            value={installation.downloadedBytes}
+            max={installation.totalBytes}
+          />
+        ) : error ? (
+          <p role="alert" className="text-destructive [overflow-wrap:anywhere]">
+            {error}
+          </p>
+        ) : installation?.phase === "failed" && installation.message ? (
+          <p className="text-muted-foreground [overflow-wrap:anywhere]">{installation.message}</p>
+        ) : undefined
+      }
+      control={
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          {editingCustomPin ? (
+            <div className="flex items-center gap-1.5">
+              <Input
+                size="sm"
+                font="mono"
+                className="w-28"
+                aria-label={gt`Pin ${{ harness: label }} version`}
+                placeholder={gt`e.g. 1.2.3`}
+                value={customVersionInput}
+                onChange={(event) => setCustomVersionInput(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") {
+                    event.preventDefault();
+                    commitCustomPin();
+                  } else if (event.key === "Escape") {
+                    setEditingCustomPin(false);
+                    setError(null);
+                  }
+                }}
+              />
+              <Button size="sm" variant="outline" disabled={readOnly} onClick={commitCustomPin}>
+                <T>Pin</T>
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => {
+                  setEditingCustomPin(false);
+                  setError(null);
+                }}
+              >
+                <T>Cancel</T>
+              </Button>
+            </div>
+          ) : (
+            <Select
+              value={effectivePin ?? ""}
+              disabled={readOnly || isActive}
+              onValueChange={handleVersionSelect}
+            >
+              <SelectTrigger
+                size="sm"
+                aria-label={gt`${{ harness: label }} version policy`}
+                className="w-44"
+              >
+                <SelectValue>
+                  {effectivePin
+                    ? gt`Pinned v${{ version: effectivePin }}`
+                    : gt`Latest (auto-update)`}
+                </SelectValue>
+              </SelectTrigger>
+              <SelectPopup>
+                <SelectItem value="">
+                  <T>Latest (auto-update)</T>
+                </SelectItem>
+                {versionChoices.map((version) => (
+                  <SelectItem key={`${driver}:${version}`} value={version}>
+                    {`v${version}`}
+                  </SelectItem>
+                ))}
+                <SelectItem value={CUSTOM_PIN_VALUE}>
+                  <T>Pin specific version…</T>
+                </SelectItem>
+              </SelectPopup>
+            </Select>
+          )}
+          <div className="flex min-w-24 justify-end">
+            {isActive && installation?.operationId ? (
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={pending || !canCancelInstall}
+                onClick={() => {
+                  const operationId = installation.operationId;
+                  if (!operationId) return;
+                  void runCommand(() =>
+                    cancelInstall({ environmentId, input: { instanceId, operationId } }),
+                  );
+                }}
+              >
+                <T>Cancel</T>
+              </Button>
+            ) : (
+              <Button
+                size="sm"
+                variant={updateAvailable || pinMismatch ? "default" : "outline"}
+                disabled={pending || !canMutate}
+                onClick={() =>
+                  void runCommand(() =>
+                    startInstall({
+                      environmentId,
+                      input: {
+                        instanceId,
+                        ...(effectivePin ? { version: effectivePin } : {}),
+                      },
+                    }),
+                  )
+                }
+              >
+                {actionLabel}
+              </Button>
+            )}
+          </div>
+        </div>
+      }
+    />
+  );
+}

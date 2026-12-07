@@ -627,6 +627,9 @@ export function useSettingsRestore(onRestored?: () => void) {
     ...(settings.enableProviderUpdateChecks !== DEFAULT_UNIFIED_SETTINGS.enableProviderUpdateChecks
       ? [gt`Provider update checks`]
       : []),
+    ...(settings.autoUpdateManagedHarnesses !== DEFAULT_UNIFIED_SETTINGS.autoUpdateManagedHarnesses
+      ? [gt`Auto-update managed harnesses`]
+      : []),
     ...(settings.continueThreadsAfterServerUpdate !==
     DEFAULT_UNIFIED_SETTINGS.continueThreadsAfterServerUpdate
       ? [gt`Continue threads after restarts`]
@@ -762,6 +765,7 @@ export function useSettingsRestore(onRestored?: () => void) {
       snoozePresets: DEFAULT_UNIFIED_SETTINGS.snoozePresets,
       responseStreamingMode: DEFAULT_UNIFIED_SETTINGS.responseStreamingMode,
       enableProviderUpdateChecks: DEFAULT_UNIFIED_SETTINGS.enableProviderUpdateChecks,
+      autoUpdateManagedHarnesses: DEFAULT_UNIFIED_SETTINGS.autoUpdateManagedHarnesses,
       continueThreadsAfterServerUpdate: DEFAULT_UNIFIED_SETTINGS.continueThreadsAfterServerUpdate,
       backgroundActivity: DEFAULT_UNIFIED_SETTINGS.backgroundActivity,
       keepAwakeWhileAgentsWork: DEFAULT_UNIFIED_SETTINGS.keepAwakeWhileAgentsWork,
@@ -2387,6 +2391,35 @@ export function MaintenanceSettingsPanel() {
                 updateSettings({ enableProviderUpdateChecks: Boolean(checked) })
               }
               aria-label={gt`Check provider versions`}
+            />
+          }
+        />
+        <SettingsRow
+          serverScoped
+          settingKeys={["autoUpdateManagedHarnesses"]}
+          title={gt`Auto-update managed harnesses`}
+          description={gt`Automatically update managed CLI runtimes in the background when idle. Pinned versions stay locked.`}
+          resetAction={
+            settings.autoUpdateManagedHarnesses !==
+            DEFAULT_UNIFIED_SETTINGS.autoUpdateManagedHarnesses ? (
+              <SettingResetButton
+                ariaLabel={gt`Reset auto-update managed harnesses to default`}
+                onClick={() =>
+                  updateSettings({
+                    autoUpdateManagedHarnesses: DEFAULT_UNIFIED_SETTINGS.autoUpdateManagedHarnesses,
+                  })
+                }
+              />
+            ) : null
+          }
+          control={
+            <ScopedSwitch
+              settingKeys={["autoUpdateManagedHarnesses"]}
+              checked={settings.autoUpdateManagedHarnesses}
+              onCheckedChange={(checked) =>
+                updateSettings({ autoUpdateManagedHarnesses: Boolean(checked) })
+              }
+              aria-label={gt`Auto-update managed harnesses`}
             />
           }
         />

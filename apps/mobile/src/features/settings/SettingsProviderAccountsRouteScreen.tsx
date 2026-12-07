@@ -37,6 +37,7 @@ import { SettingsScreen } from "./components/SettingsScreen";
 import { SettingsSection } from "./components/SettingsSection";
 import { AddClaudeAccount, ClaudeAccount } from "./ClaudeAccounts";
 import { CLAUDE_DRIVER } from "./claude-accounts";
+import { isManagedHarnessDriver, ManagedHarnessInlineRow } from "./ManagedHarnessInlineRow";
 import { useSettingsEnvironmentFilter, type SettingsTarget } from "./settings-environment-filter";
 
 export function SettingsProviderAccountsRouteScreen() {
@@ -527,6 +528,9 @@ function ProviderAccount({
             })().catch(() => setError(gt`Could not open the sign-in page.`));
           }}
         />
+      ) : null}
+      {provider.enabled && isManagedHarnessDriver(provider.driver) ? (
+        <ManagedHarnessInlineRow environment={environment} provider={provider} />
       ) : null}
     </View>
   );

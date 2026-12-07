@@ -96,12 +96,14 @@ import {
   EmptyTitle,
 } from "../ui/empty";
 import { ScrollArea } from "../ui/scroll-area";
+import { Switch } from "../ui/switch";
 import { Toggle, ToggleGroup } from "../ui/toggle-group";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import { AddProviderInstanceDialog } from "./AddProviderInstanceDialog";
 import { useManagedPolicy } from "~/state/managedPolicy";
 import { ExpandableText } from "./ExpandableText";
 import { IntervalSecondsField } from "./IntervalSecondsField";
+import { MANAGED_HARNESS_DRIVERS } from "./ManagedHarnessRuntimeRow";
 import { ProviderInstanceCard } from "./ProviderInstanceCard";
 import { useSecretSources } from "./SecretSourceInput";
 import { TextGeneratorsSettings } from "./TextGeneratorsSettings";
@@ -385,6 +387,7 @@ function ProviderSettingsPanelContent(target: ProviderSettingsTarget) {
     if (
       !target.scoped &&
       (searchTargetId === searchableSetting("provider-health-check-interval").id ||
+        searchTargetId === searchableSetting("auto-update-managed-harnesses").id ||
         searchTargetId === searchableSetting("usage-providers").id) &&
       !selectedEnvironmentCanRenderSettings &&
       searchableEnvironmentId !== undefined
@@ -599,6 +602,10 @@ export function EnvironmentProviderSettings({
   const refreshServerProviders = useAtomCommand(serverEnvironment.refreshProviders, {
     reportFailure: false,
   });
+  const checkProviderInstallUpdates = useAtomCommand(
+    serverEnvironment.checkProviderInstallUpdates,
+    { reportFailure: false, reportDefect: false },
+  );
   const updateProvider = useAtomCommand(serverEnvironment.updateProvider, {
     reportFailure: false,
   });
@@ -673,10 +680,20 @@ export function EnvironmentProviderSettings({
     setIsRefreshingProviders(true);
     const refreshedEnvironmentId = environmentId;
     void (async () => {
-      const result = await refreshServerProviders({
-        environmentId: refreshedEnvironmentId,
-        input: { refreshModels: true, reloadSecrets: true },
-      });
+      const [result] = await Promise.all([
+        refreshServerProviders({
+          environmentId: refreshedEnvironmentId,
+          input: { refreshModels: true, reloadSecrets: true },
+        }),
+        Promise.allSettled(
+          MANAGED_HARNESS_DRIVERS.map((driver) =>
+            checkProviderInstallUpdates({
+              environmentId: refreshedEnvironmentId,
+              input: { instanceId: defaultInstanceIdForDriver(driver) },
+            }),
+          ),
+        ),
+      ]);
       refreshingRef.current = false;
       setIsRefreshingProviders(false);
       if (result._tag === "Success") {
@@ -979,6 +996,12 @@ export function EnvironmentProviderSettings({
     },
   );
 
+  const pinManagedHarnessVersion = useStableCallback(
+    (driver: ProviderDriverKind, version: string | null) => {
+      updateSettings({ managedHarnessVersions: { [driver]: version } });
+    },
+  );
+
   const stableUpdateModelPreferences = useStableCallback(updateModelPreferences);
   const stableToggleModelFavorite = useStableCallback(toggleModelFavorite);
   const actions: ProviderInstanceRowActions = {
@@ -989,6 +1012,7 @@ export function EnvironmentProviderSettings({
     deleteInstance,
     resetDefaultInstance,
     writeProjectOverride,
+    pinManagedHarnessVersion,
     updateModelPreferences: stableUpdateModelPreferences,
     toggleModelFavorite: stableToggleModelFavorite,
     selectInstance: setSelectedInstanceId,
@@ -1034,6 +1058,7 @@ export function EnvironmentProviderSettings({
             : false
         }
         modelPreferences={settings.providerModelPreferences?.[row.instanceId]}
+        managedHarnessPinnedVersion={settings.managedHarnessVersions[row.driver] ?? null}
         favorites={favorites}
         actions={actions}
       />
@@ -1247,6 +1272,33 @@ export function EnvironmentProviderSettings({
             </div>
           }
         />
+        <SettingsRow
+          {...searchableSetting("auto-update-managed-harnesses")}
+          description={gt`Automatically update managed CLI runtimes in the background when idle. Pinned versions stay locked.`}
+          resetAction={
+            settings.autoUpdateManagedHarnesses !==
+              DEFAULT_UNIFIED_SETTINGS.autoUpdateManagedHarnesses && canWriteSettings ? (
+              <SettingResetButton
+                ariaLabel={gt`Reset auto-update managed harnesses to default`}
+                onClick={() =>
+                  updateSettings({
+                    autoUpdateManagedHarnesses: DEFAULT_UNIFIED_SETTINGS.autoUpdateManagedHarnesses,
+                  })
+                }
+              />
+            ) : null
+          }
+          control={
+            <Switch
+              checked={settings.autoUpdateManagedHarnesses}
+              disabled={!canWriteSettings}
+              onCheckedChange={(checked) =>
+                updateSettings({ autoUpdateManagedHarnesses: Boolean(checked) })
+              }
+              aria-label={gt`Auto-update managed harnesses`}
+            />
+          }
+        />
         <CompactIdleThreadsRow />
       </SettingsSection>
 
@@ -1290,6 +1342,7 @@ interface ProviderInstanceRowActions {
     instanceId: ProviderInstanceId,
     next: boolean | undefined,
   ) => void;
+  readonly pinManagedHarnessVersion: (driver: ProviderDriverKind, version: string | null) => void;
   readonly updateModelPreferences: ReturnType<typeof useUpdateEnvironmentModelPreferences>;
   readonly toggleModelFavorite: ReturnType<typeof useToggleEnvironmentModelFavorite>;
   readonly selectInstance: (instanceId: ProviderInstanceId) => void;
@@ -1316,6 +1369,7 @@ function ProviderInstanceRow({
   projectOverrideValue,
   projectOverrideEffectiveEnabled,
   modelPreferences,
+  managedHarnessPinnedVersion,
   favorites,
   actions,
 }: {
@@ -1338,6 +1392,7 @@ function ProviderInstanceRow({
   readonly modelPreferences:
     | { readonly hiddenModels: ReadonlyArray<string>; readonly modelOrder: ReadonlyArray<string> }
     | undefined;
+  readonly managedHarnessPinnedVersion: string | null;
   readonly favorites: UnifiedSettings["favorites"];
   readonly actions: ProviderInstanceRowActions;
 }) {
@@ -1406,6 +1461,12 @@ function ProviderInstanceRow({
             provider={liveProvider}
           />
         ) : undefined
+      }
+      managedHarnessPinnedVersion={managedHarnessPinnedVersion}
+      onPinManagedHarnessVersion={
+        mode === "editor"
+          ? (version) => actions.pinManagedHarnessVersion(driver, version)
+          : undefined
       }
       canWriteSettings={canWriteSettings}
       setup={
