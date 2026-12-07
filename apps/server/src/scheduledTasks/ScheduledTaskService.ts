@@ -72,7 +72,7 @@ import {
   isSameSchedule,
   nextScheduledRunAt,
 } from "./Schedule.ts";
-import { formatPromptWithGateOutput, runGateScript } from "./gateScript.ts";
+import { formatPromptWithGateOutput, type GateScriptResult, runGateScript } from "./gateScript.ts";
 import {
   redactHeaders,
   redactQuery,
@@ -119,6 +119,7 @@ const loggedWebhookPrompt = (prompt: string) =>
       : WEBHOOK_DELIVERY_LOG_PROMPT_LIMIT,
   );
 const WEBHOOK_MAX_QUEUED_PER_TASK = 20;
+const DUE_TASK_CONCURRENCY = 8;
 // Enforce the relay's per-task/minute limit here too; tunnel hostnames are public.
 const WEBHOOK_RATE_LIMIT_PER_MINUTE = 60;
 const LEGACY_DELIVERY_OUTCOMES: ReadonlySet<string> = new Set([
@@ -578,6 +579,8 @@ export const layer = Layer.effect(
       ReadonlyMap<ScheduledTaskId, ReadonlyArray<number>>
     >(new Map());
     const activeRuns = yield* Ref.make<ReadonlySet<ScheduledTaskId>>(new Set());
+    const dueGateInFlight = yield* Ref.make<ReadonlySet<ScheduledTaskId>>(new Set());
+    const dueGateSemaphore = yield* Semaphore.make(DUE_TASK_CONCURRENCY);
     // Notifications re-emit the full list; slow subscribers need only the newest dirty signal.
     const changesPubSub = yield* PubSub.sliding<void>(1);
     const dueTasks = DueHint.make();
@@ -890,6 +893,10 @@ export const layer = Layer.effect(
         readonly threadId: ThreadId;
         readonly messageId: MessageId;
       } | null;
+      readonly gate: {
+        readonly script: string;
+        readonly result: GateScriptResult;
+      } | null;
     }) =>
       sql`
         UPDATE scheduled_tasks
@@ -900,6 +907,20 @@ export const layer = Layer.effect(
             pending_outcome_thread_id = ${input.pendingOutcome?.threadId ?? null},
             pending_outcome_message_id = ${input.pendingOutcome?.messageId ?? null},
             run_count = run_count + 1
+            ${
+              input.gate === null
+                ? sql``
+                : sql`, last_gate_outcome = ${input.gate.result.outcome},
+                    last_gate_output_preview = ${input.gate.result.outputPreview}`
+            }
+            ${
+              input.gate !== null && input.status === "succeeded" && input.gate.result.stateUpdated
+                ? sql`, gate_state_json = CASE
+                    WHEN gate_script IS ${input.gate.script} THEN ${input.gate.result.nextStateJson}
+                    ELSE gate_state_json
+                  END`
+                : sql``
+            }
         WHERE task_id = ${input.id}
           AND last_run_status = 'running'
           AND last_run_at = ${input.startedAtIso}
@@ -1221,6 +1242,8 @@ export const layer = Layer.effect(
         const basePrompt = webhook?.prompt ?? active.prompt;
         let prompt = basePrompt;
         const gateScript = active.gateScript ?? null;
+        let gateOutcome: { readonly script: string; readonly result: GateScriptResult } | null =
+          null;
         if (
           gateScript !== null &&
           Option.isSome(spawner) &&
@@ -1303,7 +1326,10 @@ export const layer = Layer.effect(
                     gate_skipped_count = gate_skipped_count + 1
                     ${
                       gateResult.stateUpdated
-                        ? sql`, gate_state_json = ${gateResult.nextStateJson}`
+                        ? sql`, gate_state_json = CASE
+                            WHEN gate_script IS ${gateScript} THEN ${gateResult.nextStateJson}
+                            ELSE gate_state_json
+                          END`
                         : sql``
                     }
                 WHERE task_id = ${active.id} AND created_at = ${active.createdAt}
@@ -1333,21 +1359,9 @@ export const layer = Layer.effect(
             return { task: recorded, threadId: null, dispatchFailed: false };
           }
 
-          yield* sql`
-            UPDATE scheduled_tasks
-            SET last_gate_outcome = ${gateResult.outcome},
-                last_gate_output_preview = ${gateResult.outputPreview}
-                ${
-                  gateResult.stateUpdated
-                    ? sql`, gate_state_json = ${gateResult.nextStateJson}`
-                    : sql``
-                }
-            WHERE task_id = ${active.id} AND created_at = ${active.createdAt}
-          `.pipe(
-            Effect.mapError((cause) =>
-              taskError("Could not record gate outcome.", { taskId: active.id, cause }),
-            ),
-          );
+          // Commit triggered gate state only with successful dispatch bookkeeping so a crash
+          // or dispatch failure before completion does not advance state and lose the event.
+          gateOutcome = { script: gateScript, result: gateResult };
           prompt = formatPromptWithGateOutput(basePrompt, gateResult);
         }
 
@@ -1475,6 +1489,12 @@ export const layer = Layer.effect(
             lastRunStatus,
             lastRunError,
             runCount: scheduleSource.runCount + 1,
+            ...(gateOutcome === null
+              ? {}
+              : {
+                  lastGateOutcome: gateOutcome.result.outcome,
+                  lastGateOutputPreview: gateOutcome.result.outputPreview,
+                }),
           };
           if (current === null) return { recorded: completed, written: false };
           // startedAtIso in the guard ensures this writes only to the row this
@@ -1488,6 +1508,7 @@ export const layer = Layer.effect(
             error: lastRunError,
             startedAtIso,
             pendingOutcome: threadId === null ? null : { threadId, messageId },
+            gate: gateOutcome,
           });
           let written = false;
           if (webhook === undefined) written = yield* completion;
@@ -1596,6 +1617,36 @@ export const layer = Layer.effect(
       if (updated.length > 0) yield* notifyChanged;
     });
 
+    const forkDueGatedTask = (task: ScheduledTask, slot: DateTime.DateTime) =>
+      Effect.uninterruptible(
+        Ref.modify(dueGateInFlight, (inFlight) =>
+          inFlight.has(task.id)
+            ? ([false, inFlight] as const)
+            : ([true, new Set(inFlight).add(task.id)] as const),
+        ).pipe(
+          Effect.flatMap((reserved) => {
+            if (!reserved) return Effect.void;
+            const release = Ref.update(dueGateInFlight, (inFlight) => {
+              const next = new Set(inFlight);
+              next.delete(task.id);
+              return next;
+            });
+            return runTask(task, "scheduled", undefined, slot).pipe(
+              Effect.catch((cause) =>
+                Effect.logWarning("Scheduled task run failed", { taskId: task.id, cause }),
+              ),
+              dueGateSemaphore.withPermits(1),
+              Effect.interruptible,
+              Effect.ensuring(release),
+              Effect.withSpan("ScheduledTaskService.runGatedTask", { root: true }),
+              Effect.forkIn(serviceScope),
+              Effect.onError(() => release),
+              Effect.asVoid,
+            );
+          }),
+        ),
+      );
+
     const runDueTasks = Effect.fn("ScheduledTaskService.runDueTasks", { attributes: routineSpan })(
       function* () {
         const now = yield* localNow;
@@ -1635,20 +1686,23 @@ export const layer = Layer.effect(
               const slot = isMissedFixedTimeRun(task.schedule, dueAt, now)
                 ? currentFixedTimeSlot(task.schedule, now)
                 : dueAt;
-              return slot === null
-                ? rescheduleMissedRun(
-                    task,
-                    now,
-                    "missed",
-                    "Missed a scheduled run because the server was not running at that time.",
-                  )
+              if (slot === null) {
+                return rescheduleMissedRun(
+                  task,
+                  now,
+                  "missed",
+                  "Missed a scheduled run because the server was not running at that time.",
+                );
+              }
+              return task.gateScript != null
+                ? forkDueGatedTask(task, slot)
                 : runTask(task, "scheduled", undefined, slot);
             }).pipe(
               Effect.catch((cause) =>
                 Effect.logWarning("Scheduled task run failed", { taskId: task.id, cause }),
               ),
             ),
-          { concurrency: 1, discard: true },
+          { concurrency: DUE_TASK_CONCURRENCY, discard: true },
         );
       },
     );

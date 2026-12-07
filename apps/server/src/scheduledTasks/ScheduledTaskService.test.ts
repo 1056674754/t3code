@@ -1098,3 +1098,96 @@ it.effect(
       }).pipe(Effect.provide(layer));
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
+
+it.effect(
+  "triggered gate state commits only after dispatch succeeds so failed dispatches can retry",
+  () =>
+    Effect.gen(function* () {
+      const failLaunch = yield* Ref.make(true);
+      const launchedPrompts = yield* Ref.make<ReadonlyArray<string>>([]);
+      const projectId = ProjectId.make("project:gate-retry");
+      const layer = ScheduledTaskService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            ManagedPolicy.layerTest(),
+            NodeServices.layer,
+            NodeCrypto.layer,
+            Scheduler.layer,
+            Layer.mock(ThreadLaunchService.ThreadLaunchService)({
+              launch: (input) =>
+                Ref.get(failLaunch).pipe(
+                  Effect.flatMap((shouldFail) =>
+                    shouldFail
+                      ? Effect.fail(
+                          new ThreadLaunchService.ThreadLaunchError({
+                            operation: "resolve-project",
+                            commandId: input.commandId,
+                            projectId: input.projectId,
+                            cause: "Provider temporarily unavailable.",
+                          }),
+                        )
+                      : Ref.update(launchedPrompts, (prompts) => [
+                          ...prompts,
+                          input.initialMessage?.text ?? "",
+                        ]).pipe(
+                          Effect.as({ threadId: ThreadId.make("thread:gated-retry") } as never),
+                        ),
+                  ),
+                ),
+              isNonGitProject: () => Effect.succeed(false),
+            }),
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              getThreadShell: () => Effect.succeed(null),
+            }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+              namedProjectsRoot: "/projects",
+              isScratchProject: () => Effect.succeed(false),
+            }),
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const sql = yield* SqlClient.SqlClient;
+        const script = `if [ -f "$T3_GATE_STATE_FILE" ] && grep -q '"seen":2' "$T3_GATE_STATE_FILE"; then exit 0; fi; printf '{"seen":2}' > "$T3_GATE_STATE_FILE"; echo "event-1"`;
+        const { task: created } = yield* service.upsert({
+          id: ScheduledTaskId.make("task:gate-retry"),
+          title: "Event watch",
+          prompt: "Handle the event.",
+          enabled: true,
+          schedule: { type: "interval", everyMs: 60_000 },
+          projectId,
+          workspaceStrategy: { type: "root" },
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          gateScript: script,
+          gateTimeoutSeconds: 15,
+        });
+
+        const failed = yield* service.runNow({ id: created.id });
+        assert.isNull(failed.threadId);
+        assert.equal(failed.task.lastRunStatus, "failed");
+        assert.equal(failed.task.lastGateOutcome, "triggered");
+        const [afterFail] = yield* sql<{ gate_state_json: string | null }>`
+          SELECT gate_state_json FROM scheduled_tasks WHERE task_id = ${created.id}
+        `;
+        assert.isNull(afterFail?.gate_state_json ?? null);
+
+        yield* Ref.set(failLaunch, false);
+        const retried = yield* service.runNow({ id: created.id });
+        assert.equal(retried.threadId, ThreadId.make("thread:gated-retry"));
+        assert.equal(retried.task.lastRunStatus, "succeeded");
+        assert.equal(retried.task.lastGateOutcome, "triggered");
+        assert.deepEqual(yield* Ref.get(launchedPrompts), [
+          '<gate_output exit_code="0">\nevent-1\n</gate_output>\n\nHandle the event.',
+        ]);
+
+        const skipped = yield* service.runNow({ id: created.id });
+        assert.isNull(skipped.threadId);
+        assert.equal(skipped.task.lastGateOutcome, "skipped");
+        assert.equal(skipped.task.gateSkippedCount, 1);
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);

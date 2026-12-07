@@ -29,7 +29,7 @@ interface RunGateScriptInput {
   readonly previousStateJson: string | null;
 }
 
-interface GateScriptResult {
+export interface GateScriptResult {
   readonly outcome: ScheduledTaskGateOutcome;
   readonly exitCode: number | null;
   readonly timedOut: boolean;

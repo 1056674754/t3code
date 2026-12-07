@@ -18919,10 +18919,10 @@
   "b0526919863fa87e": "Não foi possível atualizar a tarefa agendada",
   "1c4e8f979f5fe1f0": "Aguardando",
   "ee29435a561b86a5": "Não agendada",
-  "13ce6c0e941af539": "Gate failed",
-  "ee386faa980190ef": ["Skipped ", ["count"], "× (0 tokens)"],
-  "9d9f3f0ddce33c62": "Gate triggered",
-  "7f870031c3df1836": "Gate active",
+  "13ce6c0e941af539": "Falha no gate",
+  "ee386faa980190ef": ["Pulada ", ["count"], "× (0 tokens)"],
+  "9d9f3f0ddce33c62": "Gate acionado",
+  "7f870031c3df1836": "Gate ativo",
   "9eef6c4b1c023fee": ["Ativar ", ["title"]],
   "8e922e5211799412": ["Ações de ", ["title"]],
   "8b56e0605e19e3dc": "Execução agendada",
@@ -18983,10 +18983,10 @@
   "855b8ea5de8616f2": "Caminho do checkout",
   "86d681e02962bb29": "Prompt",
   "e5e19dc51cb59522": "O que o agente deve fazer a cada execução?",
-  "9667350e243c260a": "Zero-token gate script",
-  "fd57ce952a2aa416": "optional",
-  "dd3f1fcb77acd9f5": "Gate timeout",
-  "e67a7b7982e15fc2": ["seconds, ", ["min"], "–", ["max"]],
+  "9667350e243c260a": "Script de gate sem tokens",
+  "fd57ce952a2aa416": "opcional",
+  "dd3f1fcb77acd9f5": "Tempo limite do gate",
+  "e67a7b7982e15fc2": ["segundos, ", ["min"], "–", ["max"]],
   "01782108a7ae1111": [
     ["webhookDenial"],
     " Mude esta tarefa para um horário ou intervalo, ou desative-a, para salvá-la."
@@ -19069,13 +19069,13 @@
   "3b91d2c532294f88": "Usar o checkout do projeto",
   "08dfe6dcf5ae8c40": "Usar um checkout específico",
   "5d32be1a3b5ab234": [
-    "Shell command run before waking the model. Exit 0 with empty output skips the run (0 tokens); JSON written to ",
+    "Comando de shell executado antes de acionar o modelo. Sair com código 0 e saída vazia pula a execução (0 tokens); o JSON gravado em ",
     {
       "t": "code",
       "i": 1,
       "c": "T3_GATE_STATE_FILE"
     },
-    " persists across ticks."
+    " persiste entre execuções."
   ],
   "038b86fd8ba9a6aa": "Esta tarefa usa um intervalo legado abaixo de um minuto. Salvar o atualiza para pelo menos um minuto.",
   "2f3f300a16007bd8": "Agendamento",
@@ -21200,13 +21200,13 @@
   "8717a38de691b3cc": "Escolha uma data e um horário.",
   "445228987d55156c": "Esse horário não existe no seu fuso horário.",
   "d06cdbf2d15062e4": "Escolha um horário.",
-  "594ebd2dd5148571": "Invalid gate timeout",
+  "594ebd2dd5148571": "Tempo limite do gate inválido",
   "e378d039aff3e652": [
-    "Enter whole seconds from ",
+    "Informe segundos inteiros de ",
     ["min"],
-    " to ",
+    " a ",
     ["max"],
-    ", or leave it blank."
+    " ou deixe em branco."
   ],
   "cc10e21581cfcf1b": "Limite de idade inválido",
   "7e3fe38a53ce718a": ["Informe minutos inteiros de 1 a ", ["max"], " ou deixe em branco."],

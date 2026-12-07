@@ -18784,10 +18784,10 @@
   "b0526919863fa87e": "Kunde inte uppdatera den schemalagda uppgiften",
   "1c4e8f979f5fe1f0": "Lyssnar",
   "ee29435a561b86a5": "Inte schemalagd",
-  "13ce6c0e941af539": "Gate failed",
-  "ee386faa980190ef": ["Skipped ", ["count"], "× (0 tokens)"],
-  "9d9f3f0ddce33c62": "Gate triggered",
-  "7f870031c3df1836": "Gate active",
+  "13ce6c0e941af539": "Spärr misslyckades",
+  "ee386faa980190ef": ["Överhoppad ", ["count"], "× (0 token)"],
+  "9d9f3f0ddce33c62": "Spärr utlöst",
+  "7f870031c3df1836": "Spärr aktiv",
   "9eef6c4b1c023fee": ["Aktivera ", ["title"]],
   "8e922e5211799412": ["Åtgärder för ", ["title"]],
   "8b56e0605e19e3dc": "Schemalagd körning",
@@ -18848,10 +18848,10 @@
   "855b8ea5de8616f2": "Sökväg till utcheckning",
   "86d681e02962bb29": "Prompt",
   "e5e19dc51cb59522": "Vad ska agenten göra varje gång den här körs?",
-  "9667350e243c260a": "Zero-token gate script",
-  "fd57ce952a2aa416": "optional",
-  "dd3f1fcb77acd9f5": "Gate timeout",
-  "e67a7b7982e15fc2": ["seconds, ", ["min"], "–", ["max"]],
+  "9667350e243c260a": "Spärrskript utan token",
+  "fd57ce952a2aa416": "valfritt",
+  "dd3f1fcb77acd9f5": "Tidsgräns för spärr",
+  "e67a7b7982e15fc2": ["sekunder, ", ["min"], "–", ["max"]],
   "01782108a7ae1111": [
     ["webhookDenial"],
     " Byt uppgiften till en tid eller ett intervall, eller stäng av den, för att spara den."
@@ -18934,13 +18934,13 @@
   "3b91d2c532294f88": "Använd projektets utcheckning",
   "08dfe6dcf5ae8c40": "Använd en specifik utcheckning",
   "5d32be1a3b5ab234": [
-    "Shell command run before waking the model. Exit 0 with empty output skips the run (0 tokens); JSON written to ",
+    "Skalkommando som körs innan modellen väcks. Slutkod 0 utan utdata hoppar över körningen (0 token); JSON som skrivs till ",
     {
       "t": "code",
       "i": 1,
       "c": "T3_GATE_STATE_FILE"
     },
-    " persists across ticks."
+    " sparas mellan körningar."
   ],
   "038b86fd8ba9a6aa": "Uppgiften använder ett äldre intervall under en minut. När du sparar uppdateras det till minst en minut.",
   "2f3f300a16007bd8": "Schema",
@@ -21067,13 +21067,13 @@
   "8717a38de691b3cc": "Välj ett datum och en tid.",
   "445228987d55156c": "Den tiden finns inte i din tidszon.",
   "d06cdbf2d15062e4": "Välj en tid.",
-  "594ebd2dd5148571": "Invalid gate timeout",
+  "594ebd2dd5148571": "Ogiltig tidsgräns för spärr",
   "e378d039aff3e652": [
-    "Enter whole seconds from ",
+    "Ange hela sekunder från ",
     ["min"],
-    " to ",
+    " till ",
     ["max"],
-    ", or leave it blank."
+    ", eller lämna tomt."
   ],
   "cc10e21581cfcf1b": "Ogiltig åldersgräns",
   "7e3fe38a53ce718a": ["Ange hela minuter från 1 till ", ["max"], ", eller lämna tomt."],

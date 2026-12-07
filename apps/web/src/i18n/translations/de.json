@@ -18961,10 +18961,10 @@
   "b0526919863fa87e": "Geplante Aufgabe konnte nicht aktualisiert werden",
   "1c4e8f979f5fe1f0": "Lauscht",
   "ee29435a561b86a5": "Nicht geplant",
-  "13ce6c0e941af539": "Gate failed",
-  "ee386faa980190ef": ["Skipped ", ["count"], "× (0 tokens)"],
-  "9d9f3f0ddce33c62": "Gate triggered",
-  "7f870031c3df1836": "Gate active",
+  "13ce6c0e941af539": "Gate fehlgeschlagen",
+  "ee386faa980190ef": [["count"], "× übersprungen (0 Tokens)"],
+  "9d9f3f0ddce33c62": "Gate ausgelöst",
+  "7f870031c3df1836": "Gate aktiv",
   "9eef6c4b1c023fee": [["title"], " aktivieren"],
   "8e922e5211799412": ["Aktionen für ", ["title"]],
   "8b56e0605e19e3dc": "Geplante Ausführung",
@@ -19025,10 +19025,10 @@
   "855b8ea5de8616f2": "Checkout-Pfad",
   "86d681e02962bb29": "Prompt",
   "e5e19dc51cb59522": "Was soll der Agent bei jeder Ausführung tun?",
-  "9667350e243c260a": "Zero-token gate script",
+  "9667350e243c260a": "Zero-Token-Gate-Skript",
   "fd57ce952a2aa416": "optional",
-  "dd3f1fcb77acd9f5": "Gate timeout",
-  "e67a7b7982e15fc2": ["seconds, ", ["min"], "–", ["max"]],
+  "dd3f1fcb77acd9f5": "Gate-Zeitlimit",
+  "e67a7b7982e15fc2": ["Sekunden, ", ["min"], "–", ["max"]],
   "01782108a7ae1111": [
     ["webhookDenial"],
     " Stelle diese Aufgabe auf eine Uhrzeit oder ein Intervall um oder schalte sie aus, um sie zu speichern."
@@ -19111,13 +19111,13 @@
   "3b91d2c532294f88": "Projekt-Checkout verwenden",
   "08dfe6dcf5ae8c40": "Bestimmten Checkout verwenden",
   "5d32be1a3b5ab234": [
-    "Shell command run before waking the model. Exit 0 with empty output skips the run (0 tokens); JSON written to ",
+    "Shell-Befehl, der vor dem Starten des Modells ausgeführt wird. Exit 0 mit leerer Ausgabe überspringt den Lauf (0 Tokens); JSON in ",
     {
       "t": "code",
       "i": 1,
       "c": "T3_GATE_STATE_FILE"
     },
-    " persists across ticks."
+    " bleibt über Durchläufe hinweg erhalten."
   ],
   "038b86fd8ba9a6aa": "Diese Aufgabe verwendet ein veraltetes Intervall unter einer Minute. Beim Speichern wird es auf mindestens eine Minute gesetzt.",
   "2f3f300a16007bd8": "Zeitplan",
@@ -21251,13 +21251,13 @@
   "8717a38de691b3cc": "Wähle ein Datum und eine Uhrzeit.",
   "445228987d55156c": "Diese Uhrzeit existiert in deiner Zeitzone nicht.",
   "d06cdbf2d15062e4": "Wähle eine Uhrzeit.",
-  "594ebd2dd5148571": "Invalid gate timeout",
+  "594ebd2dd5148571": "Ungültiges Gate-Zeitlimit",
   "e378d039aff3e652": [
-    "Enter whole seconds from ",
+    "Gib ganze Sekunden von ",
     ["min"],
-    " to ",
+    " bis ",
     ["max"],
-    ", or leave it blank."
+    " ein oder lass das Feld leer."
   ],
   "cc10e21581cfcf1b": "Ungültige Altersgrenze",
   "7e3fe38a53ce718a": ["Gib ganze Minuten von 1 bis ", ["max"], " ein oder lass das Feld leer."],

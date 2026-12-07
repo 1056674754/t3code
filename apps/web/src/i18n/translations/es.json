@@ -18893,10 +18893,10 @@
   "b0526919863fa87e": "No se pudo actualizar la tarea programada",
   "1c4e8f979f5fe1f0": "Escuchando",
   "ee29435a561b86a5": "No programada",
-  "13ce6c0e941af539": "Gate failed",
-  "ee386faa980190ef": ["Skipped ", ["count"], "× (0 tokens)"],
-  "9d9f3f0ddce33c62": "Gate triggered",
-  "7f870031c3df1836": "Gate active",
+  "13ce6c0e941af539": "Error en el filtro",
+  "ee386faa980190ef": ["Omitida ", ["count"], "× (0 tokens)"],
+  "9d9f3f0ddce33c62": "Filtro activado",
+  "7f870031c3df1836": "Filtro activo",
   "9eef6c4b1c023fee": ["Activar ", ["title"]],
   "8e922e5211799412": ["Acciones de ", ["title"]],
   "8b56e0605e19e3dc": "Ejecución programada",
@@ -18957,10 +18957,10 @@
   "855b8ea5de8616f2": "Ruta del checkout",
   "86d681e02962bb29": "Prompt",
   "e5e19dc51cb59522": "¿Qué debe hacer el agente cada vez que se ejecute?",
-  "9667350e243c260a": "Zero-token gate script",
-  "fd57ce952a2aa416": "optional",
-  "dd3f1fcb77acd9f5": "Gate timeout",
-  "e67a7b7982e15fc2": ["seconds, ", ["min"], "–", ["max"]],
+  "9667350e243c260a": "Script de filtro sin tokens",
+  "fd57ce952a2aa416": "opcional",
+  "dd3f1fcb77acd9f5": "Tiempo de espera del filtro",
+  "e67a7b7982e15fc2": ["segundos, ", ["min"], "–", ["max"]],
   "01782108a7ae1111": [
     ["webhookDenial"],
     " Cambia esta tarea a una hora o un intervalo, o desactívala, para guardarla."
@@ -19043,13 +19043,13 @@
   "3b91d2c532294f88": "Usar el checkout del proyecto",
   "08dfe6dcf5ae8c40": "Usar un checkout concreto",
   "5d32be1a3b5ab234": [
-    "Shell command run before waking the model. Exit 0 with empty output skips the run (0 tokens); JSON written to ",
+    "Comando de shell que se ejecuta antes de activar el modelo. Un código de salida 0 sin salida omite la ejecución (0 tokens); el JSON escrito en ",
     {
       "t": "code",
       "i": 1,
       "c": "T3_GATE_STATE_FILE"
     },
-    " persists across ticks."
+    " se conserva entre ejecuciones."
   ],
   "038b86fd8ba9a6aa": "Esta tarea usa un intervalo antiguo de menos de un minuto. Al guardar se actualiza a un minuto como mínimo.",
   "2f3f300a16007bd8": "Programación",
@@ -21162,13 +21162,13 @@
   "8717a38de691b3cc": "Elige una fecha y una hora.",
   "445228987d55156c": "Esa hora no existe en tu zona horaria.",
   "d06cdbf2d15062e4": "Elige una hora.",
-  "594ebd2dd5148571": "Invalid gate timeout",
+  "594ebd2dd5148571": "Tiempo de espera del filtro no válido",
   "e378d039aff3e652": [
-    "Enter whole seconds from ",
+    "Introduce segundos enteros del ",
     ["min"],
-    " to ",
+    " al ",
     ["max"],
-    ", or leave it blank."
+    ", o déjalo en blanco."
   ],
   "cc10e21581cfcf1b": "Límite de antigüedad no válido",
   "7e3fe38a53ce718a": ["Introduce minutos enteros del 1 al ", ["max"], ", o déjalo en blanco."],

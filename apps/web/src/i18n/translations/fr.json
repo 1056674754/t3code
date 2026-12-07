@@ -18993,10 +18993,10 @@
   "b0526919863fa87e": "Impossible de mettre à jour la tâche planifiée",
   "1c4e8f979f5fe1f0": "À l’écoute",
   "ee29435a561b86a5": "Non planifiée",
-  "13ce6c0e941af539": "Gate failed",
-  "ee386faa980190ef": ["Skipped ", ["count"], "× (0 tokens)"],
-  "9d9f3f0ddce33c62": "Gate triggered",
-  "7f870031c3df1836": "Gate active",
+  "13ce6c0e941af539": "Échec du contrôle",
+  "ee386faa980190ef": ["Ignorée ", ["count"], "× (0 token)"],
+  "9d9f3f0ddce33c62": "Contrôle déclenché",
+  "7f870031c3df1836": "Contrôle actif",
   "9eef6c4b1c023fee": ["Activer ", ["title"]],
   "8e922e5211799412": ["Actions pour ", ["title"]],
   "8b56e0605e19e3dc": "Exécution planifiée",
@@ -19057,10 +19057,10 @@
   "855b8ea5de8616f2": "Chemin du checkout",
   "86d681e02962bb29": "Prompt",
   "e5e19dc51cb59522": "Que doit faire l’agent à chaque exécution ?",
-  "9667350e243c260a": "Zero-token gate script",
-  "fd57ce952a2aa416": "optional",
-  "dd3f1fcb77acd9f5": "Gate timeout",
-  "e67a7b7982e15fc2": ["seconds, ", ["min"], "–", ["max"]],
+  "9667350e243c260a": "Script de contrôle sans token",
+  "fd57ce952a2aa416": "facultatif",
+  "dd3f1fcb77acd9f5": "Délai du contrôle",
+  "e67a7b7982e15fc2": ["secondes, ", ["min"], "–", ["max"]],
   "01782108a7ae1111": [
     ["webhookDenial"],
     " Passez cette tâche sur une heure ou un intervalle, ou désactivez-la, pour l’enregistrer."
@@ -19143,13 +19143,13 @@
   "3b91d2c532294f88": "Utiliser le checkout du projet",
   "08dfe6dcf5ae8c40": "Utiliser un checkout précis",
   "5d32be1a3b5ab234": [
-    "Shell command run before waking the model. Exit 0 with empty output skips the run (0 tokens); JSON written to ",
+    "Commande shell exécutée avant de réveiller le modèle. Un code de sortie 0 sans sortie ignore l’exécution (0 token) ; le JSON écrit dans ",
     {
       "t": "code",
       "i": 1,
       "c": "T3_GATE_STATE_FILE"
     },
-    " persists across ticks."
+    " est conservé entre les exécutions."
   ],
   "038b86fd8ba9a6aa": "Cette tâche utilise un ancien intervalle inférieur à une minute. L’enregistrer le porte à au moins une minute.",
   "2f3f300a16007bd8": "Planification",
@@ -21288,13 +21288,13 @@
   "8717a38de691b3cc": "Choisissez une date et une heure.",
   "445228987d55156c": "Cette heure n’existe pas dans votre fuseau horaire.",
   "d06cdbf2d15062e4": "Choisissez une heure.",
-  "594ebd2dd5148571": "Invalid gate timeout",
+  "594ebd2dd5148571": "Délai du contrôle invalide",
   "e378d039aff3e652": [
-    "Enter whole seconds from ",
+    "Saisissez un nombre entier de secondes entre ",
     ["min"],
-    " to ",
+    " et ",
     ["max"],
-    ", or leave it blank."
+    ", ou laissez vide."
   ],
   "cc10e21581cfcf1b": "Limite d’âge non valide",
   "7e3fe38a53ce718a": [
