@@ -48,6 +48,7 @@ const UPDATE_CHECK_INTERVAL_MS = 60 * 60_000;
 const UPDATE_CHECK_FAILURE_BACKOFF_MS = 60_000;
 const STAGING_STALE_AFTER_MS = 24 * 60 * 60_000;
 const UPDATE_CHECK_TIMEOUT = "15 seconds";
+const DOWNLOAD_HEADER_TIMEOUT = "30 seconds";
 const VERIFY_TIMEOUT = "15 seconds";
 const MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024;
 const RECORD_MAX_BYTES = 8 * 1024;
@@ -523,15 +524,18 @@ const makeClaudeInstallation = Effect.fn("makeClaudeInstallation")(function* (
         resolve().pipe(
           Effect.tap((executable) =>
             Effect.sync(() => {
-              const key = executable.managedVersionDirectory ?? executable.executablePath;
-              leases.set(key, (leases.get(key) ?? 0) + 1);
+              const key = executable.managedVersionDirectory;
+              if (executable.source === "managed" && key !== null) {
+                leases.set(key, (leases.get(key) ?? 0) + 1);
+              }
             }),
           ),
         ),
       ),
       (executable) =>
         Effect.sync(() => {
-          const key = executable.managedVersionDirectory ?? executable.executablePath;
+          const key = executable.managedVersionDirectory;
+          if (executable.source !== "managed" || key === null) return;
           const remaining = (leases.get(key) ?? 1) - 1;
           if (remaining > 0) leases.set(key, remaining);
           else leases.delete(key);
@@ -539,7 +543,7 @@ const makeClaudeInstallation = Effect.fn("makeClaudeInstallation")(function* (
     );
   });
 
-  const pruneInactiveReleases = Effect.gen(function* () {
+  const pruneInactiveReleasesUnlocked = Effect.gen(function* () {
     const active = yield* readRecord(activePath, ActiveRelease);
     for (const entry of yield* fs.readDirectory(managedDirectory)) {
       if (
@@ -552,7 +556,12 @@ const makeClaudeInstallation = Effect.fn("makeClaudeInstallation")(function* (
       if (leases.has(directory)) continue;
       yield* fs.remove(directory, { recursive: true, force: true }).pipe(Effect.ignore);
     }
-  }).pipe(gate.withPermitsIfAvailable(1), Effect.ignore);
+  });
+
+  const pruneInactiveReleases = pruneInactiveReleasesUnlocked.pipe(
+    gate.withPermitsIfAvailable(1),
+    Effect.ignore,
+  );
 
   const installVersion = Effect.fn("ClaudeInstallation.installVersion")(
     function* (version: string) {
@@ -580,7 +589,7 @@ const makeClaudeInstallation = Effect.fn("makeClaudeInstallation")(function* (
             flag: "wx",
           });
           yield* renameWithRetry(pointer, activePath);
-          yield* pruneInactiveReleases;
+          yield* pruneInactiveReleasesUnlocked.pipe(Effect.ignore);
           discoveredVersions.add(version);
           yield* SubscriptionRef.update(state, (current): ProviderInstallState => ({
             ...current,
@@ -612,23 +621,27 @@ const makeClaudeInstallation = Effect.fn("makeClaudeInstallation")(function* (
           return true;
         }).pipe(Effect.orElseSucceed(() => false));
         if (existingOk) {
-          yield* activate();
+          yield* gate.withPermit(activate());
           return;
         }
-        if (leases.has(destination)) {
-          return yield* installationError(
-            "install",
-            "An active Claude Code session uses an incomplete installation directory. Stop active sessions and retry.",
-          );
-        }
-        yield* fs.remove(destination, { recursive: true, force: true });
       }
 
       const manifestUrl = `${CLAUDE_NATIVE_RELEASES_BASE}/${version}/manifest.json`;
-      const manifestResponse = yield* http
-        .execute(HttpClientRequest.get(manifestUrl))
-        .pipe(Effect.flatMap(HttpClientResponse.filterStatusOk));
-      const manifest = yield* manifestResponse.json.pipe(Effect.flatMap(decodeReleaseManifest));
+      const manifest = yield* http.execute(HttpClientRequest.get(manifestUrl)).pipe(
+        Effect.flatMap(HttpClientResponse.filterStatusOk),
+        Effect.flatMap((manifestResponse) => manifestResponse.json),
+        Effect.flatMap(decodeReleaseManifest),
+        Effect.timeoutOrElse({
+          duration: UPDATE_CHECK_TIMEOUT,
+          orElse: () =>
+            Effect.fail(
+              installationError(
+                "download",
+                `Timed out fetching the Claude Code v${version} release manifest.`,
+              ),
+            ),
+        }),
+      );
       const platformInfo = manifest.platforms[target];
       if (!platformInfo) {
         return yield* installationError(
@@ -657,9 +670,19 @@ const makeClaudeInstallation = Effect.fn("makeClaudeInstallation")(function* (
         );
       }
 
-      const response = yield* http
-        .execute(HttpClientRequest.get(downloadUrl))
-        .pipe(Effect.flatMap(HttpClientResponse.filterStatusOk));
+      const response = yield* http.execute(HttpClientRequest.get(downloadUrl)).pipe(
+        Effect.flatMap(HttpClientResponse.filterStatusOk),
+        Effect.timeoutOrElse({
+          duration: DOWNLOAD_HEADER_TIMEOUT,
+          orElse: () =>
+            Effect.fail(
+              installationError(
+                "download",
+                `Timed out starting the Claude Code v${version} download.`,
+              ),
+            ),
+        }),
+      );
       const contentLengthHeader = response.headers["content-length"];
       const parsedLength = contentLengthHeader
         ? Number.parseInt(contentLengthHeader, 10)
@@ -731,8 +754,33 @@ const makeClaudeInstallation = Effect.fn("makeClaudeInstallation")(function* (
         yield* encodeInstalled({ version, target, sha256: digest }),
         { flag: "wx", mode: 0o600 },
       );
-      yield* renameWithRetry(runtime, destination);
-      yield* activate();
+      yield* gate.withPermit(
+        Effect.gen(function* () {
+          const backup = path.join(staging, "backup");
+          let movedExisting = false;
+          if (yield* fs.exists(destination)) {
+            if (leases.has(destination)) {
+              return yield* installationError(
+                "install",
+                "An active Claude Code session uses this installation directory. Stop active sessions and retry.",
+              );
+            }
+            yield* renameWithRetry(destination, backup);
+            movedExisting = true;
+          }
+          const swapExit = yield* Effect.exit(renameWithRetry(runtime, destination));
+          if (Exit.isFailure(swapExit)) {
+            if (movedExisting) {
+              yield* renameWithRetry(backup, destination).pipe(Effect.ignore);
+            }
+            return yield* Effect.failCause(swapExit.cause);
+          }
+          if (movedExisting) {
+            yield* fs.remove(backup, { recursive: true, force: true }).pipe(Effect.ignore);
+          }
+          yield* activate();
+        }).pipe(Effect.uninterruptible),
+      );
     },
     Effect.scoped,
     Effect.mapError(

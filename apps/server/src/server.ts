@@ -862,10 +862,20 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
             fxHome: fx.fxHome,
             supported: fx.supported,
             resolve: Effect.fn("FxManagedInstallation.resolve")(() =>
-              fx.resolve().pipe(Effect.option),
+              fx
+                .resolve()
+                .pipe(
+                  Effect.option,
+                  Effect.map(Option.filter((exec) => exec.source === "managed")),
+                ),
             ),
             acquire: Effect.fn("FxManagedInstallation.acquire")(() =>
-              fx.acquire().pipe(Effect.option),
+              fx
+                .acquire()
+                .pipe(
+                  Effect.option,
+                  Effect.map(Option.filter((exec) => exec.source === "managed")),
+                ),
             ),
           });
         }),

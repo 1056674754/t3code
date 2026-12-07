@@ -165,10 +165,16 @@ export const FxDriver: ProviderDriver<FxSettings, FxDriverEnv> = {
                 binaryPath: effectiveConfig.binaryPath,
                 environment: processEnv,
               }),
-              onSome: (exec) => ({
-                binaryPath: exec.executablePath,
-                environment: fxEnvForExecutable(exec),
-              }),
+              onSome: (exec) =>
+                exec.source === "managed"
+                  ? {
+                      binaryPath: exec.executablePath,
+                      environment: fxEnvForExecutable(exec),
+                    }
+                  : {
+                      binaryPath: effectiveConfig.binaryPath,
+                      environment: processEnv,
+                    },
             }),
           ),
         )

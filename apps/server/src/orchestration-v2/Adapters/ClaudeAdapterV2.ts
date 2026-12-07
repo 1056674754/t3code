@@ -15072,16 +15072,23 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   adapterOptions.acquireBinaryPath === undefined
                     ? undefined
                     : yield* adapterOptions.acquireBinaryPath.pipe(Scope.provide(leaseScope));
+                const resolvedLeasedBinaryPath =
+                  leasedBinaryPath === undefined
+                    ? undefined
+                    : yield* resolveClaudeSdkExecutablePath(
+                        leasedBinaryPath,
+                        adapterOptions.environment,
+                      );
                 const effectiveQueryOptions =
-                  leasedBinaryPath === undefined
+                  resolvedLeasedBinaryPath === undefined
                     ? queryOptions
-                    : { ...queryOptions, pathToClaudeCodeExecutable: leasedBinaryPath };
+                    : { ...queryOptions, pathToClaudeCodeExecutable: resolvedLeasedBinaryPath };
                 const program =
-                  leasedBinaryPath === undefined
+                  resolvedLeasedBinaryPath === undefined
                     ? yield* readProgram
                     : yield* fileSystem
-                        .realPath(leasedBinaryPath)
-                        .pipe(Effect.orElseSucceed(() => leasedBinaryPath));
+                        .realPath(resolvedLeasedBinaryPath)
+                        .pipe(Effect.orElseSucceed(() => resolvedLeasedBinaryPath));
                 const querySession = yield* queryRunner
                   .open({
                     threadId: turnInput.threadId,

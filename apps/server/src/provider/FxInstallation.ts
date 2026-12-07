@@ -45,7 +45,10 @@ const UPDATE_CHECK_INTERVAL_MS = 60 * 60_000;
 const UPDATE_CHECK_FAILURE_BACKOFF_MS = 60_000;
 const STAGING_STALE_AFTER_MS = 24 * 60 * 60_000;
 const UPDATE_CHECK_TIMEOUT = "15 seconds";
+const DOWNLOAD_HEADER_TIMEOUT = "30 seconds";
 const VERIFY_TIMEOUT = "15 seconds";
+const DEFAULT_COMMAND_MAX_OUTPUT_BYTES = 64 * 1024;
+const TAR_LISTING_MAX_OUTPUT_BYTES = 1024 * 1024;
 const MAX_DOWNLOAD_BYTES = 256 * 1024 * 1024;
 const RECORD_MAX_BYTES = 8 * 1024;
 const SHA256_PATTERN = /^[a-f0-9]{64}$/u;
@@ -222,6 +225,7 @@ const makeFxInstallation = Effect.fn("makeFxInstallation")(function* (
     options?: {
       readonly extraEnv?: NodeJS.ProcessEnv;
       readonly timeout?: Duration.Input;
+      readonly maxOutputBytes?: number;
     },
   ) {
     const env = options?.extraEnv ? { ...environment, ...options.extraEnv } : environment;
@@ -235,9 +239,10 @@ const makeFxInstallation = Effect.fn("makeFxInstallation")(function* (
         forceKillAfter: "2 seconds",
       }),
     );
+    const maxOutputBytes = options?.maxOutputBytes ?? DEFAULT_COMMAND_MAX_OUTPUT_BYTES;
     const [stdout, , exitCode] = yield* Effect.all(
       [
-        collectUint8StreamText({ stream: child.stdout, maxBytes: 64 * 1024 }),
+        collectUint8StreamText({ stream: child.stdout, maxBytes: maxOutputBytes }),
         child.stderr.pipe(Stream.runDrain),
         child.exitCode,
       ],
@@ -250,6 +255,12 @@ const makeFxInstallation = Effect.fn("makeFxInstallation")(function* (
     );
     if (exitCode !== 0) {
       return yield* installationError("verify", "Could not run the downloaded fx binary.");
+    }
+    if (stdout.truncated) {
+      return yield* installationError(
+        "verify",
+        "fx command output exceeded the maximum allowed size.",
+      );
     }
     return stdout.text;
   }, Effect.scoped);
@@ -454,15 +465,18 @@ const makeFxInstallation = Effect.fn("makeFxInstallation")(function* (
         resolve().pipe(
           Effect.tap((executable) =>
             Effect.sync(() => {
-              const key = executable.managedVersionDirectory ?? executable.executablePath;
-              leases.set(key, (leases.get(key) ?? 0) + 1);
+              const key = executable.managedVersionDirectory;
+              if (executable.source === "managed" && key !== null) {
+                leases.set(key, (leases.get(key) ?? 0) + 1);
+              }
             }),
           ),
         ),
       ),
       (executable) =>
         Effect.sync(() => {
-          const key = executable.managedVersionDirectory ?? executable.executablePath;
+          const key = executable.managedVersionDirectory;
+          if (executable.source !== "managed" || key === null) return;
           const remaining = (leases.get(key) ?? 1) - 1;
           if (remaining > 0) leases.set(key, remaining);
           else leases.delete(key);
@@ -470,7 +484,7 @@ const makeFxInstallation = Effect.fn("makeFxInstallation")(function* (
     );
   });
 
-  const pruneInactiveReleases = Effect.gen(function* () {
+  const pruneInactiveReleasesUnlocked = Effect.gen(function* () {
     const active = yield* readRecord(activePath, ActiveRelease);
     for (const entry of yield* fs.readDirectory(managedDirectory)) {
       if (
@@ -484,7 +498,12 @@ const makeFxInstallation = Effect.fn("makeFxInstallation")(function* (
       if (leases.has(directory)) continue;
       yield* fs.remove(directory, { recursive: true, force: true }).pipe(Effect.ignore);
     }
-  }).pipe(gate.withPermitsIfAvailable(1), Effect.ignore);
+  });
+
+  const pruneInactiveReleases = pruneInactiveReleasesUnlocked.pipe(
+    gate.withPermitsIfAvailable(1),
+    Effect.ignore,
+  );
 
   const fetchChecksums = Effect.fn("FxInstallation.fetchChecksums")(function* (version: string) {
     for (const checksumUrl of [
@@ -532,7 +551,7 @@ const makeFxInstallation = Effect.fn("makeFxInstallation")(function* (
             flag: "wx",
           });
           yield* renameWithRetry(pointer, activePath);
-          yield* pruneInactiveReleases;
+          yield* pruneInactiveReleasesUnlocked.pipe(Effect.ignore);
           discoveredVersions.add(version);
           yield* SubscriptionRef.update(state, (current): ProviderInstallState => ({
             ...current,
@@ -565,16 +584,9 @@ const makeFxInstallation = Effect.fn("makeFxInstallation")(function* (
           return true;
         }).pipe(Effect.orElseSucceed(() => false));
         if (existingOk) {
-          yield* activate();
+          yield* gate.withPermit(activate());
           return;
         }
-        if (leases.has(destination)) {
-          return yield* installationError(
-            "install",
-            "An active fx session uses an incomplete installation directory. Stop active sessions and retry.",
-          );
-        }
-        yield* fs.remove(destination, { recursive: true, force: true });
       }
 
       const checksums = yield* fetchChecksums(version);
@@ -613,7 +625,11 @@ const makeFxInstallation = Effect.fn("makeFxInstallation")(function* (
         if (!SHA256_PATTERN.test(candidateChecksum)) continue;
         const fetched = yield* http
           .execute(HttpClientRequest.get(candidate.url))
-          .pipe(Effect.flatMap(HttpClientResponse.filterStatusOk), Effect.option);
+          .pipe(
+            Effect.flatMap(HttpClientResponse.filterStatusOk),
+            Effect.timeout(DOWNLOAD_HEADER_TIMEOUT),
+            Effect.option,
+          );
         if (Option.isSome(fetched)) {
           selectedCandidate = candidate;
           expectedChecksum = candidateChecksum;
@@ -681,9 +697,11 @@ const makeFxInstallation = Effect.fn("makeFxInstallation")(function* (
         const tarCommand = cliArchiveTarCommand(platform, environment);
         const rawEntries = (yield* runCommand(tarCommand, ["-tzf", downloadPath], {
           timeout: "30 seconds",
+          maxOutputBytes: TAR_LISTING_MAX_OUTPUT_BYTES,
         })).trim();
         const rawTypes = (yield* runCommand(tarCommand, ["-tvzf", downloadPath], {
           timeout: "30 seconds",
+          maxOutputBytes: TAR_LISTING_MAX_OUTPUT_BYTES,
         })).trim();
         const entries = rawEntries ? rawEntries.split(/\r?\n/u) : [];
         const types = rawTypes ? rawTypes.split(/\r?\n/u) : [];
@@ -742,8 +760,33 @@ const makeFxInstallation = Effect.fn("makeFxInstallation")(function* (
         yield* encodeInstalled({ version, target, sha256: digest, binarySha256 }),
         { flag: "wx", mode: 0o600 },
       );
-      yield* renameWithRetry(runtime, destination);
-      yield* activate();
+      yield* gate.withPermit(
+        Effect.gen(function* () {
+          const backup = path.join(staging, "backup");
+          let movedExisting = false;
+          if (yield* fs.exists(destination)) {
+            if (leases.has(destination)) {
+              return yield* installationError(
+                "install",
+                "An active fx session uses this installation directory. Stop active sessions and retry.",
+              );
+            }
+            yield* renameWithRetry(destination, backup);
+            movedExisting = true;
+          }
+          const swapExit = yield* Effect.exit(renameWithRetry(runtime, destination));
+          if (Exit.isFailure(swapExit)) {
+            if (movedExisting) {
+              yield* renameWithRetry(backup, destination).pipe(Effect.ignore);
+            }
+            return yield* Effect.failCause(swapExit.cause);
+          }
+          if (movedExisting) {
+            yield* fs.remove(backup, { recursive: true, force: true }).pipe(Effect.ignore);
+          }
+          yield* activate();
+        }).pipe(Effect.uninterruptible),
+      );
     },
     Effect.scoped,
     Effect.mapError(

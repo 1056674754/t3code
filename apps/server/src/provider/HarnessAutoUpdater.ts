@@ -55,6 +55,47 @@ const make = Effect.fn("HarnessAutoUpdater.make")(function* (options?: HarnessAu
   const startupDelay = options?.startupDelay ?? STARTUP_DELAY;
   const checkInterval = options?.checkInterval ?? CHECK_INTERVAL;
 
+  type AutoUpdateDecision =
+    | { readonly kind: "skip" }
+    | { readonly kind: "pinned"; readonly version: string }
+    | { readonly kind: "latest" };
+
+  const readAutoUpdateDecision = Effect.fn("HarnessAutoUpdater.readAutoUpdateDecision")(function* (
+    installer: ManagedHarnessInstaller,
+  ): Effect.fn.Return<AutoUpdateDecision> {
+    const currentSettings = yield* serverSettings.getSettings.pipe(
+      Effect.orElseSucceed(() => null),
+    );
+    if (
+      !currentSettings ||
+      !currentSettings.enableProviderUpdateChecks ||
+      !currentSettings.autoUpdateManagedHarnesses
+    ) {
+      return { kind: "skip" };
+    }
+    if (!isManagedDriverAllowed(serverSettings.managedPolicy, installer.driver)) {
+      return { kind: "skip" };
+    }
+    const unreadable = yield* (
+      serverSettings.getUnreadableManagedHarnessVersions ??
+      Effect.succeed({ all: false, drivers: new Set<ProviderDriverKind>() })
+    );
+    if (unreadable.all || unreadable.drivers.has(installer.driver)) {
+      return { kind: "skip" };
+    }
+    const allInstances = yield* instances.listInstances;
+    if (
+      !allInstances.some((instance) => instance.driverKind === installer.driver && instance.enabled)
+    ) {
+      return { kind: "skip" };
+    }
+    const pinnedVersion =
+      installer.supportsVersionPinning === false
+        ? null
+        : (currentSettings.managedHarnessVersions[installer.driver] ?? null);
+    return pinnedVersion !== null ? { kind: "pinned", version: pinnedVersion } : { kind: "latest" };
+  });
+
   const hasActiveRunsForDriver = Effect.fn("HarnessAutoUpdater.hasActiveRunsForDriver")(function* (
     driver: ProviderDriverKind,
   ) {
@@ -65,11 +106,27 @@ const make = Effect.fn("HarnessAutoUpdater.make")(function* (options?: HarnessAu
     const driverInstanceIds = new Set(driverInstances.map((instance) => instance.instanceId));
     const threadIds = yield* projections
       .getRecoveryThreadIds("runtime")
-      .pipe(Effect.orElseSucceed(() => [] as const));
+      .pipe(
+        Effect.catch((cause) =>
+          Effect.logWarning(
+            "HarnessAutoUpdater could not read active runtime threads; deferring update",
+            { driver, cause },
+          ).pipe(Effect.as(null)),
+        ),
+      );
+    if (threadIds === null) return true;
     for (const threadId of threadIds) {
       const records = yield* projections
         .getThreadRecords(threadId, ["providerSessions"])
-        .pipe(Effect.orElseSucceed(() => ({ providerSessions: [] as const })));
+        .pipe(
+          Effect.catch((cause) =>
+            Effect.logWarning(
+              "HarnessAutoUpdater could not read thread provider sessions; deferring update",
+              { driver, threadId, cause },
+            ).pipe(Effect.as(null)),
+          ),
+        );
+      if (records === null) return true;
       const busy = records.providerSessions.some(
         (session) =>
           driverInstanceIds.has(session.providerInstanceId) &&
@@ -81,10 +138,32 @@ const make = Effect.fn("HarnessAutoUpdater.make")(function* (options?: HarnessAu
     return false;
   });
 
+  const startPinnedVersion = Effect.fn("HarnessAutoUpdater.startPinnedVersion")(function* (
+    installer: ManagedHarnessInstaller,
+    installedVersion: string,
+    pinnedVersion: string,
+  ) {
+    yield* Effect.logInfo("HarnessAutoUpdater reconciling pinned managed harness version", {
+      driver: installer.driver,
+      installedVersion,
+      pinnedVersion,
+    });
+    yield* installer.start({ version: pinnedVersion }).pipe(
+      Effect.catchCause((cause) =>
+        Effect.logWarning("HarnessAutoUpdater failed to reconcile pinned harness", {
+          driver: installer.driver,
+          pinnedVersion,
+          cause,
+        }),
+      ),
+    );
+  });
+
   const checkInstaller = Effect.fn("HarnessAutoUpdater.checkInstaller")(function* (
     installer: ManagedHarnessInstaller,
-    pinnedVersion: string | null,
   ) {
+    const initialDecision = yield* readAutoUpdateDecision(installer);
+    if (initialDecision.kind === "skip") return;
     const initial = yield* installer.state;
     if (
       initial.installedVersion === null ||
@@ -94,25 +173,24 @@ const make = Effect.fn("HarnessAutoUpdater.make")(function* (options?: HarnessAu
       return;
     }
 
-    if (pinnedVersion !== null) {
-      if (installer.supportsVersionPinning === false) return;
-      if (initial.installedVersion === pinnedVersion) return;
+    if (initialDecision.kind === "pinned") {
+      if (initial.installedVersion === initialDecision.version) return;
       if (yield* hasActiveRunsForDriver(installer.driver)) return;
-      yield* Effect.logInfo("HarnessAutoUpdater reconciling pinned managed harness version", {
-        driver: installer.driver,
-        installedVersion: initial.installedVersion,
-        pinnedVersion,
-      });
-      yield* installer.start({ version: pinnedVersion }).pipe(
-        Effect.catchCause((cause) =>
-          Effect.logWarning("HarnessAutoUpdater failed to reconcile pinned harness", {
-            driver: installer.driver,
-            pinnedVersion,
-            cause,
-          }),
-        ),
-      );
-      return;
+      const rechecked = yield* readAutoUpdateDecision(installer);
+      if (rechecked.kind === "skip") return;
+      const latestState = yield* installer.state;
+      if (
+        latestState.installedVersion === null ||
+        latestState.source === "local" ||
+        isInstallRunning(latestState)
+      ) {
+        return;
+      }
+      if (rechecked.kind === "pinned") {
+        if (latestState.installedVersion === rechecked.version) return;
+        yield* startPinnedVersion(installer, latestState.installedVersion, rechecked.version);
+        return;
+      }
     }
 
     yield* installer.checkForUpdate();
@@ -124,21 +202,47 @@ const make = Effect.fn("HarnessAutoUpdater.make")(function* (options?: HarnessAu
     ) {
       return;
     }
-    const latestVersion = refreshed.latestVersion ?? null;
-    if (!latestVersion || !isNewerVersion(latestVersion, refreshed.installedVersion)) {
-      return;
+    const postCheckDecision = yield* readAutoUpdateDecision(installer);
+    if (postCheckDecision.kind === "skip") return;
+    if (postCheckDecision.kind === "pinned") {
+      if (refreshed.installedVersion === postCheckDecision.version) return;
+    } else {
+      const latestVersion = refreshed.latestVersion ?? null;
+      if (!latestVersion || !isNewerVersion(latestVersion, refreshed.installedVersion)) {
+        return;
+      }
     }
     if (yield* hasActiveRunsForDriver(installer.driver)) {
       yield* Effect.logDebug("HarnessAutoUpdater deferring update while driver has active runs", {
         driver: installer.driver,
         installedVersion: refreshed.installedVersion,
-        latestVersion,
+        targetVersion:
+          postCheckDecision.kind === "pinned" ? postCheckDecision.version : refreshed.latestVersion,
       });
+      return;
+    }
+    const finalDecision = yield* readAutoUpdateDecision(installer);
+    if (finalDecision.kind === "skip") return;
+    const finalState = yield* installer.state;
+    if (
+      finalState.installedVersion === null ||
+      finalState.source === "local" ||
+      isInstallRunning(finalState)
+    ) {
+      return;
+    }
+    if (finalDecision.kind === "pinned") {
+      if (finalState.installedVersion === finalDecision.version) return;
+      yield* startPinnedVersion(installer, finalState.installedVersion, finalDecision.version);
+      return;
+    }
+    const latestVersion = finalState.latestVersion ?? null;
+    if (!latestVersion || !isNewerVersion(latestVersion, finalState.installedVersion)) {
       return;
     }
     yield* Effect.logInfo("HarnessAutoUpdater starting background harness update", {
       driver: installer.driver,
-      fromVersion: refreshed.installedVersion,
+      fromVersion: finalState.installedVersion,
       toVersion: latestVersion,
     });
     yield* installer.start().pipe(
@@ -163,23 +267,8 @@ const make = Effect.fn("HarnessAutoUpdater.make")(function* (options?: HarnessAu
     ) {
       return;
     }
-    const allInstances = yield* instances.listInstances;
     for (const installer of yield* providerInstallation.listInstallers) {
-      if (!isManagedDriverAllowed(serverSettings.managedPolicy, installer.driver)) {
-        continue;
-      }
-      if (
-        !allInstances.some(
-          (instance) => instance.driverKind === installer.driver && instance.enabled,
-        )
-      ) {
-        continue;
-      }
-      const pinnedVersion =
-        installer.supportsVersionPinning === false
-          ? null
-          : (currentSettings.managedHarnessVersions[installer.driver] ?? null);
-      yield* checkInstaller(installer, pinnedVersion).pipe(Effect.ignore({ log: true }));
+      yield* checkInstaller(installer).pipe(Effect.ignore({ log: true }));
     }
   });
 

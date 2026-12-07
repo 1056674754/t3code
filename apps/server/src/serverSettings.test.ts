@@ -1862,6 +1862,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
       yield* fileSystem.writeFileString(serverConfig.settingsPath, broken);
 
       const settings = yield* serverSettings.getSettings;
+      assert.isFalse(settings.autoUpdateManagedHarnesses);
       assert.isFalse(settings.projectSettingsFolded);
       assert.isFalse(settings.continueThreadsAfterServerUpdate);
       assert.equal(settings.usageHistoryRetentionDays, "unlimited");
@@ -1872,6 +1873,55 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
       assert.deepEqual(settings.projectSettingsOverrides, {});
 
       assert.equal(yield* fileSystem.readFileString(serverConfig.settingsPath), broken);
+    }).pipe(Effect.provide(layerServerSettings())),
+  );
+
+  it.effect(
+    "sanitizes invalid managedHarnessVersions entries without discarding sibling settings",
+    () =>
+      Effect.gen(function* () {
+        const serverConfig = yield* ServerConfig.ServerConfig;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const serverSettings = yield* ServerSettingsModule.ServerSettingsService;
+        const raw = JSON.stringify({
+          defaultAutoPull: true,
+          managedHarnessVersions: {
+            codex: "not-a-semver",
+            claudeAgent: "2.1.0",
+          },
+        });
+        yield* fileSystem.writeFileString(serverConfig.settingsPath, raw);
+
+        const settings = yield* serverSettings.getSettings;
+        assert.isTrue(settings.defaultAutoPull);
+        assert.deepEqual(settings.managedHarnessVersions, {
+          [ProviderDriverKind.make("claudeAgent")]: "2.1.0",
+        });
+        const unreadable = yield* serverSettings.getUnreadableManagedHarnessVersions!;
+        assert.isFalse(unreadable.all);
+        assert.isTrue(unreadable.drivers.has(ProviderDriverKind.make("codex")));
+        assert.isFalse(unreadable.drivers.has(ProviderDriverKind.make("claudeAgent")));
+        assert.equal(yield* fileSystem.readFileString(serverConfig.settingsPath), raw);
+      }).pipe(Effect.provide(layerServerSettings())),
+  );
+
+  it.effect("marks all drivers unreadable when managedHarnessVersions is not an object", () =>
+    Effect.gen(function* () {
+      const serverConfig = yield* ServerConfig.ServerConfig;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const serverSettings = yield* ServerSettingsModule.ServerSettingsService;
+      const raw = JSON.stringify({
+        defaultAutoPull: true,
+        managedHarnessVersions: "invalid",
+      });
+      yield* fileSystem.writeFileString(serverConfig.settingsPath, raw);
+
+      const settings = yield* serverSettings.getSettings;
+      assert.isTrue(settings.defaultAutoPull);
+      assert.deepEqual(settings.managedHarnessVersions, {});
+      const unreadable = yield* serverSettings.getUnreadableManagedHarnessVersions!;
+      assert.isTrue(unreadable.all);
+      assert.equal(yield* fileSystem.readFileString(serverConfig.settingsPath), raw);
     }).pipe(Effect.provide(layerServerSettings())),
   );
 });

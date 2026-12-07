@@ -84,24 +84,31 @@ export const KiroDriver: ProviderDriver<KiroSettings, KiroDriverEnv> = {
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
     const crypto = yield* SecureRandom.SecureRandom;
     const host = yield* ProviderHost.ProviderHost;
-    const processEnv = yield* mergeProviderInstanceEnvironment(
-      environment,
-      yield* HostProcess.Environment,
-    );
-    const baseKiroApiKey = processEnv.KIRO_API_KEY;
-    const applyStoredCredentials = (stored: { readonly kiroApiKey: string } | null) => {
-      if (stored?.kiroApiKey) {
-        processEnv.KIRO_API_KEY = stored.kiroApiKey;
-      } else if (baseKiroApiKey !== undefined) {
-        processEnv.KIRO_API_KEY = baseKiroApiKey;
-      } else {
-        delete processEnv.KIRO_API_KEY;
-      }
-    };
     const credentials = yield* host.credentials("kiro", instanceId);
-    const initialStoredCredentials = yield* loadStoredKiroCredentials(credentials);
-    applyStoredCredentials(initialStoredCredentials);
-    const readCurrentProcessEnv = Effect.sync((): NodeJS.ProcessEnv => ({ ...processEnv }));
+    let storedCredentials = yield* loadStoredKiroCredentials(credentials);
+    const readCurrentProcessEnv: Effect.Effect<NodeJS.ProcessEnv> = Effect.gen(function* () {
+      const platform = yield* HostProcess.Platform;
+      const hostEnv = yield* HostProcess.Environment;
+      const sanitizedHostEnv: NodeJS.ProcessEnv = { ...hostEnv };
+      if (platform === "win32") {
+        for (const key of Object.keys(sanitizedHostEnv)) {
+          if (key.toUpperCase() === "KIRO_API_KEY") delete sanitizedHostEnv[key];
+        }
+      } else {
+        delete sanitizedHostEnv.KIRO_API_KEY;
+      }
+      const merged = yield* mergeProviderInstanceEnvironment(environment, sanitizedHostEnv);
+      const next: NodeJS.ProcessEnv = { ...merged };
+      if (storedCredentials?.kiroApiKey) {
+        if (platform === "win32") {
+          for (const key of Object.keys(next)) {
+            if (key.toUpperCase() === "KIRO_API_KEY") delete next[key];
+          }
+        }
+        next.KIRO_API_KEY = storedCredentials.kiroApiKey;
+      }
+      return next;
+    });
     const continuationIdentity = defaultProviderContinuationIdentity({
       driverKind: DRIVER_KIND,
       instanceId,
@@ -177,9 +184,12 @@ export const KiroDriver: ProviderDriver<KiroSettings, KiroDriverEnv> = {
     const kiroAuth = yield* makeKiroAuth({
       instanceId,
       binaryPath: effectiveConfig.binaryPath,
-      processEnv,
+      readProcessEnv: readCurrentProcessEnv,
       credentials,
-      onCredentialsChanged: (stored) => Effect.sync(() => applyStoredCredentials(stored)),
+      onCredentialsChanged: (stored) =>
+        Effect.sync(() => {
+          storedCredentials = stored;
+        }),
       onAuthenticated: refreshAfterAuthChange,
       onSignedOut: refreshAfterAuthChange,
     });

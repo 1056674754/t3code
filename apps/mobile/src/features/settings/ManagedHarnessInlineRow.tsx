@@ -238,17 +238,19 @@ export function ManagedHarnessInlineRow({
           ? gt`Verifying…`
           : isUnavailable
             ? gt`Not registered on this server`
-            : installedVersion
-              ? isVendorOnlyRoute
-                ? `v${installedVersion}`
-                : updateAvailable && latestVersion
-                  ? gt`v${{ version: installedVersion }} · Update v${{ latest: latestVersion }}`
-                  : effectivePin
-                    ? gt`v${{ version: installedVersion }} · Pinned v${{ pin: effectivePin }}`
-                    : gt`v${{ version: installedVersion }} · Auto`
-              : effectivePin
-                ? gt`Not installed · Pinned v${{ pin: effectivePin }}`
-                : gt`Not installed`;
+            : installation === null
+              ? gt`Checking…`
+              : installedVersion
+                ? isVendorOnlyRoute
+                  ? `v${installedVersion}`
+                  : updateAvailable && latestVersion
+                    ? gt`v${{ version: installedVersion }} · Update v${{ latest: latestVersion }}`
+                    : effectivePin
+                      ? gt`v${{ version: installedVersion }} · Pinned v${{ pin: effectivePin }}`
+                      : gt`v${{ version: installedVersion }} · Auto`
+                : effectivePin
+                  ? gt`Not installed · Pinned v${{ pin: effectivePin }}`
+                  : gt`Not installed`;
 
   const actionLabel =
     installedVersion === null

@@ -5,7 +5,9 @@ import {
   type ProviderInstanceId,
 } from "@t3tools/contracts";
 import type { ProviderAuthController } from "@t3tools/provider-core/server/auth";
+import { collectUint8StreamText } from "@t3tools/provider-core/server/collectStreamText";
 import type { ProviderCredentials } from "@t3tools/provider-core/server/ProviderHost";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -18,7 +20,6 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
-import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -78,13 +79,14 @@ interface AuthFlow {
   readonly methodId: string;
   readonly interactionId: string;
   readonly expiresAtMillis: number;
+  readonly stopSessions?: Effect.Effect<void, ProviderSetupError>;
   fiber?: Fiber.Fiber<void>;
 }
 
 export interface KiroAuthOptions {
   readonly instanceId: ProviderInstanceId;
   readonly binaryPath: string;
-  readonly processEnv: NodeJS.ProcessEnv;
+  readonly readProcessEnv: Effect.Effect<NodeJS.ProcessEnv>;
   readonly credentials: ProviderCredentials;
   readonly onCredentialsChanged: (stored: StoredKiroCredentials | null) => Effect.Effect<void>;
   readonly onAuthenticated: Effect.Effect<void>;
@@ -125,6 +127,12 @@ function parseKiroDeviceFlowOutput(
     output.match(/\b([A-Z0-9]{4}-[A-Z0-9]{4})\b/u);
   if (!codeMatch?.[1]) return null;
   return { url: urlMatch[0], userCode: codeMatch[1] };
+}
+
+function isAlreadySignedOutOutput(output: string): boolean {
+  return /\b(?:not\s+(?:currently\s+)?(?:logged|signed)\s+in|not\s+authenticated|unauthenticated|no\s+(?:active\s+)?(?:session|account|login|credentials?)|already\s+(?:logged|signed)\s+out)\b/iu.test(
+    output,
+  );
 }
 
 export const makeKiroAuth = Effect.fn("makeKiroAuth")(function* (options: KiroAuthOptions) {
@@ -185,19 +193,33 @@ export const makeKiroAuth = Effect.fn("makeKiroAuth")(function* (options: KiroAu
     },
   });
 
+  const stripKiroApiKey = Effect.fnUntraced(function* (source: NodeJS.ProcessEnv) {
+    const platform = yield* HostProcess.Platform;
+    const next: NodeJS.ProcessEnv = { ...source };
+    if (platform === "win32") {
+      for (const key of Object.keys(next)) {
+        if (key.toUpperCase() === KIRO_API_KEY_FIELD) delete next[key];
+      }
+    } else {
+      delete next[KIRO_API_KEY_FIELD];
+    }
+    return next;
+  });
+
   const runDeviceCodeLogin = Effect.fn("KiroAuth.runDeviceCodeLogin")(function* (
     flow: AuthFlow,
     stopSessions: Effect.Effect<void, ProviderSetupError>,
   ) {
     yield* stopSessions;
     const command = options.binaryPath || "kiro-cli";
+    const baseEnv = yield* stripKiroApiKey(yield* options.readProcessEnv);
     const env: NodeJS.ProcessEnv = {
-      ...options.processEnv,
+      ...baseEnv,
       NO_COLOR: "1",
     };
     const resolved = yield* resolveSpawnCommand(command, ["login", "--use-device-flow"], { env });
 
-    const exitCode = yield* Effect.scoped(
+    const { exitCode, announced } = yield* Effect.scoped(
       Effect.gen(function* () {
         const child = yield* spawner.spawn(
           ChildProcess.make(resolved.command, resolved.args, {
@@ -245,7 +267,7 @@ export const makeKiroAuth = Effect.fn("makeKiroAuth")(function* (options: KiroAu
           [observe(child.stdout), observe(child.stderr), child.exitCode],
           { concurrency: "unbounded" },
         );
-        return code;
+        return { exitCode: code, announced };
       }),
     ).pipe(
       Effect.timeoutOrElse({
@@ -257,10 +279,12 @@ export const makeKiroAuth = Effect.fn("makeKiroAuth")(function* (options: KiroAu
       }),
     );
 
-    if (exitCode !== 0) {
+    if (exitCode !== 0 || !announced) {
       return yield* setupError(
         "start",
-        "Kiro device-code sign-in did not complete. Check `kiro-cli` and try again.",
+        exitCode === 0 && !announced
+          ? "Kiro did not issue a device code. Sign out of Kiro first and try again."
+          : "Kiro device-code sign-in did not complete. Check `kiro-cli` and try again.",
       );
     }
 
@@ -330,6 +354,7 @@ export const makeKiroAuth = Effect.fn("makeKiroAuth")(function* (options: KiroAu
             methodId: API_KEY_METHOD_ID,
             interactionId,
             expiresAtMillis,
+            stopSessions,
           };
           activeFlow = flow;
           operation = "auth";
@@ -454,6 +479,14 @@ export const makeKiroAuth = Effect.fn("makeKiroAuth")(function* (options: KiroAu
             credentialOwner: "t3",
             message: "Saving Kiro API key and verifying account.",
           });
+          if (flow.stopSessions !== undefined) {
+            yield* flow.stopSessions.pipe(
+              Effect.tapError((error) =>
+                publish(ownerSessionId, makeApiKeyWaitingState(flow, error.detail)),
+              ),
+              Effect.onInterrupt(() => publish(ownerSessionId, makeApiKeyWaitingState(flow))),
+            );
+          }
           yield* options.credentials
             .set(new TextEncoder().encode(encodeStoredCredentials(stored)))
             .pipe(
@@ -565,31 +598,57 @@ export const makeKiroAuth = Effect.fn("makeKiroAuth")(function* (options: KiroAu
           yield* Fiber.interrupt(interruptedFiber);
         }
         yield* stopSessions;
-        yield* options.credentials.remove.pipe(Effect.ignore);
+        yield* options.credentials.remove.pipe(
+          Effect.mapError(() =>
+            setupError("logout", "Could not remove saved Kiro credentials. Try again."),
+          ),
+        );
         yield* options.onCredentialsChanged(null);
         const command = options.binaryPath || "kiro-cli";
-        yield* Effect.scoped(
+        const logoutEnv = yield* stripKiroApiKey(yield* options.readProcessEnv);
+        const logoutResult = yield* Effect.scoped(
           Effect.gen(function* () {
             const resolved = yield* resolveSpawnCommand(command, ["logout"], {
-              env: options.processEnv,
+              env: logoutEnv,
             });
             const child = yield* spawner.spawn(
               ChildProcess.make(resolved.command, resolved.args, {
-                env: options.processEnv,
+                env: logoutEnv,
                 shell: resolved.shell,
                 forceKillAfter: "2 seconds",
               }),
             );
-            yield* Effect.all(
+            const [stdout, stderr, exitCode] = yield* Effect.all(
               [
-                child.stdout.pipe(Stream.run(Sink.drain)),
-                child.stderr.pipe(Stream.run(Sink.drain)),
+                collectUint8StreamText({ stream: child.stdout, maxBytes: 16 * 1024 }),
+                collectUint8StreamText({ stream: child.stderr, maxBytes: 16 * 1024 }),
                 child.exitCode,
               ],
               { concurrency: "unbounded" },
             );
+            return { exitCode, output: `${stdout.text}\n${stderr.text}` };
           }),
-        ).pipe(Effect.timeout("10 seconds"), Effect.ignore);
+        ).pipe(
+          Effect.timeoutOrElse({
+            duration: "10 seconds",
+            orElse: () =>
+              Effect.fail(setupError("logout", "Kiro sign-out timed out. Try signing out again.")),
+          }),
+          Effect.mapError((cause) =>
+            isSetupError(cause)
+              ? cause
+              : setupError(
+                  "logout",
+                  "Could not run `kiro-cli logout`. Check `kiro-cli` and try again.",
+                ),
+          ),
+        );
+        if (logoutResult.exitCode !== 0 && !isAlreadySignedOutOutput(logoutResult.output)) {
+          return yield* setupError(
+            "logout",
+            "Could not sign out of Kiro. Check `kiro-cli` and try again.",
+          );
+        }
         yield* options.onSignedOut;
         const nextState: ProviderAuthState = {
           ...baseState,

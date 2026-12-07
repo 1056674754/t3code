@@ -598,17 +598,21 @@ function ManagedHarnessInlineSection(props: {
           ? m(msg("Verifying…"))
           : isUnavailable
             ? m(msg("Not registered on this server"))
-            : installedVersion
-              ? isVendorOnlyRoute
-                ? `v${installedVersion}`
-                : updateAvailable && latestVersion
-                  ? m(msg`v${{ version: installedVersion }} · Update v${{ latest: latestVersion }}`)
-                  : effectivePin
-                    ? m(msg`v${{ version: installedVersion }} · Pinned v${{ pin: effectivePin }}`)
-                    : m(msg`v${{ version: installedVersion }} · Auto`)
-              : effectivePin
-                ? m(msg`Not installed · Pinned v${{ pin: effectivePin }}`)
-                : m(msg("Not installed"));
+            : installation === null
+              ? m(msg("Checking…"))
+              : installedVersion
+                ? isVendorOnlyRoute
+                  ? `v${installedVersion}`
+                  : updateAvailable && latestVersion
+                    ? m(
+                        msg`v${{ version: installedVersion }} · Update v${{ latest: latestVersion }}`,
+                      )
+                    : effectivePin
+                      ? m(msg`v${{ version: installedVersion }} · Pinned v${{ pin: effectivePin }}`)
+                      : m(msg`v${{ version: installedVersion }} · Auto`)
+                : effectivePin
+                  ? m(msg`Not installed · Pinned v${{ pin: effectivePin }}`)
+                  : m(msg("Not installed"));
 
   const actionTitle =
     installedVersion === null

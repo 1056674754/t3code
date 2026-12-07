@@ -5,8 +5,10 @@ import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
+import * as Hash from "effect/Hash";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
@@ -85,6 +87,22 @@ const withoutUsage = (capabilities: ClaudeCapabilitiesProbe): ClaudeCapabilities
   return result;
 };
 
+/** Equal by cache key alone so misses probe with the caller's leased config. */
+class CapabilitiesProbeRequest implements Equal.Equal {
+  readonly key: string;
+  readonly resolvedConfig: ClaudeSettings;
+  constructor(key: string, resolvedConfig: ClaudeSettings) {
+    this.key = key;
+    this.resolvedConfig = resolvedConfig;
+  }
+  [Equal.symbol](that: unknown): boolean {
+    return that instanceof CapabilitiesProbeRequest && that.key === this.key;
+  }
+  [Hash.symbol](): number {
+    return Hash.string(this.key);
+  }
+}
+
 export type ClaudeDriverEnv =
   | ClaudeAdapterV2DriverEnv
   | ProviderHost.ProviderHost
@@ -152,7 +170,9 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
     const resolveManagedBinaryPath: Effect.Effect<string | undefined> | undefined =
       managedInstallation
         ? managedInstallation.resolve().pipe(
-            Effect.map((executable) => executable.executablePath),
+            Effect.map((executable) =>
+              executable.source === "managed" ? executable.executablePath : undefined,
+            ),
             Effect.orElseSucceed(() => undefined),
           )
         : undefined;
@@ -160,7 +180,9 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       | Effect.Effect<string | undefined, never, Scope.Scope>
       | undefined = managedInstallation
       ? managedInstallation.acquire().pipe(
-          Effect.map((executable) => executable.executablePath),
+          Effect.map((executable) =>
+            executable.source === "managed" ? executable.executablePath : undefined,
+          ),
           Effect.orElseSucceed(() => undefined),
         )
       : undefined;
@@ -285,45 +307,43 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
     // A transient miss may reuse the last account once, but its usage windows keep their age.
     const lastGoodCapabilities = yield* Ref.make<ClaudeCapabilitiesProbe | undefined>(undefined);
     const capabilitiesProbeCache = yield* Cache.makeWith(
-      () =>
-        withResolvedConfig((resolvedConfig) =>
-          probeClaudeCapabilities(resolvedConfig, processEnv, stateDir).pipe(
-            Effect.flatMap((capabilities) =>
-              readOrganizationId.pipe(
-                Effect.map((workspaceId) => ({
-                  _tag: "fresh" as const,
-                  capabilities:
-                    workspaceId === undefined ? capabilities : { ...capabilities, workspaceId },
-                })),
-              ),
+      ({ resolvedConfig }: CapabilitiesProbeRequest) =>
+        probeClaudeCapabilities(resolvedConfig, processEnv, stateDir).pipe(
+          Effect.flatMap((capabilities) =>
+            readOrganizationId.pipe(
+              Effect.map((workspaceId) => ({
+                _tag: "fresh" as const,
+                capabilities:
+                  workspaceId === undefined ? capabilities : { ...capabilities, workspaceId },
+              })),
             ),
-            Effect.tap(({ capabilities }) =>
-              Ref.set(lastGoodCapabilities, capabilities).pipe(
-                Effect.andThen(modelRoutes.record(capabilities.models ?? [])),
-              ),
-            ),
-            Effect.ensuring(modelRoutes.settle),
-            Effect.catch((error) =>
-              Ref.getAndSet(lastGoodCapabilities, undefined).pipe(
-                Effect.flatMap((capabilities) =>
-                  capabilities === undefined
-                    ? Effect.fail(error)
-                    : readOrganizationId.pipe(
-                        Effect.flatMap((workspaceId) =>
-                          workspaceId === capabilities.workspaceId
-                            ? Effect.succeed({
-                                _tag: "fallback" as const,
-                                capabilities: withoutUsage(capabilities),
-                              })
-                            : Effect.fail(error),
-                        ),
-                      ),
-                ),
-              ),
-            ),
-            Effect.provideService(FileSystem.FileSystem, fileSystem),
-            Effect.provideService(Path.Path, path),
           ),
+          Effect.tap(({ capabilities }) =>
+            Ref.set(lastGoodCapabilities, capabilities).pipe(
+              Effect.andThen(modelRoutes.record(capabilities.models ?? [])),
+            ),
+          ),
+          Effect.ensuring(modelRoutes.settle),
+          Effect.catch((error) =>
+            Ref.getAndSet(lastGoodCapabilities, undefined).pipe(
+              Effect.flatMap((capabilities) =>
+                capabilities === undefined
+                  ? Effect.fail(error)
+                  : readOrganizationId.pipe(
+                      Effect.flatMap((workspaceId) =>
+                        workspaceId === capabilities.workspaceId
+                          ? Effect.succeed({
+                              _tag: "fallback" as const,
+                              capabilities: withoutUsage(capabilities),
+                            })
+                          : Effect.fail(error),
+                      ),
+                    ),
+              ),
+            ),
+          ),
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
+          Effect.provideService(Path.Path, path),
         ),
       {
         capacity: 1,
@@ -344,7 +364,12 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
         ),
         usageAccess,
       ]).pipe(
-        Effect.flatMap(([key, allowed]) => Cache.get(capabilitiesProbeCache, `${key}\0${allowed}`)),
+        Effect.flatMap(([key, allowed]) =>
+          Cache.get(
+            capabilitiesProbeCache,
+            new CapabilitiesProbeRequest(`${key}\0${allowed}`, resolvedConfig),
+          ),
+        ),
         Effect.map((result) => result.capabilities),
       );
 
