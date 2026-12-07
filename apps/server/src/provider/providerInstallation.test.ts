@@ -15,6 +15,7 @@ import * as Stream from "effect/Stream";
 
 import * as ServerSettings from "../serverSettings.ts";
 import * as CodexInstallation from "./CodexInstallation.ts";
+import * as OpenCodeInstallation from "./OpenCodeInstallation.ts";
 import * as AntigravityInstallation from "./AntigravityInstallation.ts";
 import { ProviderDriverError } from "@t3tools/provider-core/server/errors";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
@@ -141,6 +142,28 @@ const makeHarness = Effect.fn("providerInstallation.test.makeHarness")(function*
         Effect.sync(() => {
           protectedPaths = paths ?? [];
           calls.push("codex-remove");
+        }),
+    }),
+    Layer.mock(OpenCodeInstallation.OpenCodeInstallation)({
+      managedDirectory: "/unused-managed-opencode",
+      canInstall: true,
+      resolveBinaryPath: Effect.succeed(null),
+      start: Effect.sync(() => {
+        calls.push("opencode-start");
+        return { ...state, driver: ProviderDriverKind.make("opencode") };
+      }),
+      cancel: () =>
+        Effect.sync(() => {
+          calls.push("opencode-cancel");
+          return { ...state, driver: ProviderDriverKind.make("opencode") };
+        }),
+      state: Effect.succeed({ ...state, driver: ProviderDriverKind.make("opencode") }),
+      changes: Stream.succeed({ ...state, driver: ProviderDriverKind.make("opencode") }),
+      checkForUpdate: Effect.void,
+      remove: (paths) =>
+        Effect.sync(() => {
+          protectedPaths = paths ?? [];
+          calls.push("opencode-remove");
         }),
     }),
     Layer.mock(AntigravityInstallation.AntigravityInstallation)({

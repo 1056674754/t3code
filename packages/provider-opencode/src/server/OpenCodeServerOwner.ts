@@ -27,7 +27,7 @@ export class OpenCodeServerOwner extends Context.Service<
 >()("@t3tools/provider-opencode/server/OpenCodeServerOwner") {}
 
 export const make = Effect.fn("OpenCodeServerOwner.make")(function* (input: {
-  readonly binaryPath: string;
+  readonly binaryPath: string | Effect.Effect<string>;
   readonly directory: string;
   readonly serverPassword?: string;
   readonly environment?: NodeJS.ProcessEnv;
@@ -96,11 +96,13 @@ export const make = Effect.fn("OpenCodeServerOwner.make")(function* (input: {
       return yield* Effect.uninterruptibleMask((restore) =>
         Effect.gen(function* () {
           const serverScope = yield* Scope.make();
+          const binaryPath =
+            typeof input.binaryPath === "string" ? input.binaryPath : yield* input.binaryPath;
           const started = yield* Effect.exit(
             restore(
               runtime
                 .startOpenCodeServerProcess({
-                  binaryPath: input.binaryPath,
+                  binaryPath,
                   directory: input.directory,
                   ...(input.serverPassword !== undefined
                     ? { serverPassword: input.serverPassword }
@@ -180,7 +182,7 @@ export const make = Effect.fn("OpenCodeServerOwner.make")(function* (input: {
 
 /** @public */
 export const layer = (input: {
-  readonly binaryPath: string;
+  readonly binaryPath: string | Effect.Effect<string>;
   readonly directory: string;
   readonly serverPassword?: string;
   readonly environment?: NodeJS.ProcessEnv;

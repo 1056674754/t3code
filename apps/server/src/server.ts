@@ -149,6 +149,8 @@ import * as AntigravityInstallation from "./provider/AntigravityInstallation.ts"
 import * as ProviderInstallation from "./provider/providerInstallation.ts";
 import * as VendorCliInstallation from "./provider/VendorCliInstallation.ts";
 import * as CodexInstallation from "./provider/CodexInstallation.ts";
+import * as OpenCodeInstallation from "./provider/OpenCodeInstallation.ts";
+import { OpenCodeManagedBinary } from "@t3tools/provider-opencode/server";
 import * as ProviderInstallationGate from "./provider/ProviderInstallationGate.ts";
 import * as ProviderInstanceRegistry from "./provider/ProviderInstanceRegistry.ts";
 import * as ProviderAdapterRegistry from "./orchestration-v2/ProviderAdapterRegistry.ts";
@@ -712,17 +714,28 @@ const layerProviderInstallationRefresh = Layer.effectDiscard(
   Effect.gen(function* () {
     const antigravity = yield* AntigravityInstallation.AntigravityInstallation;
     const codex = yield* CodexInstallation.CodexInstallation;
+    const openCode = yield* OpenCodeInstallation.OpenCodeInstallation;
     const instances = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
     const providers = yield* ProviderRegistry.ProviderRegistry;
-    yield* Stream.merge(
-      antigravity.changes.pipe(
-        Stream.changesWith((a, b) => a.installedVersion === b.installedVersion),
-        Stream.drop(1),
-      ),
-      codex.changes.pipe(
-        Stream.changesWith((a, b) => a.installedVersion === b.installedVersion),
-        Stream.drop(1),
-      ),
+    yield* Stream.mergeAll(
+      [
+        antigravity.changes.pipe(
+          Stream.changesWith((a, b) => a.installedVersion === b.installedVersion),
+          Stream.drop(1),
+        ),
+        codex.changes.pipe(
+          Stream.changesWith((a, b) => a.installedVersion === b.installedVersion),
+          Stream.drop(1),
+        ),
+        openCode.changes.pipe(
+          Stream.changesWith(
+            (a, b) =>
+              a.installedVersion === b.installedVersion && a.executablePath === b.executablePath,
+          ),
+          Stream.drop(1),
+        ),
+      ],
+      { concurrency: "unbounded" },
     ).pipe(
       Stream.runForEach((state) =>
         instances.listInstances.pipe(
@@ -844,6 +857,13 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
         Layer.provide(layerServerSettings),
       ),
       CodexInstallation.CodexInstallation.layer,
+      Layer.effect(
+        OpenCodeManagedBinary,
+        Effect.map(OpenCodeInstallation.OpenCodeInstallation, (installation) => ({
+          canInstall: installation.canInstall,
+          resolveBinaryPath: installation.resolveBinaryPath,
+        })),
+      ).pipe(Layer.provideMerge(OpenCodeInstallation.OpenCodeInstallation.layer)),
       VendorCliInstallation.layer,
     ),
   ),
