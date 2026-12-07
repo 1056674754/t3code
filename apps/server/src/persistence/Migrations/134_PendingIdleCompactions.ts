@@ -12,4 +12,9 @@ export default Effect.gen(function* () {
       expires_at_ms INTEGER NOT NULL
     )
   `;
+  yield* sql`
+    CREATE INDEX IF NOT EXISTS orchestration_v2_projection_turn_items_completed_compaction_idx
+      ON orchestration_v2_projection_turn_items(thread_id, ordinal DESC, turn_item_id DESC)
+      WHERE type = 'compaction' AND status = 'completed'
+  `;
 });
