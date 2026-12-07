@@ -24,6 +24,11 @@ export function isIdleCompactionDriver(driver: string): boolean {
   return IDLE_COMPACTION_DRIVERS.has(driver);
 }
 
+/** Antigravity sessions may not advertise `/compact`; skip unless advertised to avoid failed turns. */
+export function requiresAdvertisedCompactCommand(driver: string): boolean {
+  return driver === "antigravity";
+}
+
 export type IdleCompactionRecords = Pick<
   OrchestrationV2ThreadProjection,
   | "thread"
@@ -54,6 +59,7 @@ export function idleCompactionWindow(
     contextTransfers,
   }: IdleCompactionRecords,
   nowMs: number,
+  options?: { readonly compactCommandAdvertised?: boolean },
 ): {
   readonly runId: (typeof runs)[number]["id"];
   readonly startMs: number;
@@ -104,21 +110,72 @@ export function idleCompactionWindow(
   if (
     providerThread === undefined ||
     !isIdleCompactionDriver(providerThread.driver) ||
+    (requiresAdvertisedCompactCommand(providerThread.driver) &&
+      options?.compactCommandAdvertised !== true) ||
     providerThread.id !== latestRun.providerThreadId ||
     providerThread.providerInstanceId !== thread.providerInstanceId ||
     latestRun.providerInstanceId !== thread.providerInstanceId
   )
     return null;
-  const usages = providerTurns
+  const latestCompletedCompaction = turnItems
+    .filter(
+      (item): item is Extract<(typeof turnItems)[number], { readonly type: "compaction" }> =>
+        item.type === "compaction" &&
+        item.status === "completed" &&
+        (item.providerThreadId === null || item.providerThreadId === providerThread.id),
+    )
+    .reduce<Extract<(typeof turnItems)[number], { readonly type: "compaction" }> | undefined>(
+      (latest, item) => {
+        if (latest === undefined) return item;
+        const itemAt = DateTime.toEpochMillis(item.completedAt ?? item.updatedAt);
+        const latestAt = DateTime.toEpochMillis(latest.completedAt ?? latest.updatedAt);
+        return itemAt >= latestAt ? item : latest;
+      },
+      undefined,
+    );
+  const compactedAtMs =
+    latestCompletedCompaction === undefined
+      ? Number.NEGATIVE_INFINITY
+      : DateTime.toEpochMillis(
+          latestCompletedCompaction.completedAt ?? latestCompletedCompaction.updatedAt,
+        );
+  const latestUsageTurn = providerTurns
     .filter((turn) => turn.providerThreadId === providerThread.id && turn.tokenUsage !== undefined)
-    .map((turn) => turn.tokenUsage!)
-    .toSorted((left, right) => Date.parse(right.updatedAt) - Date.parse(left.updatedAt));
-  const usedTokens = usages[0]?.usedTokens ?? providerThread.contextUsage?.usedTokens ?? 0;
+    .toSorted(
+      (left, right) =>
+        Date.parse(right.tokenUsage!.updatedAt) - Date.parse(left.tokenUsage!.updatedAt),
+    )[0];
+  const latestTurnUsage = latestUsageTurn?.tokenUsage;
+  const latestTurnUsageMs =
+    latestTurnUsage === undefined ? Number.NaN : Date.parse(latestTurnUsage.updatedAt);
+  // Pre-compaction usage describes the context compaction discarded; require usage at or after
+  // the latest completed compaction item (matching client contextWindow derivation).
+  const activeTurnUsage =
+    latestTurnUsage !== undefined &&
+    Number.isFinite(latestTurnUsageMs) &&
+    latestTurnUsageMs >= compactedAtMs
+      ? latestTurnUsage
+      : undefined;
+  const providerContextUsageMs =
+    providerThread.contextUsage == null
+      ? Number.NaN
+      : DateTime.toEpochMillis(providerThread.updatedAt);
+  const activeProviderContextUsage =
+    providerThread.contextUsage != null &&
+    Number.isFinite(providerContextUsageMs) &&
+    providerContextUsageMs >= compactedAtMs
+      ? providerThread.contextUsage
+      : undefined;
+  const usedTokens =
+    activeTurnUsage?.usedTokens ??
+    activeProviderContextUsage?.usedTokens ??
+    latestCompletedCompaction?.afterTokenCount ??
+    0;
   if (usedTokens < MIN_CONTEXT_TOKENS) return null;
   // A Claude request served fully from cache creates no cache entry and reports no
   // TTL, but it still refreshes the cache. Treat it as unknown and skip. Other
   // eligible drivers do not report cache expiry, so use the default cache window.
-  const expiresAt = usages[0]?.promptCacheExpiresAt;
+  const expiresAt = activeTurnUsage?.promptCacheExpiresAt;
   const parsedExpiresAt = expiresAt === undefined ? Number.NaN : Date.parse(expiresAt);
   const endMs = Number.isFinite(parsedExpiresAt)
     ? parsedExpiresAt

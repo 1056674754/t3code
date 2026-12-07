@@ -43,6 +43,7 @@ const makeRelayLayer = <R = never>(
       const environment = yield* HostProcess.Environment;
       const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
       let settingsTelemetryEnabled = true;
+      let checkSendEnabled: Effect.Effect<boolean> | undefined;
       if (Option.isSome(serverSettings)) {
         const changes = yield* serverSettings.value.subscribeChanges;
         settingsTelemetryEnabled = yield* serverSettings.value.getSettings.pipe(
@@ -55,13 +56,29 @@ const makeRelayLayer = <R = never>(
           }),
         ).pipe(Effect.forkScoped);
       } else if (readFallbackTelemetryEnabled !== undefined) {
-        settingsTelemetryEnabled = yield* readFallbackTelemetryEnabled;
+        const fallbackContext = yield* Effect.context<R>();
+        const readCurrent = readFallbackTelemetryEnabled.pipe(
+          Effect.provideContext(fallbackContext),
+          Effect.orElseSucceed(() => false),
+        );
+        settingsTelemetryEnabled = yield* readCurrent;
+        // Headless CLI runs have no live settings service; re-read before each export batch so
+        // an opt-out saved while login or relay work is active stops export immediately.
+        checkSendEnabled = readCurrent.pipe(
+          Effect.map((enabled) => {
+            settingsTelemetryEnabled = enabled;
+            return allowedFor(environment, undefined, enabled);
+          }),
+        );
       }
       return RelayTracing.layer(
         ManagedPolicy.deniedBy(policy, "telemetry") === undefined ? tracingConfig : null,
         // Never the operator's own `service.instance.id`: it names their machine for their receiver.
         { ...resource, serviceInstanceId: processServiceInstanceId() },
-        { isEnabled: () => allowedFor(environment, undefined, settingsTelemetryEnabled) },
+        {
+          isEnabled: () => allowedFor(environment, undefined, settingsTelemetryEnabled),
+          ...(checkSendEnabled === undefined ? {} : { checkSendEnabled }),
+        },
       );
     }),
   );

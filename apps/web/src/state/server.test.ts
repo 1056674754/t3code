@@ -4,6 +4,7 @@ import {
   RelayConnectionTarget,
   type EnvironmentConnectionPhase,
 } from "@t3tools/client-runtime/connection";
+import type { EnvironmentCatalogState } from "@t3tools/client-runtime/state/connections";
 import { EnvironmentId, type KeybindingRule, type ServerConfig } from "@t3tools/contracts";
 import {
   DEFAULT_KEYBINDINGS,
@@ -11,9 +12,11 @@ import {
   compileResolvedKeybindingsConfig,
   extractKeybindingOverrides,
 } from "@t3tools/shared/keybindings";
+import * as Option from "effect/Option";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
+import { environmentCatalog } from "../connection/catalog";
 import {
   shouldSubscribeEnvironmentThemes,
   WEB_SERVER_CONFIG_SUBSCRIPTION_OPTIONS,
@@ -22,10 +25,11 @@ import { resolveShortcutCommand } from "../keybindings";
 import { primaryEnvironmentIdAtom } from "./primaryEnvironment";
 import {
   createProviderLastCheckedAtAtom,
+  createRelayTracingAllowedAtom,
   createShortcutKeybindingsAtom,
   latestProviderCheckedAt,
-  primaryRelayTracingAllowedAtom,
   providerManualRefreshStampAtom,
+  relayTracingAllowedAtom,
   serverEnvironment,
 } from "./server";
 import { environmentSession } from "./session";
@@ -42,12 +46,36 @@ function config(
   rules: readonly KeybindingRule[],
   relayTracingAllowed?: boolean,
   telemetryEnabled?: boolean,
+  extra?: {
+    readonly telemetrySetting?: boolean;
+    readonly telemetryDisabledByEnv?: string;
+    readonly managedPolicyTelemetryOff?: boolean;
+  },
 ) {
   return {
-    environment: { serverVersion: "1.0.0" },
+    environment: {
+      serverVersion: "1.0.0",
+      ...(extra?.telemetrySetting === undefined
+        ? {}
+        : { capabilities: { telemetrySetting: extra.telemetrySetting } }),
+    },
     keybindings: compileResolvedKeybindingsConfig(rules),
     providers: [],
-    observability: { relayTracingAllowed },
+    observability: {
+      relayTracingAllowed,
+      ...(extra?.telemetryDisabledByEnv === undefined
+        ? {}
+        : { telemetryDisabledByEnv: extra.telemetryDisabledByEnv }),
+    },
+    ...(extra?.managedPolicyTelemetryOff === true
+      ? {
+          managedPolicy: {
+            organization: "Example Corp",
+            lockedSettings: [],
+            limits: { telemetry: false },
+          },
+        }
+      : {}),
     ...(telemetryEnabled === undefined ? {} : { settings: { telemetryEnabled } }),
   } as unknown as ServerConfig;
 }
@@ -282,42 +310,52 @@ describe("createShortcutKeybindingsAtom", () => {
   });
 });
 
-it("clears relay tracing permission when the primary session ends", () => {
-  const allowed = config([], true);
+it("clears relay tracing permission when the primary session ends and ignores stale prior-session config on reconnect", () => {
+  const session1 = {} as never;
+  const session2 = {} as never;
+  const allowed = config([], true, true, { telemetrySetting: true });
   const sessionConfig = Atom.make<ServerConfig | null>(allowed);
+  const transportSession = Atom.make(AsyncResult.success(Option.some(session1)));
   using _session = vi
     .spyOn(environmentSession, "initialConfigValueAtom")
     .mockReturnValue(sessionConfig);
+  using _transport = vi
+    .spyOn(environmentSession, "transportSessionAtom")
+    .mockReturnValue(transportSession);
   // The previous session's config stream can retain its last live value across disconnect.
   const lastProjection = serverEnvironment.configProjection({ environmentId: PRIMARY, input: {} });
   const registry = AtomRegistry.make({
     initialValues: [
       [primaryEnvironmentIdAtom, PRIMARY],
+      [environmentCatalog.catalogAtom, AsyncResult.success({ isReady: true, entries: new Map() })],
       [
         lastProjection,
         AsyncResult.success({
           config: allowed,
           latestEvent: { type: "snapshot", config: allowed },
           source: "live",
+          session: session1,
         }),
       ],
     ],
   });
   registries.push(registry);
   const answers: Array<boolean | null> = [];
-  registry.subscribe(primaryRelayTracingAllowedAtom, (answer) => answers.push(answer), {
+  registry.subscribe(relayTracingAllowedAtom, (answer) => answers.push(answer), {
     immediate: true,
   });
 
+  registry.set(transportSession, AsyncResult.success(Option.none()));
   registry.set(sessionConfig, null);
-  registry.set(sessionConfig, config([], false));
+  registry.set(transportSession, AsyncResult.success(Option.some(session2)));
+  registry.set(sessionConfig, config([], false, false, { telemetrySetting: true }));
 
   expect(answers).toEqual([true, null, false]);
 });
 
 it("updates relay tracing permission when live telemetryEnabled changes without reconnecting", () => {
-  const initial = config([], true, false);
-  const reenabled = config([], true, true);
+  const initial = config([], false, false, { telemetrySetting: true });
+  const reenabled = config([], false, true, { telemetrySetting: true });
   const sessionConfig = Atom.make<ServerConfig | null>(initial);
   const liveConfig = Atom.make<ServerConfig | null>(initial);
   using _session = vi
@@ -325,17 +363,83 @@ it("updates relay tracing permission when live telemetryEnabled changes without 
     .mockReturnValue(sessionConfig);
   using _liveConfig = vi.spyOn(serverEnvironment, "configValueAtom").mockReturnValue(liveConfig);
   const registry = AtomRegistry.make({
-    initialValues: [[primaryEnvironmentIdAtom, PRIMARY]],
+    initialValues: [
+      [primaryEnvironmentIdAtom, PRIMARY],
+      [environmentCatalog.catalogAtom, AsyncResult.success({ isReady: true, entries: new Map() })],
+    ],
   });
   registries.push(registry);
   const answers: Array<boolean | null> = [];
-  registry.subscribe(primaryRelayTracingAllowedAtom, (answer) => answers.push(answer), {
+  registry.subscribe(relayTracingAllowedAtom, (answer) => answers.push(answer), {
     immediate: true,
   });
 
   registry.set(liveConfig, reenabled);
 
   expect(answers).toEqual([false, true]);
+});
+
+it("respects opt-outs across secondary environments, hosted web, and env/policy locks", () => {
+  const primaryIdAtom = Atom.make<EnvironmentId | null>(null);
+  const catalogAtom = Atom.make<EnvironmentCatalogState>({
+    isReady: true,
+    entries: new Map([
+      [A, { enabled: true } as never],
+      [B, { enabled: true } as never],
+    ]),
+  });
+  const initialConfigs = new Map<EnvironmentId, Atom.Writable<ServerConfig | null>>([
+    [PRIMARY, Atom.make<ServerConfig | null>(null)],
+    [A, Atom.make<ServerConfig | null>(null)],
+    [B, Atom.make<ServerConfig | null>(null)],
+  ]);
+  const liveConfigs = new Map<EnvironmentId, Atom.Writable<ServerConfig | null>>([
+    [PRIMARY, Atom.make<ServerConfig | null>(null)],
+    [A, Atom.make<ServerConfig | null>(null)],
+    [B, Atom.make<ServerConfig | null>(null)],
+  ]);
+  const atom = createRelayTracingAllowedAtom({
+    primaryEnvironmentIdAtom: primaryIdAtom,
+    catalogValueAtom: catalogAtom,
+    initialConfigValueAtom: (id) => initialConfigs.get(id)!,
+    liveConfigValueAtom: (id) => liveConfigs.get(id)!,
+  });
+  const registry = AtomRegistry.make();
+  registries.push(registry);
+
+  // Hosted web (no primary) with no resolved environments stays unknown (null).
+  expect(registry.get(atom)).toBeNull();
+
+  // Connected secondary allowing telemetry enables it on hosted web.
+  const allowed = config([], true, true, { telemetrySetting: true });
+  registry.set(initialConfigs.get(A)!, allowed);
+  registry.set(liveConfigs.get(A)!, allowed);
+  expect(registry.get(atom)).toBe(true);
+
+  // A second connected environment opting out turns tracing off even when primary allows it.
+  registry.set(primaryIdAtom, PRIMARY);
+  registry.set(initialConfigs.get(PRIMARY)!, allowed);
+  registry.set(liveConfigs.get(PRIMARY)!, allowed);
+  const optedOut = config([], false, false, { telemetrySetting: true });
+  registry.set(initialConfigs.get(B)!, optedOut);
+  registry.set(liveConfigs.get(B)!, optedOut);
+  expect(registry.get(atom)).toBe(false);
+
+  // Env var or managed policy lock cannot be overridden by live settings.
+  const envLocked = config([], false, false, {
+    telemetrySetting: true,
+    telemetryDisabledByEnv: "DO_NOT_TRACK",
+  });
+  registry.set(initialConfigs.get(B)!, envLocked);
+  registry.set(liveConfigs.get(B)!, config([], false, true, { telemetrySetting: true }));
+  expect(registry.get(atom)).toBe(false);
+
+  const policyLocked = config([], false, false, {
+    telemetrySetting: true,
+    managedPolicyTelemetryOff: true,
+  });
+  registry.set(initialConfigs.get(B)!, policyLocked);
+  expect(registry.get(atom)).toBe(false);
 });
 
 describe("web server config subscription options", () => {

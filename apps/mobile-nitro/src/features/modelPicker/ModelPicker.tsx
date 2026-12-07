@@ -2,6 +2,7 @@ import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import { rankModelPickerSearch } from "@t3tools/client-runtime/model-search";
 import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import {
+  DEFAULT_RUNTIME_MODE,
   DEFAULT_SERVER_SETTINGS,
   managedRuntimeModeDenial,
   type EnvironmentId,
@@ -149,7 +150,7 @@ export function useThreadPicks(ref: ThreadRef | null) {
     runtimeMode:
       settings.runtimeMode ??
       shell?.runtimeMode ??
-      (draftProjectId ? defaultNewThreadRuntimeMode(config, draftProject) : "full-access"),
+      (draftProjectId ? defaultNewThreadRuntimeMode(config, draftProject) : DEFAULT_RUNTIME_MODE),
   };
 }
 const NO_SHELL = Atom.make(null);

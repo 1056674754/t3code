@@ -137,6 +137,43 @@ it.effect("stops headless CLI relay tracing when settings.json opts out", () => 
   );
 });
 
+it.effect("re-checks headless CLI settings.json before exporting queued spans", () => {
+  const fetchFn = vi.fn<typeof fetch>(async () => new Response(null, { status: 202 }));
+  let telemetryEnabled = true;
+  return Effect.gen(function* () {
+    yield* Effect.void.pipe(Effect.withSpan("relay.login"), RelayTracing.withRelayClientTracing);
+    // Opt-out written after the span ran, before scope shutdown flushes the batch.
+    telemetryEnabled = false;
+  }).pipe(
+    Layer.effectDiscard,
+    Layer.provide(
+      headlessRelayLayer({
+        tracesUrl: "https://traces.example.com",
+        tracesDataset: "relay",
+        tracesToken: "token",
+      }),
+    ),
+    Layer.provide(
+      Layer.mock(ServerConfig.ServerConfig)({
+        settingsPath: "/test/settings.json",
+      } as ServerConfig.ServerConfig["Service"]),
+    ),
+    Layer.provide(
+      FileSystem.layerNoop({
+        exists: () => Effect.succeed(true),
+        readFileString: () => Effect.sync(() => JSON.stringify({ telemetryEnabled })),
+      }),
+    ),
+    Layer.provide(ManagedPolicy.layerTest()),
+    Layer.provide(Layer.succeed(HostProcess.Environment, {})),
+    Layer.provide(FetchHttpClient.layer),
+    Layer.provide(Layer.succeed(FetchHttpClient.Fetch, fetchFn)),
+    Layer.build,
+    Effect.scoped,
+    Effect.andThen(Effect.sync(() => assert.strictEqual(fetchFn.mock.calls.length, 0))),
+  );
+});
+
 it("reports the server's relay tracing policy to clients", () => {
   assert.isTrue(allowedFor({}, undefined));
   assert.isFalse(allowedFor({}, undefined, false));

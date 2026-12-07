@@ -509,6 +509,7 @@ const unreadableSettings = (
   enablePreviewTunnel: false,
   enableAgentBrowserAccess: false,
   defaultRuntimeMode: "approval-required",
+  compactIdleThreads: false,
   idleCompaction: "off",
   telemetryEnabled: false,
   sidebarAutoSettleAfterDays: null,

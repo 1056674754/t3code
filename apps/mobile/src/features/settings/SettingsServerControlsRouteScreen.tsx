@@ -47,7 +47,11 @@ import {
 } from "./settings-scoped-server";
 import { PullRequestGlyph } from "../pull-requests/pullRequestGlyphs";
 import { AutoSettleSettingsRows } from "./ThreadSettingsSections";
-import { supportsSharedSettingsSync } from "@t3tools/client-runtime/state/shared-settings";
+import { idleCompactionModeLabel } from "@t3tools/client-runtime/contract-labels";
+import {
+  selectScopedTelemetryState,
+  supportsSharedSettingsSync,
+} from "@t3tools/client-runtime/state/shared-settings";
 
 type SettingsPage = "threads" | "source-control" | "worktrees" | "maintenance";
 
@@ -146,24 +150,20 @@ const STREAMING_CHOICES: ReadonlyArray<{
 
 const IDLE_COMPACTION_CHOICES: ReadonlyArray<{
   readonly mode: IdleCompactionMode;
-  readonly label: string | Msg;
   readonly description: string;
 }> = [
   {
     mode: "beforeCacheExpires",
-    label: msg("Before the cache expires"),
     description: msg(
       "Automatically compact idle threads over 200,000 tokens across supported providers before prompt caches expire.",
     ),
   },
   {
     mode: "onReturn",
-    label: msg("When you return"),
     description: msg("Compact idle large threads before sending your next message."),
   },
   {
     mode: "off",
-    label: msg({ context: "idle thread compaction mode" })`Never`,
     description: msg("Do not automatically compact idle threads."),
   },
 ];
@@ -336,22 +336,12 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
   const idleCompactionNeverAvailable = displayTargets.every((entry) =>
     readsIdleCompactionModes(entry.settings),
   );
-  const telemetryPolicyOff = displayTargets
-    .map((entry) => entry.environment.serverConfig.managedPolicy)
-    .find((policy) => policy?.limits?.telemetry === false);
-  const telemetryEnvVars = [
-    ...new Set(
-      displayTargets.flatMap((entry) => {
-        const variable = entry.environment.serverConfig.observability?.telemetryDisabledByEnv;
-        return variable ? [variable] : [];
-      }),
-    ),
-  ];
-  const telemetrySettingAvailable =
-    displayTargets.length > 0 &&
-    displayTargets.every(
-      (entry) => entry.environment.serverConfig.environment.capabilities.telemetrySetting === true,
-    );
+  const telemetry = selectScopedTelemetryState(
+    displayTargets.map((entry) => ({
+      settings: entry.settings,
+      serverConfig: entry.environment.serverConfig,
+    })),
+  );
   const disabledFor = (key: string) =>
     disabled ||
     managed(key) !== undefined ||
@@ -359,32 +349,17 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
       !PROJECT_SCOPED_SERVER_SETTING_KEYS.includes(
         key as (typeof PROJECT_SCOPED_SERVER_SETTING_KEYS)[number],
       ));
-  const telemetryLockedOff = telemetryPolicyOff !== undefined || telemetryEnvVars.length > 0;
-  const effectiveTelemetryValues = displayTargets.map((entry) => {
-    const config = entry.environment.serverConfig;
-    const lockedOff =
-      config.managedPolicy?.limits?.telemetry === false ||
-      Boolean(config.observability?.telemetryDisabledByEnv);
-    return lockedOff ? false : entry.settings.telemetryEnabled;
-  });
-  const telemetryValue: boolean | null =
-    effectiveTelemetryValues.length === 0
-      ? null
-      : effectiveTelemetryValues.every((value) => value === effectiveTelemetryValues[0])
-        ? (effectiveTelemetryValues[0] ?? false)
-        : null;
-  const telemetryDisabled =
-    telemetryLockedOff || !telemetrySettingAvailable || disabledFor("telemetryEnabled");
+  const telemetryDisabled = telemetry.disabled || disabledFor("telemetryEnabled");
   const telemetryDescription = gt`Send anonymous product usage metrics to help improve T3 Code. Never includes prompts, file paths, or credentials.`;
   const telemetryPolicyOffReason =
-    telemetryPolicyOff !== undefined
-      ? gt`${{ organization: telemetryPolicyOff.organization }} turned off product usage data.`
+    telemetry.policyOff !== undefined
+      ? gt`${{ organization: telemetry.policyOff.organization }} turned off product usage data.`
       : undefined;
   const telemetryEnvReason =
-    telemetryEnvVars.length > 0
-      ? gt`Disabled by ${{ envVar: telemetryEnvVars.join(", ") }} in the server environment.`
+    telemetry.envVars.length > 0
+      ? gt`Disabled by ${{ envVar: telemetry.envVars.join(", ") }} in the server environment.`
       : undefined;
-  const telemetryUnavailableReason = !telemetrySettingAvailable
+  const telemetryUnavailableReason = !telemetry.settingAvailable
     ? gt`Update older servers to save this setting.`
     : undefined;
   const telemetrySubtitle =
@@ -534,7 +509,7 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
                     {IDLE_COMPACTION_CHOICES.map((choice, index) => (
                       <SettingsChoiceRow
                         key={choice.mode}
-                        label={m(choice.label)}
+                        label={idleCompactionModeLabel(choice.mode, m)}
                         description={m(choice.description)}
                         selected={!idleCompactionMixed && referenceIdleCompaction === choice.mode}
                         separated={index > 0}
@@ -731,7 +706,7 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
                     icon="chart.bar.xaxis"
                     label={gt`Product analytics`}
                     subtitle={telemetrySubtitle}
-                    value={telemetryValue}
+                    value={telemetry.value}
                     disabled={telemetryDisabled}
                     onValueChange={(value) => {
                       if (telemetryDisabled) return;

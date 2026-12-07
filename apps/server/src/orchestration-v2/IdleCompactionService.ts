@@ -4,22 +4,42 @@ import {
   MessageId,
   resolveIdleCompaction,
   resolveProjectProviderInstanceEnabled,
+  type ProviderInstanceId,
   type RunId,
   type ThreadId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FiberMap from "effect/FiberMap";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import { idleCompactionWindow, isIdleCompactionDriver } from "./IdleCompaction.ts";
+import {
+  idleCompactionWindow,
+  isIdleCompactionDriver,
+  requiresAdvertisedCompactCommand,
+} from "./IdleCompaction.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as PendingIdleCompactions from "./PendingIdleCompactions.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+
+const isProjectionStoreThreadNotFoundError = Schema.is(
+  ProjectionStore.ProjectionStoreThreadNotFoundError,
+);
+const isOrchestratorProjectionError = Schema.is(Orchestrator.OrchestratorProjectionError);
+
+function isThreadNotFoundError(error: unknown): boolean {
+  return (
+    isProjectionStoreThreadNotFoundError(error) ||
+    (isOrchestratorProjectionError(error) && isProjectionStoreThreadNotFoundError(error.cause))
+  );
+}
 
 /**
  * When a run completes on a compaction-capable provider set to compact before
@@ -32,6 +52,7 @@ export const make = Effect.gen(function* () {
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const settings = yield* ServerSettings.ServerSettingsService;
   const pending = yield* Effect.serviceOption(PendingIdleCompactions.PendingIdleCompactions);
+  const providerRegistry = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
 
   const clearPending = (threadId: ThreadId) =>
     Option.isSome(pending) ? pending.value.remove(threadId) : Effect.void;
@@ -39,6 +60,27 @@ export const make = Effect.gen(function* () {
     Option.isSome(pending) ? pending.value.removeForRun(threadId, runId) : Effect.void;
   const savePending = (entry: PendingIdleCompactions.PendingIdleCompaction) =>
     Option.isSome(pending) ? pending.value.upsert(entry) : Effect.void;
+  const isCompactCommandAdvertised = (
+    instanceId: ProviderInstanceId,
+    cwd: string | null,
+  ): Effect.Effect<boolean> =>
+    Option.isNone(providerRegistry)
+      ? Effect.succeed(false)
+      : providerRegistry.value.getProviders.pipe(
+          Effect.map((providers) => {
+            const provider = providers.find((candidate) => candidate.instanceId === instanceId);
+            if (provider === undefined) return false;
+            const workspaceCommands =
+              cwd === null
+                ? undefined
+                : provider.workspaceSnapshots?.find((snapshot) => snapshot.cwd === cwd)
+                    ?.slashCommands;
+            return (workspaceCommands ?? provider.slashCommands).some(
+              (command) => command.name === "compact",
+            );
+          }),
+          Effect.orElseSucceed(() => false),
+        );
 
   const compactWhenDue = Effect.fn("IdleCompactionService.compactWhenDue")(
     function* (threadId: ThreadId, completedRunId: RunId) {
@@ -50,9 +92,14 @@ export const make = Effect.gen(function* () {
         const driver = Object.hasOwn(current.providerInstances, thread.providerInstanceId)
           ? current.providerInstances[thread.providerInstanceId]?.driver
           : thread.providerInstanceId;
+        const compactCommandAdvertised =
+          driver !== undefined && requiresAdvertisedCompactCommand(driver)
+            ? yield* isCompactCommandAdvertised(thread.providerInstanceId, thread.worktreePath)
+            : true;
         if (
           driver === undefined ||
           !isIdleCompactionDriver(driver) ||
+          !compactCommandAdvertised ||
           resolveIdleCompaction(current, thread.providerInstanceId) !== "beforeCacheExpires" ||
           !resolveProjectProviderInstanceEnabled(
             current,
@@ -60,7 +107,7 @@ export const make = Effect.gen(function* () {
             thread.providerInstanceId,
           )
         ) {
-          yield* clearPending(threadId);
+          yield* clearPendingForRun(threadId, runId);
           return;
         }
         const activeProviderThreadIds =
@@ -79,6 +126,7 @@ export const make = Effect.gen(function* () {
           {
             messageRunIds: [runId],
             turnItemStatuses: ["pending", "running", "waiting"],
+            includeLatestCompletedCompaction: true,
             // The latest run, active runs that hold background work, and rolled-back runs whose
             // items it ignores.
             runStatuses: ["preparing", "starting", "running", "rolled_back"],
@@ -91,7 +139,26 @@ export const make = Effect.gen(function* () {
             contextTransferStatuses: ["pending"],
           },
         );
+        const recordDriver = Object.hasOwn(
+          current.providerInstances,
+          records.thread.providerInstanceId,
+        )
+          ? current.providerInstances[records.thread.providerInstanceId]?.driver
+          : records.thread.providerInstanceId;
+        const recordCompactCommandAdvertised =
+          records.thread.providerInstanceId === thread.providerInstanceId &&
+          records.thread.worktreePath === thread.worktreePath
+            ? compactCommandAdvertised
+            : recordDriver !== undefined && requiresAdvertisedCompactCommand(recordDriver)
+              ? yield* isCompactCommandAdvertised(
+                  records.thread.providerInstanceId,
+                  records.thread.worktreePath,
+                )
+              : true;
         if (
+          recordDriver === undefined ||
+          !isIdleCompactionDriver(recordDriver) ||
+          !recordCompactCommandAdvertised ||
           resolveIdleCompaction(current, records.thread.providerInstanceId) !==
             "beforeCacheExpires" ||
           !resolveProjectProviderInstanceEnabled(
@@ -100,7 +167,7 @@ export const make = Effect.gen(function* () {
             records.thread.providerInstanceId,
           )
         ) {
-          yield* clearPending(threadId);
+          yield* clearPendingForRun(threadId, runId);
           return;
         }
         const latestRun = records.runs
@@ -115,9 +182,11 @@ export const make = Effect.gen(function* () {
           continue;
         }
         const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
-        const window = idleCompactionWindow(records, nowMs);
+        const window = idleCompactionWindow(records, nowMs, {
+          compactCommandAdvertised: recordCompactCommandAdvertised,
+        });
         if (window?.runId !== runId) {
-          yield* clearPending(threadId);
+          yield* clearPendingForRun(threadId, runId);
           return;
         }
         if (nowMs < window.startMs) {
@@ -149,7 +218,11 @@ export const make = Effect.gen(function* () {
     },
     (effect, threadId) =>
       effect.pipe(
-        Effect.catch((cause) => Effect.logWarning("idle compaction skipped", { threadId, cause })),
+        Effect.catch((cause) =>
+          (isThreadNotFoundError(cause) ? clearPending(threadId) : Effect.void).pipe(
+            Effect.andThen(Effect.logWarning("idle compaction skipped", { threadId, cause })),
+          ),
+        ),
       ),
   );
 
@@ -158,21 +231,26 @@ export const make = Effect.gen(function* () {
     const timers = yield* FiberMap.make<ThreadId>();
     yield* forkParked(
       Effect.gen(function* () {
+        // Subscribe before loading persisted timers so live completions are not missed, and run
+        // restored fibers with `onlyIfMissing` so they never clobber a live timer for the thread.
+        const streamFiber = yield* Stream.runForEach(orchestrator.streamDomainEvents, (event) =>
+          event.type === "run.updated" && event.payload.status === "completed"
+            ? FiberMap.run(timers, event.threadId, compactWhenDue(event.threadId, event.payload.id))
+            : Effect.void,
+        ).pipe(Effect.forkChild({ startImmediately: true }));
         if (Option.isSome(pending)) {
           const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
           const restored = yield* pending.value.listPending(nowMs);
           yield* Effect.forEach(
             restored,
             (entry) =>
-              FiberMap.run(timers, entry.threadId, compactWhenDue(entry.threadId, entry.runId)),
+              compactWhenDue(entry.threadId, entry.runId).pipe(
+                FiberMap.run(timers, entry.threadId, { onlyIfMissing: true }),
+              ),
             { discard: true },
           );
         }
-        yield* Stream.runForEach(orchestrator.streamDomainEvents, (event) =>
-          event.type === "run.updated" && event.payload.status === "completed"
-            ? FiberMap.run(timers, event.threadId, compactWhenDue(event.threadId, event.payload.id))
-            : Effect.void,
-        );
+        yield* Fiber.join(streamFiber);
       }),
     );
   });

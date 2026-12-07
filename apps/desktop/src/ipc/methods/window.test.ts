@@ -270,6 +270,10 @@ describe("installRelayTelemetryEnabled", () => {
     env: NodeJS.ProcessEnv,
     policy?: Parameters<typeof DesktopManagedPolicy.layerTest>[0],
     loginShellEnv: NodeJS.ProcessEnv = {},
+    settingsFile:
+      | { readonly kind: "missing" }
+      | { readonly kind: "contents"; readonly raw: string }
+      | { readonly kind: "unreadable" } = { kind: "missing" },
   ) =>
     Effect.gen(function* () {
       const listeners = new Map<string, DesktopIpc.DesktopIpcSyncListener>();
@@ -287,6 +291,18 @@ describe("installRelayTelemetryEnabled", () => {
       };
       yield* installRelayTelemetryEnabled().pipe(
         Effect.provideService(HostProcess.Environment, env),
+        Effect.provideService(DesktopEnvironment.DesktopEnvironment, {
+          serverSettingsPath: "/test/settings.json",
+        } as DesktopEnvironment.DesktopEnvironment["Service"]),
+        Effect.provide(
+          FileSystem.layerNoop({
+            exists: () => Effect.succeed(settingsFile.kind !== "missing"),
+            readFileString: () =>
+              settingsFile.kind === "contents"
+                ? Effect.succeed(settingsFile.raw)
+                : Effect.fail(new Error("EACCES") as never),
+          }),
+        ),
         Effect.provideService(DesktopShellEnvironment.DesktopShellEnvironment, {
           installIntoProcess: Effect.succeed(true),
           awaitDiscovery: Effect.succeed(true),
@@ -320,6 +336,51 @@ describe("installRelayTelemetryEnabled", () => {
         yield* relayTelemetryEnabled({}, undefined, { T3CODE_TELEMETRY_ENABLED: "false" }),
         { beforeDiscovery: null, afterDiscovery: false },
       );
+    }),
+  );
+
+  it.effect("reads server settings.json fail-closed for telemetryEnabled", () =>
+    Effect.gen(function* () {
+      assert.deepEqual(
+        yield* relayTelemetryEnabled(
+          {},
+          undefined,
+          {},
+          {
+            kind: "contents",
+            raw: JSON.stringify({ telemetryEnabled: false }),
+          },
+        ),
+        { beforeDiscovery: false, afterDiscovery: false },
+      );
+      assert.deepEqual(
+        yield* relayTelemetryEnabled(
+          {},
+          undefined,
+          {},
+          {
+            kind: "contents",
+            raw: JSON.stringify({ telemetryEnabled: true }),
+          },
+        ),
+        { beforeDiscovery: null, afterDiscovery: true },
+      );
+      assert.deepEqual(
+        yield* relayTelemetryEnabled(
+          {},
+          undefined,
+          {},
+          {
+            kind: "contents",
+            raw: "{not valid json",
+          },
+        ),
+        { beforeDiscovery: false, afterDiscovery: false },
+      );
+      assert.deepEqual(yield* relayTelemetryEnabled({}, undefined, {}, { kind: "unreadable" }), {
+        beforeDiscovery: false,
+        afterDiscovery: false,
+      });
     }),
   );
 

@@ -20,6 +20,7 @@ import { PROJECT_FAVICON_EXTENSIONS } from "@t3tools/shared/projectFavicon";
 import { resolveEditorCommand } from "@t3tools/shared/editor";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { isRelayTracingEnabled } from "@t3tools/shared/otelEnvironment";
+import { parsePersistedServerTelemetryEnabled } from "@t3tools/shared/serverSettings";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Effect from "effect/Effect";
@@ -96,18 +97,44 @@ export const getAppBranding = DesktopIpc.makeSyncIpcMethod({
 });
 
 /**
- * Relay traces leave the machine, so a policy with `telemetry: false`, or one that cannot be read,
- * stops them. Read once here: a sync IPC handler cannot wait on the filesystem. Until the login
- * shell's environment (which may opt out) is known, answer null so the renderer asks again.
+ * Relay traces leave the machine, so a policy with `telemetry: false`, an opt-out in
+ * `settings.json`, or a policy/settings file that cannot be read stops them. Read once here:
+ * a sync IPC handler cannot wait on the filesystem. Until the login shell's environment (which
+ * may opt out) is known, answer null so the renderer asks again.
  */
 export const installRelayTelemetryEnabled = Effect.fn("desktop.ipc.window.installRelayTelemetry")(
   function* () {
     const ipc = yield* DesktopIpc.DesktopIpc;
     const env = yield* HostProcess.Environment;
-    const policyAllows = yield* (yield* DesktopManagedPolicy.DesktopManagedPolicy).read.pipe(
-      Effect.map((found) => found?.document.limits?.telemetry !== false),
-      Effect.orElseSucceed(() => false),
+    const environment = yield* DesktopEnvironment.DesktopEnvironment;
+    const fileSystem = yield* FileSystem.FileSystem;
+    const managedPolicy = yield* (yield* DesktopManagedPolicy.DesktopManagedPolicy).read.pipe(
+      Effect.map((found) => ({ readable: true as const, document: found?.document })),
+      Effect.orElseSucceed(() => ({ readable: false as const, document: undefined })),
     );
+    const policySetting = managedPolicy.document?.settings?.telemetryEnabled;
+    const policyLockedOff = policySetting?.locked === true && policySetting.value !== true;
+    const policyDefault =
+      policySetting !== undefined && typeof policySetting.value === "boolean"
+        ? policySetting.value
+        : true;
+    const policyAllows =
+      managedPolicy.readable &&
+      managedPolicy.document?.limits?.telemetry !== false &&
+      !policyLockedOff;
+    const settingsAllows = yield* Effect.gen(function* () {
+      const exists = yield* fileSystem
+        .exists(environment.serverSettingsPath)
+        .pipe(Effect.catchCause(() => Effect.succeed(true)));
+      if (!exists) return policyDefault;
+      const raw = yield* fileSystem.readFileString(environment.serverSettingsPath).pipe(
+        Effect.asSome,
+        Effect.catchCause(() => Effect.succeedNone),
+      );
+      return Option.isNone(raw)
+        ? false
+        : parsePersistedServerTelemetryEnabled(raw.value, policyDefault);
+    });
     const shellEnvironment = yield* DesktopShellEnvironment.DesktopShellEnvironment;
     yield* ipc.handleSync(
       DesktopIpc.makeSyncIpcMethod({
@@ -116,7 +143,11 @@ export const installRelayTelemetryEnabled = Effect.fn("desktop.ipc.window.instal
         handler: () =>
           shellEnvironment.discoveryFinished.pipe(
             Effect.map((known) =>
-              !policyAllows || !isRelayTracingEnabled(env) ? false : known ? true : null,
+              !policyAllows || !settingsAllows || !isRelayTracingEnabled(env)
+                ? false
+                : known
+                  ? true
+                  : null,
             ),
           ),
       }),

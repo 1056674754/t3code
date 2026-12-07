@@ -740,6 +740,32 @@ describe("server state projection", () => {
         initial,
       ),
     ).toBe(live);
+    const priorSession = {};
+    const currentSession = {};
+    expect(
+      resolveServerConfigValue(
+        {
+          config: live,
+          latestEvent: snapshotEvent(live),
+          source: "live",
+          session: priorSession,
+        },
+        initial,
+        currentSession,
+      ),
+    ).toBe(initial);
+    expect(
+      resolveServerConfigValue(
+        {
+          config: live,
+          latestEvent: snapshotEvent(live),
+          source: "live",
+          session: currentSession,
+        },
+        initial,
+        currentSession,
+      ),
+    ).toBe(live);
   });
 
   it("merges fetched workspace snapshots only from servers that omit them", () => {

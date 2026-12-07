@@ -73,12 +73,9 @@ import { scopedIdleCompaction } from "./scopedSettings";
 import { ProjectDefaultsSettings } from "./ProjectDefaultsSettings";
 import { ThreadTitleInstructionsSettings } from "./ThreadTitleInstructionsSettings";
 import { SnoozePresetsRow, sameSnoozePresets } from "./SnoozePresetsSettings";
+import { selectScopedTelemetryState } from "@t3tools/client-runtime/state/shared-settings";
 import { useDesktopUpdateState } from "../../state/desktopUpdate";
-import {
-  firstManagedDenial,
-  managedTelemetryOffMessage,
-  usePrimaryManagedPolicy,
-} from "../../state/managedPolicy";
+import { managedTelemetryOffMessage, usePrimaryManagedPolicy } from "../../state/managedPolicy";
 import {
   getTextGenerationModelOptionsByInstance,
   resolveAppModelSelectionState,
@@ -2358,51 +2355,23 @@ export function MaintenanceSettingsPanel() {
   const messages = useMessages();
   const settings = useScopedSettings();
   const updateSettings = useUpdateScopedSettings();
-  const { scope, environment, connectedEnvironments, targets } = useSettingsScope();
+  const { scope, environment, connectedEnvironments } = useSettingsScope();
   const environmentId = environment?.environmentId ?? null;
   const isEnvironmentScope = scope.environmentIds.length === 1 && environmentId !== null;
   const hasServerTargets = connectedEnvironments.length > 0;
-  const telemetryPolicyOff = firstManagedDenial(
-    connectedEnvironments.map((target) => target.serverConfig?.managedPolicy),
-    (policy) => managedTelemetryOffMessage(policy, messages),
+  const telemetry = selectScopedTelemetryState(
+    connectedEnvironments.map((target) => ({
+      settings: target.serverConfig?.settings ?? settings,
+      serverConfig: target.serverConfig,
+    })),
   );
-  const telemetryEnvVars = [
-    ...new Set(
-      connectedEnvironments.flatMap((target) => {
-        const variable = target.serverConfig?.observability?.telemetryDisabledByEnv;
-        return variable ? [variable] : [];
-      }),
-    ),
-  ];
-  const telemetrySettingAvailable =
-    hasServerTargets &&
-    connectedEnvironments.every(
-      (target) => target.serverConfig?.environment.capabilities.telemetrySetting === true,
-    );
-  const telemetryLockedOff = telemetryPolicyOff !== undefined || telemetryEnvVars.length > 0;
-  const connectedById = new Map(
-    connectedEnvironments.map((candidate) => [candidate.environmentId, candidate]),
-  );
-  const effectiveTelemetryValues = targets.map((candidate) => {
-    const config = connectedById.get(candidate.environmentId)?.serverConfig;
-    const lockedOff =
-      config?.managedPolicy?.limits?.telemetry === false ||
-      Boolean(config?.observability?.telemetryDisabledByEnv);
-    return lockedOff ? false : candidate.settings.telemetryEnabled;
-  });
-  const telemetryMixed =
-    effectiveTelemetryValues.length > 1 &&
-    effectiveTelemetryValues.some((value) => value !== effectiveTelemetryValues[0]);
-  const telemetryChecked =
-    effectiveTelemetryValues.length > 0
-      ? (effectiveTelemetryValues[0] ?? false)
-      : settings.telemetryEnabled;
-  const telemetrySwitchDisabled = telemetryLockedOff || !telemetrySettingAvailable;
+  const telemetryPolicyOff = managedTelemetryOffMessage(telemetry.policyOff, messages);
+  const telemetryChecked = telemetry.value ?? settings.telemetryEnabled;
   const telemetryStatus =
     telemetryPolicyOff ??
-    (telemetryEnvVars.length > 0
-      ? gt`Disabled by ${{ envVar: telemetryEnvVars.join(", ") }} in the server environment.`
-      : hasServerTargets && !telemetrySettingAvailable
+    (telemetry.envVars.length > 0
+      ? gt`Disabled by ${{ envVar: telemetry.envVars.join(", ") }} in the server environment.`
+      : hasServerTargets && !telemetry.settingAvailable
         ? gt`Update older servers to save this setting.`
         : undefined);
 
@@ -2516,13 +2485,14 @@ export function MaintenanceSettingsPanel() {
         <SettingsRow
           serverScoped
           settingKeys={["telemetryEnabled"]}
-          mixed={telemetryMixed}
+          mixed={telemetry.mixed}
+          managed={telemetryPolicyOff}
           {...setting("product-analytics")}
           description={gt`Send anonymous product usage metrics to help improve T3 Code. Never includes prompts, file paths, or credentials.`}
           status={telemetryStatus}
           resetAction={
-            !telemetrySwitchDisabled &&
-            !telemetryMixed &&
+            !telemetry.disabled &&
+            !telemetry.mixed &&
             telemetryChecked !== DEFAULT_UNIFIED_SETTINGS.telemetryEnabled ? (
               <SettingResetButton
                 ariaLabel={gt`Reset product analytics to default`}
@@ -2537,11 +2507,11 @@ export function MaintenanceSettingsPanel() {
           control={
             <ScopedSwitch
               settingKeys={["telemetryEnabled"]}
-              mixed={telemetryMixed}
+              mixed={telemetry.mixed}
               checked={telemetryChecked}
-              disabled={telemetrySwitchDisabled}
+              disabled={telemetry.disabled}
               onCheckedChange={(checked) => {
-                if (telemetrySwitchDisabled) return;
+                if (telemetry.disabled) return;
                 updateSettings({ telemetryEnabled: Boolean(checked) });
               }}
               aria-label={gt`Product analytics`}
