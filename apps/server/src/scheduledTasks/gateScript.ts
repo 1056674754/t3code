@@ -46,7 +46,7 @@ interface GateScriptStateResult {
   readonly stateUpdated: boolean;
 }
 
-export type GateScriptResult =
+type GateScriptResult =
   | ({
       readonly outcome: "skipped";
       readonly exitCode: 0;

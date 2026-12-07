@@ -1696,6 +1696,7 @@ function EnvironmentTasks({
   const canOperate = useAtomValue(
     serverEnvironment.upsertScheduledTask.permissionAtom(environmentId),
   );
+  const canOperateTerminal = useEnvironmentScope(environmentId, AuthTerminalOperateScope);
   const setEnabled = useAtomCommand(serverEnvironment.setScheduledTaskEnabled, {
     label: "scheduled task enabled",
     reportFailure: false,
@@ -1717,6 +1718,13 @@ function EnvironmentTasks({
 
   const act = async (task: ScheduledTask, action: "run" | "toggle" | "delete") => {
     if (!readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)) return;
+    if (
+      task.gateScript != null &&
+      ((action === "toggle" && !task.enabled) || action === "run") &&
+      !readEnvironmentScope(environmentId, AuthTerminalOperateScope)
+    ) {
+      return;
+    }
     const result =
       action === "run"
         ? await runNow({ environmentId, input: { id: task.id } })
@@ -1760,6 +1768,9 @@ function EnvironmentTasks({
         visibleTasks?.map((task, index) => {
           const gateBadge = selectScheduledTaskGateBadge(task);
           const gateLabel = formatScheduledTaskGateStatus(task, m);
+          const canToggle =
+            canOperate && (task.enabled || task.gateScript == null || canOperateTerminal);
+          const canRunNow = canOperate && (task.gateScript == null || canOperateTerminal);
           return (
             <View
               key={task.id}
@@ -1838,11 +1849,11 @@ function EnvironmentTasks({
                   {
                     id: "toggle",
                     title: task.enabled ? gt`Pause` : gt`Resume`,
-                    attributes: { disabled: !canOperate },
+                    attributes: { disabled: !canToggle },
                   },
                   ...(task.schedule.type === "webhook"
                     ? []
-                    : [{ id: "run", title: gt`Run now`, attributes: { disabled: !canOperate } }]),
+                    : [{ id: "run", title: gt`Run now`, attributes: { disabled: !canRunNow } }]),
                   {
                     id: "delete",
                     title: gt`Delete`,

@@ -554,6 +554,14 @@ describe("ClaudeAdapterV2 MCP query overrides", () => {
     assert.notEqual(keyFor("/repos/api"), initialKey);
     assert.notEqual(keyFor("/repos/api"), keyFor("/repos/api-moved"));
     assert.equal(keyFor("/repos/api"), keyFor("/repos/api"));
+    assert.equal(
+      ClaudeAdapterV2.claudeEffectiveQueryPolicyKey(queryPolicy, overrides, undefined, false),
+      initialKey,
+    );
+    assert.notEqual(
+      ClaudeAdapterV2.claudeEffectiveQueryPolicyKey(queryPolicy, overrides, undefined, true),
+      initialKey,
+    );
   });
 
   it("adds the user's servers and skill switches next to t3-code, and reopens when they change", () => {
@@ -9279,6 +9287,139 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           ],
         );
       }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
+
+  it.effect(
+    "reopens a warm delegated subagent with device instructions and SubagentStart hook when a follow-up turn mentions device work",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeWakeHarnessWithOptions({
+          freshQueueOnReopen: true,
+          close: Queue.shutdown,
+        });
+        yield* (yield* McpProviderSessions.McpProviderSessions).set({
+          environmentId: EnvironmentId.make("environment-claude-subagent-device"),
+          threadId: harness.threadId,
+          providerSessionId: "mcp-session-claude-subagent-device",
+          providerInstanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
+          endpoint: "http://127.0.0.1:43123/mcp",
+          authorizationHeader: "Bearer secret-claude-token",
+          browserToolsAvailable: true,
+          capabilities: new Set(["device"]),
+        });
+        const parentThreadId = ThreadId.make("thread-claude-subagent-device-parent");
+        const now = yield* DateTime.now;
+        const subagentTurn = (attemptId: string, providerTurnOrdinal: number, text: string) => {
+          const base = makeClaudeTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now,
+            attemptId: RunAttemptId.make(attemptId),
+            providerTurnOrdinal,
+            title: "Auth cleanup",
+            text,
+            attachments: [],
+          });
+          return {
+            ...base,
+            appThread: {
+              ...base.appThread,
+              lineage: {
+                parentThreadId,
+                relationshipToParent: "subagent" as const,
+                rootThreadId: parentThreadId,
+              },
+            },
+          };
+        };
+
+        // Non-device work opens without device instructions or SubagentStart hook.
+        yield* harness.runtime.startTurn(
+          subagentTurn("attempt-subagent-device-1", 1, "Fix the auth unit test."),
+        );
+        yield* Queue.offer(
+          harness.processQueues[0]!,
+          makeResultFrame({ uuid: "00000000-0000-4000-8000-000000000701", result: "Fixed." }),
+        );
+        assert.equal((yield* Queue.take(harness.terminalReceipts)).status, "completed");
+        assert.lengthOf(harness.processQueues, 1);
+        const turn1Options = harness.getOpenedOptions();
+        assert.notInclude(
+          (turn1Options?.systemPrompt as { readonly append?: string } | undefined)?.append ?? "",
+          T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH,
+        );
+        assert.isUndefined(turn1Options?.hooks?.SubagentStart);
+
+        // Device work reopens via --resume with both device instructions and SubagentStart hook.
+        yield* harness.runtime.startTurn(
+          subagentTurn(
+            "attempt-subagent-device-2",
+            2,
+            "Now check the layout in the iOS simulator.",
+          ),
+        );
+        assert.lengthOf(harness.processQueues, 2);
+        yield* Queue.offer(
+          harness.processQueues[1]!,
+          makeResultFrame({ uuid: "00000000-0000-4000-8000-000000000702", result: "Checked." }),
+        );
+        assert.equal((yield* Queue.take(harness.terminalReceipts)).status, "completed");
+        const turn2Options = harness.getOpenedOptions();
+        assert.equal(turn2Options?.resume, WAKE_NATIVE_SESSION);
+        assert.include(
+          (turn2Options?.systemPrompt as { readonly append?: string } | undefined)?.append ?? "",
+          T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH,
+        );
+        const hookOutputs = yield* Effect.promise(() =>
+          Promise.all(
+            (turn2Options?.hooks?.SubagentStart ?? []).flatMap((matcher) =>
+              matcher.hooks.map((hook) =>
+                hook(
+                  {
+                    hook_event_name: "SubagentStart",
+                    agent_id: "agent-device-child",
+                    agent_type: "general-purpose",
+                    session_id: WAKE_NATIVE_SESSION,
+                    transcript_path: "/transcript.jsonl",
+                    cwd: "/workspace",
+                  },
+                  undefined,
+                  { signal: new AbortController().signal },
+                ),
+              ),
+            ),
+          ),
+        );
+        assert.deepEqual(hookOutputs, [
+          {
+            hookSpecificOutput: {
+              hookEventName: "SubagentStart",
+              additionalContext: T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH,
+            },
+          },
+        ]);
+
+        // Device instructions stay latched and reuse the warm reopened process.
+        yield* harness.runtime.startTurn(
+          subagentTurn("attempt-subagent-device-3", 3, "Summarize the changes."),
+        );
+        assert.lengthOf(harness.processQueues, 2);
+        yield* Queue.offer(
+          harness.processQueues[1]!,
+          makeResultFrame({ uuid: "00000000-0000-4000-8000-000000000703", result: "Done." }),
+        );
+        assert.equal((yield* Queue.take(harness.terminalReceipts)).status, "completed");
+      }).pipe(
+        Effect.scoped,
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,

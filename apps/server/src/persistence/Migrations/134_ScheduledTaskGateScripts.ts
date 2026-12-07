@@ -9,4 +9,6 @@ export default Effect.gen(function* () {
   yield* sql`ALTER TABLE scheduled_tasks ADD COLUMN last_gate_outcome TEXT`;
   yield* sql`ALTER TABLE scheduled_tasks ADD COLUMN last_gate_output_preview TEXT`;
   yield* sql`ALTER TABLE scheduled_tasks ADD COLUMN gate_skipped_count INTEGER NOT NULL DEFAULT 0`;
+  yield* sql`ALTER TABLE scheduled_task_webhook_pending ADD COLUMN dispatch_prompt TEXT`;
+  yield* sql`ALTER TABLE scheduled_task_webhook_pending ADD COLUMN gate_outcome_json TEXT`;
 });

@@ -947,6 +947,7 @@ it.effect("requires terminal operate scope when scheduledTasks.upsert sets a gat
     const operator = yield* RpcTest.makeClient(group).pipe(
       Effect.provide(Layer.merge(handler, RpcAuthorization.layer([AuthOrchestrationOperateScope]))),
     );
+    // Omitting gateScript passes middleware; ScheduledTaskService/ws.ts checks stored gated rows.
     yield* operator[WS_METHODS.scheduledTasksUpsert](baseInput);
     yield* operator[WS_METHODS.scheduledTasksUpsert]({ ...baseInput, gateScript: null });
     expect(handled).toBe(2);

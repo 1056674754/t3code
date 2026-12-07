@@ -5,6 +5,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
+  AuthTerminalOperateScope,
   ProjectId,
   ProviderInstanceId,
   ScheduledTaskError,
@@ -1471,6 +1472,134 @@ it.effect(
 
         const rejected = yield* Fiber.join(running);
         assert.include(rejected.message, "modified while the gate script was running");
+        assert.equal(yield* Ref.get(launched), 0);
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect(
+  "enforces terminal operate authorization on existing gated tasks and fails closed on bound thread lookup errors",
+  () =>
+    Effect.gen(function* () {
+      const launched = yield* Ref.make(0);
+      const failShellLookup = yield* Ref.make(false);
+      const projectId = ProjectId.make("project:gate-auth-scope");
+      const boundThreadId = ThreadId.make("thread:gate-bound");
+      const layer = ScheduledTaskService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            ManagedPolicy.layerTest(),
+            NodeServices.layer,
+            NodeCrypto.layer,
+            Scheduler.layer,
+            Layer.mock(ProjectStore.ProjectStoreV2)({
+              get: () => Effect.succeedSome({ workspaceRoot: process.cwd() } as never),
+            }),
+            Layer.mock(ThreadLaunchService.ThreadLaunchService)({
+              launch: () =>
+                Ref.update(launched, (n) => n + 1).pipe(
+                  Effect.as({ threadId: ThreadId.make("thread:gate-auth-ran") } as never),
+                ),
+              isNonGitProject: () => Effect.succeed(false),
+            }),
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              getThreadShell: (id) =>
+                Ref.get(failShellLookup).pipe(
+                  Effect.flatMap((shouldFail) =>
+                    shouldFail
+                      ? Effect.fail(new Error("projection read failed") as never)
+                      : Effect.succeed(id === boundThreadId ? threadShell(projectId) : null),
+                  ),
+                ),
+            }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+              namedProjectsRoot: "/projects",
+              isScratchProject: () => Effect.succeed(false),
+            }),
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const baseInput: ScheduledTaskUpsertInput = {
+          id: ScheduledTaskId.make("task:gate-auth-scope"),
+          title: "Watch CI",
+          prompt: "Investigate failures.",
+          enabled: true,
+          schedule: { type: "interval", everyMs: 60_000 },
+          projectId,
+          workspaceStrategy: { type: "root" },
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+        };
+        const { task } = yield* service.upsert({ ...baseInput, gateScript: "echo alert" });
+
+        // Callers without terminal:operate cannot preserve an existing gateScript by omitting it,
+        // nor run or re-enable an existing gated task.
+        const omitDenied = yield* service
+          .upsert({ ...baseInput, prompt: "Retargeted" }, { canOperateTerminal: false })
+          .pipe(Effect.flip);
+        assert.equal(omitDenied._tag, "EnvironmentAuthorizationError");
+        assert.equal(
+          omitDenied._tag === "EnvironmentAuthorizationError"
+            ? omitDenied.requiredPermission
+            : undefined,
+          AuthTerminalOperateScope,
+        );
+        const runDenied = yield* service
+          .runNow({ id: task.id }, { canOperateTerminal: false })
+          .pipe(Effect.flip);
+        assert.equal(runDenied._tag, "EnvironmentAuthorizationError");
+        assert.equal(
+          runDenied._tag === "EnvironmentAuthorizationError"
+            ? runDenied.requiredPermission
+            : undefined,
+          AuthTerminalOperateScope,
+        );
+
+        // Pausing stays allowed, while re-enabling a gated task requires terminal:operate.
+        const paused = yield* service.setEnabled(
+          { id: task.id, enabled: false },
+          { canOperateTerminal: false },
+        );
+        assert.isFalse(paused.task.enabled);
+        const enableDenied = yield* service
+          .setEnabled({ id: task.id, enabled: true }, { canOperateTerminal: false })
+          .pipe(Effect.flip);
+        assert.equal(enableDenied._tag, "EnvironmentAuthorizationError");
+        assert.equal(
+          enableDenied._tag === "EnvironmentAuthorizationError"
+            ? enableDenied.requiredPermission
+            : undefined,
+          AuthTerminalOperateScope,
+        );
+        assert.equal(yield* Ref.get(launched), 0);
+
+        // Explicitly clearing gateScript with null stays allowed, after which re-enabling succeeds.
+        const { task: cleared } = yield* service.upsert(
+          { ...baseInput, enabled: false, gateScript: null },
+          { canOperateTerminal: false },
+        );
+        assert.isNull(cleared.gateScript);
+        const resumed = yield* service.setEnabled(
+          { id: task.id, enabled: true },
+          { canOperateTerminal: false },
+        );
+        assert.isTrue(resumed.task.enabled);
+
+        // Bound gated tasks fail closed when getThreadShell errors.
+        const { task: bound } = yield* service.upsert({
+          ...baseInput,
+          id: ScheduledTaskId.make("task:gate-bound-error"),
+          threadId: boundThreadId,
+          threadMode: "continue",
+          gateScript: "echo alert",
+        });
+        yield* Ref.set(failShellLookup, true);
+        const boundRunDenied = yield* service.runNow({ id: bound.id }).pipe(Effect.flip);
+        assert.include(boundRunDenied.message, "Could not verify bound thread permissions");
         assert.equal(yield* Ref.get(launched), 0);
       }).pipe(Effect.provide(layer));
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),

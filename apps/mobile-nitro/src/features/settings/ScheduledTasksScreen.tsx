@@ -186,6 +186,7 @@ function EnvironmentTasks(props: { readonly target: SettingsTarget; readonly now
   const environmentId = props.target.environmentId;
   const result = useAtomValue(tasksAtom(environmentId));
   const canOperate = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
+  const canOperateTerminal = useEnvironmentScope(environmentId, AuthTerminalOperateScope);
   const data = AsyncResult.getOrElse(result, () => null);
   const tasks = data?.tasks ?? [];
   const status =
@@ -200,6 +201,14 @@ function EnvironmentTasks(props: { readonly target: SettingsTarget; readonly now
           : null;
 
   const act = async (task: ScheduledTask, action: "run" | "toggle" | "delete") => {
+    if (!readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)) return;
+    if (
+      task.gateScript != null &&
+      ((action === "toggle" && !task.enabled) || action === "run") &&
+      !readEnvironmentScope(environmentId, AuthTerminalOperateScope)
+    ) {
+      return;
+    }
     const input = { id: task.id };
     const outcome =
       action === "run"
@@ -239,6 +248,9 @@ function EnvironmentTasks(props: { readonly target: SettingsTarget; readonly now
       )}
       {tasks.map((task) => {
         const gateBadge = selectScheduledTaskGateBadge(task);
+        const canToggle =
+          canOperate && (task.enabled || task.gateScript == null || canOperateTerminal);
+        const canRunNow = canOperate && (task.gateScript == null || canOperateTerminal);
         return (
           <View
             key={task.id}
@@ -309,11 +321,11 @@ function EnvironmentTasks(props: { readonly target: SettingsTarget; readonly now
                 {
                   id: "toggle",
                   title: task.enabled ? m(msg("Pause")) : m(msg("Resume")),
-                  disabled: !canOperate,
+                  disabled: !canToggle,
                 },
                 ...(task.schedule.type === "webhook"
                   ? []
-                  : [{ id: "run", title: m(msg("Run now")), disabled: !canOperate }]),
+                  : [{ id: "run", title: m(msg("Run now")), disabled: !canRunNow }]),
                 {
                   id: "delete",
                   title: m(msg("Delete")),

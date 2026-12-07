@@ -1,5 +1,7 @@
 import {
+  AuthTerminalOperateScope,
   CommandId,
+  EnvironmentAuthorizationError,
   MessageId,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   type ProjectId,
@@ -53,6 +55,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { rpcAuthorizationError } from "../auth/RpcAuthorization.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
@@ -72,7 +75,7 @@ import {
   isSameSchedule,
   nextScheduledRunAt,
 } from "./Schedule.ts";
-import { formatPromptWithGateOutput, type GateScriptResult, runGateScript } from "./gateScript.ts";
+import { formatPromptWithGateOutput, runGateScript } from "./gateScript.ts";
 import {
   redactHeaders,
   redactQuery,
@@ -101,6 +104,7 @@ export const scheduledTaskIdForCommand = (commandId: CommandId) =>
 const directRunFireKey = (taskId: ScheduledTaskId, startedAt: DateTime.DateTime, trigger: string) =>
   `${taskId}:${DateTime.toEpochMillis(startedAt)}:${trigger}`;
 const isScheduledTaskError = Schema.is(ScheduledTaskError);
+const isEnvironmentAuthorizationError = Schema.is(EnvironmentAuthorizationError);
 const isOrchestratorDispatchError = Schema.is(OrchestratorDispatchError);
 const isThreadLaunchError = Schema.is(ThreadLaunchService.ThreadLaunchError);
 const PROMPT_TOO_LONG = "The filled-in prompt is too long.";
@@ -247,6 +251,17 @@ const decodeModelSelectionJson = Schema.decodeUnknownEffect(
 );
 const HeadersJson = Schema.fromJsonString(Schema.Record(Schema.String, Schema.String));
 const MissingFieldsJson = Schema.fromJsonString(Schema.Array(Schema.String));
+const RecordedGateOutcomeSchema = Schema.Struct({
+  script: Schema.String,
+  outcome: Schema.Literals(["triggered", "failed"]),
+  outputPreview: Schema.NullOr(Schema.String),
+  stateUpdated: Schema.Boolean,
+  nextStateJson: Schema.NullOr(Schema.String),
+});
+type RecordedGateOutcome = typeof RecordedGateOutcomeSchema.Type;
+const RecordedGateOutcomeJson = Schema.fromJsonString(RecordedGateOutcomeSchema);
+const encodeRecordedGateOutcome = Schema.encodeSync(RecordedGateOutcomeJson);
+const decodeRecordedGateOutcome = Schema.decodeUnknownEffect(RecordedGateOutcomeJson);
 const decodeHeadersJson = Schema.decodeUnknownOption(HeadersJson);
 const decodeMissingFieldsJson = Schema.decodeUnknownOption(MissingFieldsJson);
 const encodeHeadersJson = Schema.encodeSync(HeadersJson);
@@ -322,10 +337,18 @@ export class ScheduledTaskService extends Context.Service<
     readonly subscribeList: () => Stream.Stream<ScheduledTaskListResult, ScheduledTaskError>;
     readonly upsert: (
       input: ScheduledTaskUpsertInput,
-    ) => Effect.Effect<ScheduledTaskMutationResult, ScheduledTaskError>;
+      options?: { readonly canOperateTerminal?: boolean },
+    ) => Effect.Effect<
+      ScheduledTaskMutationResult,
+      ScheduledTaskError | EnvironmentAuthorizationError
+    >;
     readonly setEnabled: (
       input: ScheduledTaskSetEnabledInput,
-    ) => Effect.Effect<ScheduledTaskMutationResult, ScheduledTaskError>;
+      options?: { readonly canOperateTerminal?: boolean },
+    ) => Effect.Effect<
+      ScheduledTaskMutationResult,
+      ScheduledTaskError | EnvironmentAuthorizationError
+    >;
     readonly delete: (
       input: ScheduledTaskDeleteInput,
     ) => Effect.Effect<ScheduledTaskDeleteResult, ScheduledTaskError>;
@@ -339,9 +362,10 @@ export class ScheduledTaskService extends Context.Service<
     /** The dispatched thread, or null if dispatch failed; leaves the task's binding unchanged. */
     readonly runNow: (
       input: ScheduledTaskRunNowInput,
+      options?: { readonly canOperateTerminal?: boolean },
     ) => Effect.Effect<
       ScheduledTaskRunNowResult & { readonly threadId: ThreadId | null },
-      ScheduledTaskError
+      ScheduledTaskError | EnvironmentAuthorizationError
     >;
     readonly rotateWebhookToken: (
       input: ScheduledTaskRotateWebhookTokenInput,
@@ -618,7 +642,9 @@ export const layer = Layer.effect(
                 ? "Gate scripts run shell commands on the server and require full-access/default permissions."
                 : undefined,
             ),
-            Effect.orElseSucceed(() => undefined),
+            Effect.orElseSucceed(
+              () => "Could not verify bound thread permissions for gate script.",
+            ),
           );
     const withPolicy = (task: ScheduledTask): ScheduledTask => {
       if (webhookPolicyBlock !== undefined && task.schedule.type === "webhook") {
@@ -999,10 +1025,7 @@ export const layer = Layer.effect(
         readonly threadId: ThreadId;
         readonly messageId: MessageId;
       } | null;
-      readonly gate: {
-        readonly script: string;
-        readonly result: GateScriptResult;
-      } | null;
+      readonly gate: RecordedGateOutcome | null;
     }) =>
       sql`
         UPDATE scheduled_tasks
@@ -1017,18 +1040,18 @@ export const layer = Layer.effect(
               input.gate === null
                 ? sql``
                 : sql`, last_gate_outcome = CASE
-                    WHEN gate_script IS ${input.gate.script} THEN ${input.gate.result.outcome}
+                    WHEN gate_script IS ${input.gate.script} THEN ${input.gate.outcome}
                     ELSE last_gate_outcome
                   END,
                     last_gate_output_preview = CASE
-                    WHEN gate_script IS ${input.gate.script} THEN ${input.gate.result.outputPreview}
+                    WHEN gate_script IS ${input.gate.script} THEN ${input.gate.outputPreview}
                     ELSE last_gate_output_preview
                   END`
             }
             ${
-              input.gate !== null && input.status === "succeeded" && input.gate.result.stateUpdated
+              input.gate !== null && input.status === "succeeded" && input.gate.stateUpdated
                 ? sql`, gate_state_json = CASE
-                    WHEN gate_script IS ${input.gate.script} THEN ${input.gate.result.nextStateJson}
+                    WHEN gate_script IS ${input.gate.script} THEN ${input.gate.nextStateJson}
                     ELSE gate_state_json
                   END`
                 : sql``
@@ -1269,8 +1292,10 @@ export const layer = Layer.effect(
         readonly prompt: string;
         readonly dispatched: Ref.Ref<boolean>;
         readonly skipGate?: boolean | undefined;
+        readonly recoveredGateOutcome?: RecordedGateOutcome | null | undefined;
       },
       slot?: DateTime.DateTime,
+      canOperateTerminal = true,
     ) {
       // Read before reserving: nothing between the reservation and its release may fail.
       const startedAt = yield* localNow;
@@ -1288,6 +1313,9 @@ export const layer = Layer.effect(
             return yield* taskError("Schedule task not found.", { taskId: task.id });
           }
           return { task, threadId: null, dispatchFailed: false, gateSkipped: false };
+        }
+        if (!canOperateTerminal && active.gateScript != null) {
+          return yield* rpcAuthorizationError(AuthTerminalOperateScope);
         }
         if (
           webhook !== undefined &&
@@ -1479,8 +1507,7 @@ export const layer = Layer.effect(
         const basePrompt = webhook?.prompt ?? active.prompt;
         let prompt = basePrompt;
         const gateScript = active.gateScript ?? null;
-        let gateOutcome: { readonly script: string; readonly result: GateScriptResult } | null =
-          null;
+        let gateOutcome: RecordedGateOutcome | null = webhook?.recoveredGateOutcome ?? null;
         let gateGuard:
           | {
               readonly createdAt: string;
@@ -1662,7 +1689,13 @@ export const layer = Layer.effect(
 
           // Commit triggered gate state only with successful dispatch bookkeeping so a crash
           // or dispatch failure before completion does not advance state and lose the event.
-          gateOutcome = { script: gateScript, result: gateResult };
+          gateOutcome = {
+            script: gateScript,
+            outcome: gateResult.outcome,
+            outputPreview: gateResult.outputPreview,
+            stateUpdated: gateResult.stateUpdated,
+            nextStateJson: gateResult.nextStateJson,
+          };
           gateGuard = {
             createdAt: active.createdAt,
             updatedAt: active.updatedAt,
@@ -1678,8 +1711,24 @@ export const layer = Layer.effect(
                 .withTransaction(
                   Effect.gen(function* () {
                     yield* markRunning(active.id, startedAtIso, webhook.deliveryId, gateGuard);
-                    // Recovery must distinguish this delivery from other windows waiting on the same task.
-                    yield* sql`UPDATE scheduled_task_webhook_pending SET state = 'running' WHERE delivery_id = ${webhook.deliveryId}`;
+                    // Recovery must distinguish this delivery from other windows waiting on the
+                    // same task and replay the persisted gate prompt and outcome after a crash.
+                    yield* sql`
+                      UPDATE scheduled_task_webhook_pending
+                      SET state = 'running',
+                          dispatch_prompt = ${prompt},
+                          gate_outcome_json = ${
+                            gateOutcome === null ? null : encodeRecordedGateOutcome(gateOutcome)
+                          }
+                      WHERE delivery_id = ${webhook.deliveryId}
+                    `;
+                    if (gateOutcome !== null) {
+                      yield* sql`
+                        UPDATE scheduled_task_webhook_deliveries
+                        SET rendered_prompt = ${loggedWebhookPrompt(prompt)}
+                        WHERE delivery_id = ${webhook.deliveryId}
+                      `;
+                    }
                   }),
                 )
                 .pipe(
@@ -1805,11 +1854,11 @@ export const layer = Layer.effect(
             lastRunStatus,
             lastRunError,
             runCount: scheduleSource.runCount + 1,
-            ...(gateOutcome === null
+            ...(gateOutcome === null || (scheduleSource.gateScript ?? null) !== gateOutcome.script
               ? {}
               : {
-                  lastGateOutcome: gateOutcome.result.outcome,
-                  lastGateOutputPreview: gateOutcome.result.outputPreview,
+                  lastGateOutcome: gateOutcome.outcome,
+                  lastGateOutputPreview: gateOutcome.outputPreview,
                 }),
           };
           if (current === null) return { recorded: completed, written: false };
@@ -2204,7 +2253,11 @@ export const layer = Layer.effect(
 
     const upsert: ScheduledTaskService["Service"]["upsert"] = Effect.fn(
       "ScheduledTaskService.upsert",
-    )(function* (input) {
+    )(function* (
+      input: ScheduledTaskUpsertInput,
+      options?: { readonly canOperateTerminal?: boolean },
+    ) {
+      const canOperateTerminal = options?.canOperateTerminal ?? true;
       // A webhook task the policy blocks can still be edited while it is off.
       if (input.enabled && input.schedule.type === "webhook" && webhookPolicyBlock !== undefined) {
         return yield* taskError(
@@ -2232,6 +2285,11 @@ export const layer = Layer.effect(
       // keep their run history, and so real load failures propagate instead
       // of silently resetting an existing row.
       const existingTask = yield* findTask(id);
+      const effectiveGateScript =
+        input.gateScript === undefined ? (existingTask?.gateScript ?? null) : input.gateScript;
+      if (!canOperateTerminal && effectiveGateScript !== null) {
+        return yield* rpcAuthorizationError(AuthTerminalOperateScope);
+      }
       const threadMode = resolveThreadMode(input, existingTask);
       const keptThreadId =
         input.threadId ?? (input.unbindThread === true ? null : (existingTask?.threadId ?? null));
@@ -2254,8 +2312,6 @@ export const layer = Layer.effect(
           ? managedRuntimeModeDenial(managedPolicy.summary, input.runtimeMode)
           : undefined;
       if (modeDenial !== undefined) return yield* taskError(modeDenial, { taskId: id });
-      const effectiveGateScript =
-        input.gateScript === undefined ? (existingTask?.gateScript ?? null) : input.gateScript;
       const gateDenial =
         gateScriptDenial({
           gateScript: effectiveGateScript,
@@ -2380,21 +2436,51 @@ export const layer = Layer.effect(
           effectiveGateScript === null ? null : (existingTask?.lastGateOutputPreview ?? null),
         gateSkippedCount: effectiveGateScript === null ? 0 : (existingTask?.gateSkippedCount ?? 0),
       };
-      yield* saveTask(
+      const writeTask = saveTask(
         task,
         input.requireExisting === true,
         scheduleUnchanged ? existingTask.schedule : null,
         threadId === null && input.unbindThread === true ? (existingTask?.threadId ?? null) : null,
         webhook,
       );
+      if (!canOperateTerminal && input.gateScript === undefined) {
+        yield* sql
+          .withTransaction(
+            Effect.gen(function* () {
+              const [current] = yield* sql<{ readonly gate_script: string | null }>`
+                SELECT gate_script FROM scheduled_tasks WHERE task_id = ${id}
+              `;
+              if (current !== undefined && current.gate_script !== null) {
+                return yield* rpcAuthorizationError(AuthTerminalOperateScope);
+              }
+              yield* writeTask;
+            }),
+          )
+          .pipe(
+            Effect.mapError((cause) =>
+              isScheduledTaskError(cause) || isEnvironmentAuthorizationError(cause)
+                ? cause
+                : taskError("Could not save schedule task.", { taskId: id, cause }),
+            ),
+          );
+      } else {
+        yield* writeTask;
+      }
       yield* notifyChanged;
       return { task: (yield* findTask(id)) ?? task };
     });
 
     const setEnabled: ScheduledTaskService["Service"]["setEnabled"] = Effect.fn(
       "ScheduledTaskService.setEnabled",
-    )(function* (input) {
+    )(function* (
+      input: ScheduledTaskSetEnabledInput,
+      options?: { readonly canOperateTerminal?: boolean },
+    ) {
       const existing = yield* loadTask(input.id);
+      const canOperateTerminal = options?.canOperateTerminal ?? true;
+      if (!canOperateTerminal && input.enabled && existing.gateScript != null) {
+        return yield* rpcAuthorizationError(AuthTerminalOperateScope);
+      }
       if (existing.enabled === input.enabled) return { task: existing };
       if (
         input.enabled &&
@@ -2428,18 +2514,49 @@ export const layer = Layer.effect(
       const next = nextRunAt({ enabled: input.enabled, schedule: existing.schedule }, now);
       // RETURNING so a task deleted between the load and this UPDATE is a
       // visible not-found error, not a false success.
-      const updated = yield* sql<{ task_id: string }>`
-          UPDATE scheduled_tasks
-          SET enabled = ${input.enabled ? 1 : 0},
-              next_run_at = ${next},
-              updated_at = ${iso(now)}
-          WHERE task_id = ${input.id}
-          RETURNING task_id
-        `.pipe(
-        Effect.mapError((cause) =>
-          taskError("Could not update schedule task.", { taskId: input.id, cause }),
-        ),
-      );
+      const updated = yield* !canOperateTerminal && input.enabled
+        ? sql
+            .withTransaction(
+              Effect.gen(function* () {
+                const [current] = yield* sql<{ readonly gate_script: string | null }>`
+                    SELECT gate_script FROM scheduled_tasks WHERE task_id = ${input.id}
+                  `;
+                if (current === undefined) {
+                  return yield* taskError("Schedule task not found.", { taskId: input.id });
+                }
+                if (current.gate_script !== null) {
+                  return yield* rpcAuthorizationError(AuthTerminalOperateScope);
+                }
+                return yield* sql<{ task_id: string }>`
+                    UPDATE scheduled_tasks
+                    SET enabled = 1,
+                        next_run_at = ${next},
+                        updated_at = ${iso(now)}
+                    WHERE task_id = ${input.id}
+                      AND gate_script IS NULL
+                    RETURNING task_id
+                  `;
+              }),
+            )
+            .pipe(
+              Effect.mapError((cause) =>
+                isScheduledTaskError(cause) || isEnvironmentAuthorizationError(cause)
+                  ? cause
+                  : taskError("Could not update schedule task.", { taskId: input.id, cause }),
+              ),
+            )
+        : sql<{ task_id: string }>`
+              UPDATE scheduled_tasks
+              SET enabled = ${input.enabled ? 1 : 0},
+                  next_run_at = ${next},
+                  updated_at = ${iso(now)}
+              WHERE task_id = ${input.id}
+              RETURNING task_id
+            `.pipe(
+            Effect.mapError((cause) =>
+              taskError("Could not update schedule task.", { taskId: input.id, cause }),
+            ),
+          );
       if (updated.length === 0) {
         return yield* taskError("Schedule task not found.", { taskId: input.id });
       }
@@ -2534,8 +2651,15 @@ export const layer = Layer.effect(
 
     const runNow: ScheduledTaskService["Service"]["runNow"] = Effect.fn(
       "ScheduledTaskService.runNow",
-    )(function* (input: ScheduledTaskRunNowInput) {
+    )(function* (
+      input: ScheduledTaskRunNowInput,
+      options?: { readonly canOperateTerminal?: boolean },
+    ) {
       const task = yield* loadTask(input.id);
+      const canOperateTerminal = options?.canOperateTerminal ?? true;
+      if (!canOperateTerminal && task.gateScript != null) {
+        return yield* rpcAuthorizationError(AuthTerminalOperateScope);
+      }
       if (task.schedule.type === "webhook") {
         return yield* taskError("Webhook tasks run when their URL receives a request.", {
           taskId: input.id,
@@ -2547,9 +2671,9 @@ export const layer = Layer.effect(
       if (gateDenial !== undefined) {
         return yield* taskError(gateDenial, { taskId: input.id });
       }
-      return yield* runTask(task, "manual").pipe(
+      return yield* runTask(task, "manual", undefined, undefined, canOperateTerminal).pipe(
         Effect.mapError((cause) =>
-          isScheduledTaskError(cause)
+          isScheduledTaskError(cause) || isEnvironmentAuthorizationError(cause)
             ? cause
             : taskError("Could not run schedule task.", { taskId: input.id, cause }),
         ),
@@ -2867,7 +2991,10 @@ export const layer = Layer.effect(
       task: ScheduledTask,
       deliveryId: string,
       prompt: string,
-      options?: { readonly skipGate?: boolean | undefined },
+      options?: {
+        readonly skipGate?: boolean | undefined;
+        readonly recoveredGateOutcome?: RecordedGateOutcome | null | undefined;
+      },
     ) {
       const runOutcome = (outcome: "started" | "skipped" | "failed") =>
         Effect.all([
@@ -2880,6 +3007,9 @@ export const layer = Layer.effect(
         prompt,
         dispatched,
         ...(options?.skipGate ? { skipGate: true } : {}),
+        ...(options?.recoveredGateOutcome !== undefined
+          ? { recoveredGateOutcome: options.recoveredGateOutcome }
+          : {}),
       }).pipe(
         Effect.flatMap(({ dispatchFailed, gateSkipped }) =>
           gateSkipped
@@ -3397,8 +3527,11 @@ export const layer = Layer.effect(
                 task_json: string;
                 request_json: string;
                 state: string;
+                dispatch_prompt: string | null;
+                gate_outcome_json: string | null;
               }>`
-              SELECT delivery_id, task_json, request_json, state FROM scheduled_task_webhook_pending
+              SELECT delivery_id, task_json, request_json, state, dispatch_prompt, gate_outcome_json
+              FROM scheduled_task_webhook_pending
               WHERE task_id = ${taskId} AND state IN ('dispatching', 'running', 'completed', 'failed') ORDER BY due_at, rowid LIMIT 1
             `.pipe(NodeSqliteClient.readOnly);
               if (entry === undefined) return;
@@ -3412,7 +3545,7 @@ export const layer = Layer.effect(
                 continue;
               }
               const prepared = yield* Effect.gen(function* () {
-                // A running row was already sent, so recovery keeps the prompt it was sent with.
+                // A running row was already sent (or passed its gate), so recovery keeps the prompt and gate outcome it persisted.
                 const current = entry.state === "dispatching" ? yield* findTask(taskId) : null;
                 const snapshot = yield* decodePendingTask(entry.task_json);
                 // The snapshot keeps the identity runTask checks; the prompt is the one saved now.
@@ -3422,10 +3555,21 @@ export const layer = Layer.effect(
                     : snapshot;
                 const request = yield* decodePendingRequest(entry.request_json);
                 const frameId = Buffer.from(yield* random.randomBytes(6)).toString("hex");
+                const rendered = renderWebhookPrompt(task.prompt, request, frameId);
+                const recoveredGateOutcome =
+                  entry.state === "running" && entry.gate_outcome_json !== null
+                    ? yield* decodeRecordedGateOutcome(entry.gate_outcome_json)
+                    : null;
+                const dispatchPrompt =
+                  entry.state === "running" && entry.dispatch_prompt !== null
+                    ? entry.dispatch_prompt
+                    : rendered.prompt;
                 return {
                   task,
                   taskJson: task === snapshot ? null : yield* encodePendingTask(task),
-                  rendered: renderWebhookPrompt(task.prompt, request, frameId),
+                  rendered,
+                  dispatchPrompt,
+                  recoveredGateOutcome,
                 };
               }).pipe(Effect.exit);
               if (Exit.isFailure(prepared)) {
@@ -3439,17 +3583,19 @@ export const layer = Layer.effect(
                 yield* remove;
                 continue;
               }
-              const { task, taskJson, rendered } = prepared.value;
-              if (rendered.prompt.trim().length > PROVIDER_SEND_TURN_MAX_INPUT_CHARS) {
+              const { task, taskJson, rendered, dispatchPrompt, recoveredGateOutcome } =
+                prepared.value;
+              if (dispatchPrompt.trim().length > PROVIDER_SEND_TURN_MAX_INPUT_CHARS) {
                 yield* markDeliveryFailed(entry.delivery_id, PROMPT_TOO_LONG);
                 yield* releaseFailedDelivery(entry.delivery_id);
               } else {
                 if (taskJson !== null)
                   yield* sql`UPDATE scheduled_task_webhook_pending SET task_json = ${taskJson} WHERE delivery_id = ${entry.delivery_id}`;
-                yield* sql`UPDATE scheduled_task_webhook_deliveries SET outcome = 'accepted', error = NULL, rendered_prompt = ${loggedWebhookPrompt(rendered.prompt)}, missing_fields_json = ${encodeMissingFieldsJson(rendered.missing)} WHERE delivery_id = ${entry.delivery_id}`;
+                yield* sql`UPDATE scheduled_task_webhook_deliveries SET outcome = 'accepted', error = NULL, rendered_prompt = ${loggedWebhookPrompt(dispatchPrompt)}, missing_fields_json = ${encodeMissingFieldsJson(rendered.missing)} WHERE delivery_id = ${entry.delivery_id}`;
                 if (
-                  !(yield* runWebhookDelivery(task, entry.delivery_id, rendered.prompt, {
+                  !(yield* runWebhookDelivery(task, entry.delivery_id, dispatchPrompt, {
                     skipGate: entry.state === "running",
+                    ...(recoveredGateOutcome === null ? {} : { recoveredGateOutcome }),
                   }))
                 )
                   return;

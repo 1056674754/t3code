@@ -2648,7 +2648,7 @@ const make = Effect.gen(function* () {
       Effect.provideService(GitVcsDriver.GitVcsDriver, gitDriver),
       Effect.provideService(FileSystem.FileSystem, fileSystem.value),
     );
-    return { type: "existing_worktree" as const, worktreePath: registered };
+    return { ...strategy, worktreePath: registered };
   });
 
   const checkExplicitScheduledTaskModelSelection = Effect.fn(
