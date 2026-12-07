@@ -1,15 +1,21 @@
-import { isLocalLoopbackHost, isPrivateNetworkHost, isTailnetHost } from "./hostClassification.ts";
 import { isLoopbackHost } from "./preview.ts";
 
 export interface ProviderAuthReturnUrlOptions {
   readonly trustedOrigins?: Iterable<string> | undefined;
 }
 
-function isTrustedHttpsOrigin(url: URL, trustedOrigins: Iterable<string> | undefined): boolean {
-  if (url.protocol !== "https:" || !trustedOrigins) return false;
+function isTrustedOrigin(url: URL, trustedOrigins: Iterable<string> | undefined): boolean {
+  if (!trustedOrigins) return false;
   for (const candidate of trustedOrigins) {
     try {
-      if (new URL(candidate).origin === url.origin) return true;
+      const parsed = new URL(candidate);
+      if (
+        (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+        parsed.origin !== "null" &&
+        parsed.origin === url.origin
+      ) {
+        return true;
+      }
     } catch {
       continue;
     }
@@ -25,16 +31,11 @@ export function providerAuthReturnUrl(
   try {
     const url = new URL(value);
     const desktop = ["t3code:", "t3code-dev:"].includes(url.protocol) && url.host === "app";
-    const trustedNetworkHost =
-      isLoopbackHost(url.hostname) ||
-      isLocalLoopbackHost(url.hostname) ||
-      isTailnetHost(url.hostname) ||
-      isPrivateNetworkHost(url.hostname);
     const web =
       ["http:", "https:"].includes(url.protocol) &&
-      (trustedNetworkHost ||
+      (isLoopbackHost(url.hostname) ||
         url.origin === "https://app.t3.codes" ||
-        isTrustedHttpsOrigin(url, options?.trustedOrigins));
+        isTrustedOrigin(url, options?.trustedOrigins));
     if (
       url.username ||
       url.password ||

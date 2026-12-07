@@ -7,7 +7,10 @@ import {
   type ProviderInstanceId,
 } from "@t3tools/contracts";
 import * as ProviderAuthFlow from "@t3tools/provider-core/server/providerAuthFlow";
-import { oauthCallbackUrl } from "@t3tools/shared/oauthCallback";
+import {
+  oauthCallbackUrl,
+  parseLoopbackOAuthAuthorizationUrl,
+} from "@t3tools/shared/oauthCallback";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Queue from "effect/Queue";
@@ -58,28 +61,8 @@ function loopbackRedirectTarget(authUrl: string): {
   readonly state: string;
 } | null {
   try {
-    const parsed = new URL(authUrl);
-    const redirectValues = parsed.searchParams.getAll("redirect_uri");
-    const stateValues = parsed.searchParams.getAll("state");
-    if (redirectValues.length !== 1 || stateValues.length !== 1) return null;
-    const redirectUri = redirectValues[0]!;
-    const state = stateValues[0]!;
-    if (!state || state.length > 512 || /\s/.test(state)) return null;
-    const redirect = new URL(redirectUri);
-    const port = Number(redirect.port);
-    if (
-      redirect.protocol !== "http:" ||
-      (redirect.hostname !== "127.0.0.1" && redirect.hostname !== "localhost") ||
-      !Number.isInteger(port) ||
-      port < 1 ||
-      port > 65_535 ||
-      redirect.username ||
-      redirect.password ||
-      redirect.hash
-    ) {
-      return null;
-    }
-    return { redirectUri, state };
+    const parsed = parseLoopbackOAuthAuthorizationUrl(authUrl);
+    return { redirectUri: parsed.redirectUri, state: parsed.state };
   } catch {
     return null;
   }
@@ -326,7 +309,6 @@ export const makeCodexCliAuth = Effect.fn("makeCodexCliAuth")(function* (options
     if (!url) return yield* failure("start", "Codex returned an invalid sign-in link.");
     if (started.type === "chatgpt") {
       const loopback = loopbackRedirectTarget(url);
-      let callbackForwarded = false;
       yield* context.setInteraction(
         {
           type: "browser",
@@ -340,12 +322,6 @@ export const makeCodexCliAuth = Effect.fn("makeCodexCliAuth")(function* (options
           ? undefined
           : (callbackUrl) =>
               Effect.gen(function* () {
-                if (callbackForwarded) {
-                  return yield* failure(
-                    "complete",
-                    "The sign-in response was already sent. Wait for Codex to finish.",
-                  );
-                }
                 const validated = yield* Effect.try({
                   try: () => oauthCallbackUrl(callbackUrl, loopback.redirectUri, loopback.state),
                   catch: () =>
@@ -354,8 +330,8 @@ export const makeCodexCliAuth = Effect.fn("makeCodexCliAuth")(function* (options
                       "This redirect URL does not belong to the active Codex sign-in.",
                     ),
                 });
-                callbackForwarded = true;
                 yield* forwardLoopbackCallback(options.instanceId, validated);
+                yield* context.verifying;
               }),
       );
     } else {

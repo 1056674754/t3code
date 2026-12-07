@@ -66,6 +66,7 @@ const decodeRequest = Schema.decodeEffect(
 const blockedCredentialKeys = new Set([
   "GEMINI_API_KEY",
   "GOOGLE_API_KEY",
+  "GOOGLE_APPLICATION_CREDENTIALS",
   "GOOGLE_GENAI_USE_VERTEXAI",
 ]);
 

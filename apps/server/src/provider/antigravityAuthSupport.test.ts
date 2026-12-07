@@ -21,6 +21,7 @@ import {
   makeAntigravityStderrHandler,
   makeAntigravityStdoutTransform,
   antigravityLoginResponse,
+  antigravityNeedsSshForFileStorage,
   parseAntigravityAuthorizationUrl,
   prepareAntigravityProfile,
 } from "./antigravityAuthSupport.ts";
@@ -163,6 +164,42 @@ describe("Antigravity process environment", () => {
         googleApplicationCredentials: "/instance/service-account.json",
       }).GOOGLE_APPLICATION_CREDENTIALS,
     ).toBe("/instance/service-account.json");
+    for (const isolated of [
+      {
+        authMethod: "oauth-personal" as const,
+        apiKey: "",
+        gcpProject: "",
+        gcpLocation: "",
+        googleApplicationCredentials: "/instance/service-account.json",
+      },
+      {
+        authMethod: "gemini-api-key" as const,
+        apiKey: "gemini-secret",
+        gcpProject: "",
+        gcpLocation: "",
+        googleApplicationCredentials: "/instance/service-account.json",
+      },
+      {
+        authMethod: "oauth-business" as const,
+        apiKey: "",
+        gcpProject: "proj",
+        gcpLocation: "us-central1",
+        googleApplicationCredentials: "/instance/service-account.json",
+      },
+      {
+        authMethod: "agent-platform" as const,
+        apiKey: "vertex-secret",
+        gcpProject: "proj",
+        gcpLocation: "us-central1",
+        googleApplicationCredentials: "/instance/service-account.json",
+      },
+    ]) {
+      expect(spawnFor(isolated).GOOGLE_APPLICATION_CREDENTIALS).toBeUndefined();
+    }
+    expect(antigravityNeedsSshForFileStorage("1.5.15")).toBe(true);
+    expect(antigravityNeedsSshForFileStorage("1.5.16")).toBe(false);
+    expect(antigravityNeedsSshForFileStorage("1.5.22")).toBe(false);
+    expect(antigravityNeedsSshForFileStorage(null)).toBe(true);
   });
 });
 

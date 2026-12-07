@@ -1113,6 +1113,11 @@ it.layer(driverLayer, { excludeTestServices: true })("AcpRegistryDriver", (it) =
         yield* instance.auth!.logout(Effect.void);
         expect((yield* instance.snapshot.getSnapshot).auth.canLogout).toBe(false);
         expect(yield* envStore.hasStored).toBe(false);
+
+        yield* envStore.mergeAndSave({ TEST_API_KEY: "valid-key-2" });
+        expect(yield* envStore.hasStored).toBe(true);
+        yield* instance.acpSessionManagement!.logout(directory);
+        expect(yield* envStore.hasStored).toBe(false);
       }),
   );
 });

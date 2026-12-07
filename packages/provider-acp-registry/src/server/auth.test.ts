@@ -21,7 +21,11 @@ import { AcpRequestError } from "effect-acp/errors";
 
 import * as PtyAdapter from "@t3tools/shared/PtyAdapter";
 import { makeAcpRegistryAuth } from "./auth.ts";
-import { makeAcpRegistryEnvCredentialStore } from "./envCredentialStore.ts";
+import {
+  makeAcpRegistryEnvCredentialStore,
+  mergeAcpRegistryEnvVars,
+} from "./envCredentialStore.ts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as AcpRegistrySupport from "./AcpRegistrySupport.ts";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
 
@@ -332,7 +336,7 @@ it.effect(
       assert.isTrue(h.closedBeforeTerminal());
       assert.deepEqual(h.terminalSpawn(), {
         shell: "/managed/agent",
-        args: ["login"],
+        args: ["--acp", "login"],
         cwd: "/workspace",
         cols: 80,
         rows: 24,
@@ -502,6 +506,7 @@ it.effect(
       const shadowedFlow = yield* shadowed.controller.start("owner", Effect.void, "env-api-key");
       const shadowedWaiting = yield* shadowed.phase("waiting");
       assert.strictEqual(shadowedWaiting.interaction?.type, "credentials");
+      assert.strictEqual(shadowedWaiting.interaction?.id, shadowedFlow.flowId);
       yield* shadowed.controller.respond!("owner", {
         instanceId,
         flowId: shadowedFlow.flowId!,
@@ -632,6 +637,140 @@ it.effect(
         new TextDecoder().decode(stored),
         JSON.stringify({ EXISTING_KEY: "keep-me" }),
       );
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        TestProviderHost.layer({ runBackgroundWork: false }).pipe(
+          Layer.provideMerge(NodeServices.layer),
+        ),
+      ),
+    ),
+);
+
+it.effect(
+  "rejects env_var credentials shadowed by distribution.env and keeps agent error text out of detail",
+  () =>
+    Effect.gen(function* () {
+      const saved: Array<Readonly<Record<string, string>>> = [];
+      const distShadowed = yield* makeHarness(
+        {
+          id: "env-override",
+          name: "API key",
+          type: "env_var",
+          vars: [{ name: "OVERRIDE", label: "Override key" }],
+        },
+        false,
+        decodeSettings({ agentId: "test-agent" }),
+        instanceId,
+        undefined,
+        {
+          resolveWithEnv: true,
+          getEnvironmentWithVars: (vars) => Effect.succeed({ PATH: "/tools", ...vars }),
+          saveEnvVars: (vars) =>
+            Effect.sync(() => {
+              saved.push(vars);
+            }),
+        },
+      );
+      const distFlow = yield* distShadowed.controller.start("owner", Effect.void, "env-override");
+      const distWaiting = yield* distShadowed.phase("waiting");
+      yield* distShadowed.controller.respond!("owner", {
+        instanceId,
+        flowId: distFlow.flowId!,
+        interactionId: distWaiting.interaction!.id,
+        response: { type: "credentials", values: { OVERRIDE: "submitted-value" } },
+      });
+      const distFailed = yield* distShadowed.phase("failed");
+      assert.include(distFailed.message, "OVERRIDE");
+      assert.deepEqual(saved, []);
+      assert.deepEqual(distShadowed.started, []);
+
+      const verifyFail = yield* makeHarness(
+        envVarMethod,
+        true,
+        decodeSettings({ agentId: "test-agent" }),
+        instanceId,
+        undefined,
+        {
+          resolveWithEnv: true,
+          getEnvironmentWithVars: (vars) => Effect.succeed({ PATH: "/tools", ...vars }),
+          saveEnvVars: (vars) =>
+            Effect.sync(() => {
+              saved.push(vars);
+            }),
+        },
+      );
+      const failFlow = yield* verifyFail.controller.start("owner", Effect.void, "env-api-key");
+      const failWaiting = yield* verifyFail.phase("waiting");
+      yield* verifyFail.controller.respond!("owner", {
+        instanceId,
+        flowId: failFlow.flowId!,
+        interactionId: failWaiting.interaction!.id,
+        response: { type: "credentials", values: { TEST_API_KEY: "secret-key-value" } },
+      });
+      yield* verifyFail.phase("verifying");
+      yield* Deferred.succeed(verifyFail.verify, undefined);
+      const failed = yield* verifyFail.phase("failed");
+      assert.strictEqual(
+        failed.message,
+        "The provider could not create a session with those credentials.",
+      );
+      assert.notInclude(failed.message ?? "", "Authentication required");
+      assert.notInclude(failed.message ?? "", "secret-key-value");
+    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.effect(
+  "envCredentialStore aborts on corrupt bytes, deduplicates Windows keys, and suppresses cleared keys",
+  () =>
+    Effect.gen(function* () {
+      const baseHost = yield* ProviderHost.ProviderHost;
+      let stored: Uint8Array | undefined = new TextEncoder().encode("{corrupt json");
+      let setCalls = 0;
+      const customHost = {
+        ...baseHost,
+        credentials: () =>
+          Effect.succeed({
+            binding: { owner: "t3" as const, key: "acp-registry-env:corrupt-test" },
+            get: Effect.sync(() => Option.fromUndefinedOr(stored)),
+            set: (bytes: Uint8Array) =>
+              Effect.sync(() => {
+                setCalls += 1;
+                stored = bytes;
+              }),
+            remove: Effect.sync(() => {
+              stored = undefined;
+            }),
+          }),
+      };
+      const store = yield* makeAcpRegistryEnvCredentialStore(instanceId).pipe(
+        Effect.provideService(ProviderHost.ProviderHost, customHost),
+        Effect.provideService(HostProcess.Platform, "win32"),
+      );
+      const corruptSave = yield* store.mergeAndSave({ API_KEY: "v1" }).pipe(Effect.result);
+      assert.strictEqual(corruptSave._tag, "Failure");
+      assert.strictEqual(setCalls, 0);
+
+      // Clear recovers from corrupt bytes so logout is never blocked.
+      yield* store.clear;
+      assert.isUndefined(stored);
+
+      // Windows case-collision deduplication and post-logout cleared suppression.
+      yield* store.mergeAndSave({ API_KEY: "old" });
+      yield* store.mergeAndSave({ api_key: "new" });
+      assert.deepEqual(yield* store.read, { API_KEY: "new" });
+      yield* store.clear;
+      assert.isFalse(yield* store.hasStored);
+      const state = yield* store.readState;
+      const mergedAfterLogout = mergeAcpRegistryEnvVars(
+        { PATH: "/tools", api_key: "ambient-host-secret" },
+        state.vars,
+        true,
+        state.cleared,
+      );
+      assert.strictEqual(mergedAfterLogout.PATH, "/tools");
+      assert.isUndefined(mergedAfterLogout.api_key);
+      assert.isUndefined(mergedAfterLogout.API_KEY);
     }).pipe(
       Effect.scoped,
       Effect.provide(

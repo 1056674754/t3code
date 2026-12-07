@@ -59,6 +59,7 @@ import {
   antigravityAuthConfigIssue,
   antigravityAuthLabel,
   antigravityAuthUsesBrowser,
+  antigravityNeedsSshForFileStorage,
   buildAntigravityAcpSpawnInput,
   isAntigravitySignInRequiredError,
   prepareAntigravityProfile,
@@ -104,7 +105,7 @@ import {
   mergeProviderInstanceEnvironment,
   withVendorCliInstallPath,
 } from "@t3tools/provider-core/server/instanceEnvironment";
-import { expandHomeVariable } from "@t3tools/provider-core/server/pathExpansion";
+import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import { collectUint8StreamText } from "@t3tools/provider-core/server/collectStreamText";
 import { DeferringFailedCheck } from "@t3tools/provider-core/server/managedProvider";
 import { withInstanceIdentity } from "@t3tools/provider-core/server/instanceIdentity";
@@ -425,15 +426,15 @@ export const AntigravityDriver: ProviderDriver<
     const makeNativeLogger = yield* makeAcpNativeLoggerFactory();
     const homeDirectory = yield* HostProcess.HomeDirectory;
     const configuredGac = environment?.findLast(
-      (entry) =>
-        entry.name.toUpperCase() === "GOOGLE_APPLICATION_CREDENTIALS" &&
-        typeof entry.value === "string",
+      (entry) => entry.name.toUpperCase() === "GOOGLE_APPLICATION_CREDENTIALS",
     )?.value;
-    const googleApplicationCredentials =
-      typeof configuredGac === "string" && configuredGac.trim().length > 0
-        ? expandHomeVariable("GOOGLE_APPLICATION_CREDENTIALS", configuredGac.trim(), homeDirectory)
-        : undefined;
     const settings = { ...config, enabled } satisfies AntigravitySettings;
+    const googleApplicationCredentials =
+      settings.authMethod === "agent-platform" &&
+      typeof configuredGac === "string" &&
+      configuredGac.trim().length > 0
+        ? expandHomePath(configuredGac.trim(), homeDirectory)
+        : undefined;
     const auth: AntigravityAuthConfig = {
       authMethod: settings.authMethod,
       // The instance registry has already read a referenced key from its secret provider.
@@ -634,7 +635,6 @@ export const AntigravityDriver: ProviderDriver<
       AcpErrors.AcpError | ProviderSetupError,
       Scope.Scope
     > {
-      const effectiveAuth = authOverride ? { ...auth, ...authOverride } : auth;
       if (authConfigIssue !== null) {
         return yield* new ProviderSetupError({
           instanceId,
@@ -654,6 +654,13 @@ export const AntigravityDriver: ProviderDriver<
             }),
         ),
       );
+      const spoofSshConnection =
+        authOverride?.spoofSshConnection ?? antigravityNeedsSshForFileStorage(executable.version);
+      const effectiveAuth: AntigravityAuthConfig = {
+        ...auth,
+        ...authOverride,
+        ...(spoofSshConnection ? { spoofSshConnection: true } : {}),
+      };
       const profile = yield* prepareAntigravityProfile({
         profileDirectory,
         baseEnv: processEnvironment,
@@ -842,13 +849,12 @@ export const AntigravityDriver: ProviderDriver<
       };
     });
 
-    // When local desktop loopback capture is unavailable, Google sign-in runs `--login`,
-    // which prints a remote-friendly code link and stores credentials in the profile directory.
+    // The agy CLI ignores T3's browser helper during ACP `authenticate`, so Google sign-in runs its
+    // remote-friendly `--login`, which stores the sign-in where the ACP process reads it.
     const codeLogin = Effect.fn("AntigravityDriver.codeLogin")(function* (input: {
       readonly onAuthorizationUrl: (url: string) => Effect.Effect<void, AcpErrors.AcpError>;
-      readonly callbackMode?: "server" | "client" | undefined;
     }) {
-      if (auth.authMethod !== "oauth-personal" || input.callbackMode === "client") {
+      if (auth.authMethod !== "oauth-personal") {
         return undefined;
       }
       const cwd = yield* fileSystem
@@ -929,9 +935,8 @@ export const AntigravityDriver: ProviderDriver<
             );
             const stderrDetail = formatLoginStderrDetail(stderrText);
             return yield* failed(
-              stderrDetail
-                ? `Antigravity could not finish Google sign-in: ${stderrDetail}`
-                : "Antigravity could not finish Google sign-in. Start sign-in again.",
+              "Antigravity could not finish Google sign-in. Start sign-in again.",
+              stderrDetail ? new Error(stderrDetail) : undefined,
             );
           }
         }),

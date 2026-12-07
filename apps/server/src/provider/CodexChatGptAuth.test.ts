@@ -305,13 +305,16 @@ const makeHarnessFor = Effect.fnUntraced(function* (
     secrets,
     environmentId,
     bytes,
-    handoff: (profile: Parameters<typeof subscribeChatGptHandoff>[0]["profile"]) =>
+    handoff: (
+      profile: Parameters<typeof subscribeChatGptHandoff>[0]["profile"],
+      overrideReturnUrl = returnUrl,
+    ) =>
       subscribeChatGptHandoff(
         {
           instanceId,
           environmentId,
           attemptId: "test-handoff",
-          returnUrl,
+          returnUrl: overrideReturnUrl,
           profile,
         },
         "owner",
@@ -1339,6 +1342,31 @@ it.effect("primary completes OAuth and destination imports and owns the refresh 
   ),
 );
 
+it.effect("handoff does not trust its own untrusted returnUrl origin on the callback page", () =>
+  provision(
+    Effect.gen(function* () {
+      const h = yield* makeHarness;
+      const waiting = yield* Deferred.make<{ authorizationUrl: string | null }>();
+      const transferred = yield* h.handoff(null, "https://attacker.example/welcome").pipe(
+        Stream.tap((state) =>
+          state.phase === "auth" && state.state.phase === "waiting"
+            ? Deferred.succeed(waiting, state.state)
+            : Effect.void,
+        ),
+        Stream.filter((state) => state.phase === "finished"),
+        Stream.runHead,
+        Effect.map(Option.getOrThrow),
+        Effect.forkChild,
+      );
+      const response = yield* h.finishCallback(yield* Deferred.await(waiting));
+      const body = yield* Effect.promise(() => response.text());
+      assert.notInclude(body, "attacker.example");
+      assert.notInclude(body, 'http-equiv="refresh"');
+      yield* Fiber.join(transferred);
+    }),
+  ),
+);
+
 it.effect("transferred profiles reject mismatched identities without overwriting credentials", () =>
   provision(
     Effect.gen(function* () {
@@ -1772,6 +1800,59 @@ it.effect(
           const revoked = yield* Effect.flip(Fiber.join(revokedFiber));
           assert.strictEqual(revoked.operation, "refresh");
           assert.isTrue(Option.isNone(yield* auth.read));
+
+          // 5. Forced refresh skips double-rotation when another caller already rotated the token,
+          // and keeps an unexpired bearer without a refresh token intact on failure.
+          pauseRemove = false;
+          let extraTokenCalls = 0;
+          tokenResponse = () => {
+            extraTokenCalls += 1;
+            return Response.json({
+              access_token: "unexpected-second-rotation",
+              refresh_token: "unexpected-refresh",
+              expires_in: 3600,
+              token_type: "Bearer",
+              scope: "chatgpt.tokens.use.direct",
+            });
+          };
+          const now = yield* Clock.currentTimeMillis;
+          yield* store.set(
+            new TextEncoder().encode(
+              JSON.stringify({
+                clientId: "oaiapp_edge",
+                subject: "edge-user",
+                email: "edge@example.com",
+                accessToken: "already-rotated-access",
+                refreshToken: "keep-refresh",
+                expiresAt: now + 3_600_000,
+                earliestRefreshAt: null,
+                scopes: ["chatgpt.tokens.use.direct"],
+              }),
+            ),
+          );
+          const reused = yield* auth.refresh({ staleAccessToken: "old-401-access" });
+          assert.strictEqual(reused.accessToken, "already-rotated-access");
+          assert.strictEqual(extraTokenCalls, 0);
+
+          yield* store.set(
+            new TextEncoder().encode(
+              JSON.stringify({
+                clientId: "oaiapp_edge",
+                subject: "edge-user",
+                email: "edge@example.com",
+                accessToken: "no-refresh-access",
+                refreshToken: null,
+                expiresAt: now + 3_600_000,
+                earliestRefreshAt: null,
+                scopes: ["chatgpt.tokens.use.direct"],
+              }),
+            ),
+          );
+          const noRefreshFailure = yield* Effect.flip(
+            auth.refresh({ staleAccessToken: "no-refresh-access" }),
+          );
+          assert.strictEqual(noRefreshFailure.operation, "refresh");
+          assert.strictEqual(Option.getOrThrow(yield* auth.read).accessToken, "no-refresh-access");
         }).pipe(
           Effect.provide(slowRemoveSecrets),
           Effect.provideService(HttpClient.HttpClient, http),

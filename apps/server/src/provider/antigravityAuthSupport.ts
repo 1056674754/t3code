@@ -201,6 +201,20 @@ function quoteBrowserArgument(value: string): string {
   return `'${value.replaceAll("'", `'"'"'`)}'`;
 }
 
+// Runtimes before 1.5.16 ignore AGY_CLI_FORCE_FILE_TOKEN_STORAGE and require SSH_CONNECTION for file token storage.
+const FILE_TOKEN_STORAGE_ENV_RELEASE = [1, 5, 16] as const;
+
+export function antigravityNeedsSshForFileStorage(version: string | null | undefined): boolean {
+  const match = /^(?:v|agy_acp_server_)?(\d+)\.(\d+)\.(\d+)/.exec(version?.trim() ?? "");
+  if (match === null) return true;
+  const parsed = [Number(match[1]), Number(match[2]), Number(match[3])] as const;
+  for (let index = 0; index < 3; index++) {
+    const difference = parsed[index]! - FILE_TOKEN_STORAGE_ENV_RELEASE[index]!;
+    if (difference !== 0) return difference < 0;
+  }
+  return false;
+}
+
 function antigravityEnvironment(
   profile: AntigravityProfile,
   baseEnv: NodeJS.ProcessEnv,
@@ -217,13 +231,12 @@ function antigravityEnvironment(
       ? { GEMINI_API_KEY: auth.apiKey }
       : auth.authMethod === "agent-platform" && auth.apiKey
         ? { GOOGLE_API_KEY: auth.apiKey }
-        : {};
+        : auth.authMethod === "agent-platform" && auth.googleApplicationCredentials
+          ? { GOOGLE_APPLICATION_CREDENTIALS: auth.googleApplicationCredentials }
+          : {};
   return {
     ...environment,
     ...credential,
-    ...(auth.googleApplicationCredentials
-      ? { GOOGLE_APPLICATION_CREDENTIALS: auth.googleApplicationCredentials }
-      : {}),
     ...(profile.caBundlePath !== undefined &&
     baseEnv.SSL_CERT_FILE === undefined &&
     baseEnv.SSL_CERT_DIR === undefined

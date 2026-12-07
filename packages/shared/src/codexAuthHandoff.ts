@@ -48,6 +48,7 @@ export function codexAuthorizationRequest(value: string) {
   const state = single("state");
   if (
     !/^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}\/auth\/callback$/u.test(redirectUri) ||
+    Number(redirect.port) < 1_024 ||
     Number(redirect.port) > 65_535 ||
     !/^[\w-]{16,128}$/u.test(state) ||
     single("response_type") !== "code" ||

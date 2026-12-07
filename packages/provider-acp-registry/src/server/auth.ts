@@ -256,7 +256,7 @@ export const makeAcpRegistryAuth = Effect.fn("makeAcpRegistryAuth")(function* (o
     const process = yield* pty.value
       .spawn({
         shell: resolved.spawn.command,
-        args: [...(method.args ?? [])],
+        args: [...resolved.spawn.args, ...(method.args ?? [])],
         cwd: options.cwd,
         cols: 80,
         rows: 24,
@@ -411,7 +411,7 @@ export const makeAcpRegistryAuth = Effect.fn("makeAcpRegistryAuth")(function* (o
           yield* context.setInteraction(
             {
               type: "credentials",
-              id: `${context.flowId}:${method.id}`,
+              id: context.flowId,
               fields,
             },
             (response) => {
@@ -424,13 +424,10 @@ export const makeAcpRegistryAuth = Effect.fn("makeAcpRegistryAuth")(function* (o
                 }
                 entered[field.name] = value;
               }
-              return Effect.sync(() => {
-                Deferred.doneUnsafe(submitted, Exit.succeed(entered));
-              });
+              return Deferred.succeed(submitted, entered).pipe(Effect.asVoid);
             },
           );
           const enteredVars = yield* Deferred.await(submitted);
-          yield* Effect.yieldNow;
           yield* Scope.close(runtimeScope, Exit.void);
           yield* context.verifying;
           const verifyEnv = yield* getEnvironmentWithVars(enteredVars);
@@ -447,18 +444,31 @@ export const makeAcpRegistryAuth = Effect.fn("makeAcpRegistryAuth")(function* (o
             );
           }
           const verifiedResolved = yield* resolveWith(verifyEnv);
+          const spawnEnv = verifiedResolved.spawn.env;
+          if (spawnEnv !== undefined) {
+            const distributionShadowed = Object.entries(enteredVars)
+              .filter(([name, value]) => readAcpRegistryEnvVar(spawnEnv, name, windows) !== value)
+              .map(([name]) => name);
+            if (distributionShadowed.length > 0) {
+              return yield* failure(
+                "verify",
+                `${distributionShadowed.join(", ")} ${distributionShadowed.length === 1 ? "is" : "are"} overridden by the ACP agent's launch environment, so saved sign-in credentials cannot take effect.`,
+              );
+            }
+          }
           const verifiedRuntime = yield* makeRuntime(verifiedResolved.spawn);
-          yield* verifiedRuntime
-            .start()
-            .pipe(
-              Effect.mapError((cause) =>
-                failure(
-                  "verify",
-                  "The provider could not create a session with those credentials.",
+          yield* verifiedRuntime.start().pipe(
+            // Do not append agent error text to detail: it may repeat submitted credentials.
+            Effect.mapError(
+              (cause) =>
+                new ProviderSetupError({
+                  instanceId: options.instanceId,
+                  operation: "verify",
+                  detail: "The provider could not create a session with those credentials.",
                   cause,
-                ),
-              ),
-            );
+                }),
+            ),
+          );
           if (options.saveEnvVars) {
             yield* options.saveEnvVars(enteredVars);
           }

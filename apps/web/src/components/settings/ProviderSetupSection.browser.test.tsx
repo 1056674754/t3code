@@ -298,4 +298,43 @@ describe("Antigravity setup", () => {
       }
     }
   });
+
+  it("reports callback capture failure accurately when the desktop loopback listener rejects", async () => {
+    resetSetup();
+    const authUrl =
+      "https://accounts.google.com/o/oauth2/v2/auth?response_type=code&state=test-only&redirect_uri=http%3A%2F%2F127.0.0.1%3A5555%2F";
+    setup.auth = authState({
+      authorizationUrl: authUrl,
+      interaction: {
+        type: "browser",
+        id: "flow-1",
+        url: authUrl,
+        requiresConsent: false,
+        acceptsCallback: true,
+      },
+    });
+    const receiveProviderAuthCallback = vi.fn().mockRejectedValue(new Error("timed out"));
+    const cancelProviderAuthCallback = vi.fn().mockResolvedValue(undefined);
+    const previousBridge = window.desktopBridge;
+    window.desktopBridge = {
+      receiveProviderAuthCallback,
+      cancelProviderAuthCallback,
+    } as unknown as NonNullable<typeof window.desktopBridge>;
+    try {
+      await using screen = await renderSetup();
+      await screen.click("Open browser");
+      await vi.waitFor(() =>
+        expect(screen.container.querySelector('[role="alert"]')?.textContent).toBe(
+          "Could not finish sign-in on this computer. Try again.",
+        ),
+      );
+      expect(setup.completeAuth).not.toHaveBeenCalled();
+    } finally {
+      if (previousBridge === undefined) {
+        delete window.desktopBridge;
+      } else {
+        window.desktopBridge = previousBridge;
+      }
+    }
+  });
 });

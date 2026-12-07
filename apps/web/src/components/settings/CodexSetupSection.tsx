@@ -2,6 +2,7 @@ import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { m as resolveMessage } from "~/i18n/messages";
 import { useAtomValue } from "@effect/atom-react";
 import * as Option from "effect/Option";
+import { AsyncResult } from "effect/reactivity";
 import { AuthProvidersManageScope } from "@t3tools/contracts";
 import { useEnvironmentScope, usePreparedConnection } from "../../state/session";
 import {
@@ -46,6 +47,7 @@ import {
   settleHandoffAuthorizationPage,
   settleProviderInstall,
 } from "./CodexSetupSection.logic";
+import { useDesktopProviderAuthCallback } from "./useDesktopProviderAuthCallback";
 
 const noop = () => undefined;
 
@@ -90,10 +92,28 @@ export function AddManagedCodexAccountDialog({
     | undefined;
 }) {
   const canManageProviders = useEnvironmentScope(environmentId, AuthProvidersManageScope);
+  const cancelAuth = useAtomCommand(serverEnvironment.cancelProviderAuth, {
+    reportFailure: false,
+    reportDefect: false,
+  });
   return (
     <AddCodexAccountDialog
       environmentId={environmentId}
       onClose={onClose}
+      onDismiss={(instanceId) => {
+        const current = AsyncResult.getOrElse(
+          appAtomRegistry.get(
+            serverEnvironment.providerAuthState({ environmentId, input: { instanceId } }),
+          ),
+          () => null,
+        );
+        if (current?.flowId && (current.phase === "starting" || current.phase === "waiting")) {
+          void cancelAuth({
+            environmentId,
+            input: { instanceId, flowId: current.flowId },
+          }).catch(() => undefined);
+        }
+      }}
       onAccountCreated={onAccountCreated}
       renderSetup={(instanceId, provider) => (
         <ManagedCodexSetup
@@ -156,8 +176,7 @@ function ManagedCodexSetup({
   const hasSavedAccount = auth?.methods?.some((method) => method.id.startsWith("chatgpt-profile:"));
   const url = auth?.interaction?.type === "browser" ? auth.interaction.url : auth?.authorizationUrl;
   const installation = installQuery.data;
-  const preparedConnection = Option.getOrNull(usePreparedConnection(environmentId));
-  const local = isLocalConnection(preparedConnection);
+  const local = isLocalConnection(Option.getOrNull(usePreparedConnection(environmentId)));
   const options = { reportFailure: false, reportDefect: false };
   const startAuth = useAtomCommand(serverEnvironment.startProviderAuth, options);
   const refreshProviders = useAtomCommand(serverEnvironment.refreshProviders, options);
@@ -198,31 +217,9 @@ function ManagedCodexSetup({
     return controller.signal;
   };
   const abortOperation = () => operation.current?.abort();
-  const pendingFlowId =
-    !handoff && auth?.flowId && (auth.phase === "starting" || auth.phase === "waiting")
-      ? auth.flowId
-      : null;
-  const activeFlowRef = useRef<string | null>(null);
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- mirrors the active owned flow id so unmount cleanup cancels only an unfinished flow
-  useEffect(() => {
-    activeFlowRef.current = pendingFlowId;
-  }, [pendingFlowId]);
-  // Once the card unmounts, nothing may start a sign-in or open a page on its behalf,
-  // and any pending owned auth flow is cancelled so it does not leak a server lock.
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- aborts the in-flight AbortController and cancels any active owned auth flow on unmount
-  useEffect(
-    () => () => {
-      operation.current?.abort();
-      const flowId = activeFlowRef.current;
-      if (flowId) {
-        void cancelAuth({
-          environmentId,
-          input: { instanceId, flowId },
-        }).catch(() => undefined);
-      }
-    },
-    [cancelAuth, environmentId, instanceId],
-  );
+  // Once the card unmounts, nothing may start a sign-in or open a page on its behalf.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- aborts the in-flight setup or sign-in AbortController on unmount
+  useEffect(() => () => operation.current?.abort(), []);
   const [autoStartHandled, setAutoStartHandled] = useState(false);
   const installed = installation?.installedVersion != null;
   const authenticated = provider?.auth.status === "authenticated";
@@ -347,37 +344,28 @@ function ManagedCodexSetup({
     return run(() => cancelAuth({ environmentId, input: { instanceId, flowId: auth!.flowId! } }));
   };
 
-  const receivingCallback = useRef<string | null>(null);
+  const desktopCallback = useDesktopProviderAuthCallback({
+    active: clientCallback && Boolean(url),
+    url: url ?? null,
+  });
   const openPage = async (
     authorizationUrl: string,
     flowId: string | null,
     viaClientCallback: boolean,
   ) => {
     try {
-      const receive = window.desktopBridge?.receiveProviderAuthCallback;
-      if (receive && viaClientCallback && flowId) {
-        if (receivingCallback.current === authorizationUrl) {
-          await ensureLocalApi().shell.openExternal(authorizationUrl);
-          return;
-        }
-        receivingCallback.current = authorizationUrl;
-        let callbackUrl: string | undefined;
-        let receiveFailed = false;
-        try {
-          callbackUrl = await receive(authorizationUrl);
-        } catch {
-          if (receivingCallback.current !== authorizationUrl) return;
-          receivingCallback.current = null;
-          receiveFailed = true;
-        }
-        if (receiveFailed || callbackUrl === undefined) {
+      if (window.desktopBridge?.receiveProviderAuthCallback && viaClientCallback && flowId) {
+        const outcome = await desktopCallback.receive(authorizationUrl);
+        if (outcome.status === "reopened" || outcome.status === "cancelled") return;
+        if (outcome.status === "failed") {
           setError(gt`Could not finish sign-in on this computer. Try again.`);
           return;
         }
-        if (receivingCallback.current !== authorizationUrl) return;
-        receivingCallback.current = null;
         await run(() =>
-          completeAuth({ environmentId, input: { instanceId, flowId, callbackUrl } }),
+          completeAuth({
+            environmentId,
+            input: { instanceId, flowId, callbackUrl: outcome.callbackUrl },
+          }),
         );
       } else {
         await ensureLocalApi().shell.openExternal(authorizationUrl);
@@ -500,15 +488,6 @@ function ManagedCodexSetup({
     if (autoStartHandled) startAutomatically();
   }, [autoStartHandled]);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- cancels the desktop bridge provider auth callback when the URL changes or the card unmounts
-  useEffect(() => {
-    if (!clientCallback || !url || !window.desktopBridge) return;
-    return () => {
-      if (receivingCallback.current === url) receivingCallback.current = null;
-      void window.desktopBridge?.cancelProviderAuthCallback(url).catch(() => undefined);
-    };
-  }, [clientCallback, url]);
-
   const runtimeDescription =
     installation?.phase === "downloading"
       ? installation.totalBytes === null
@@ -558,14 +537,8 @@ function ManagedCodexSetup({
     (reconnectEmail ?? gt`Use your ChatGPT subscription.`)
   );
 
-  const trustedReturnOrigins = preparedConnection?.httpBaseUrl
-    ? [window.location.origin, preparedConnection.httpBaseUrl]
-    : [window.location.origin];
   const handoffUrl =
-    needsManualCallback &&
-    url &&
-    auth?.flowId &&
-    providerAuthReturnUrl(returnUrl.toString(), { trustedOrigins: trustedReturnOrigins })
+    needsManualCallback && url && auth?.flowId && providerAuthReturnUrl(returnUrl.toString())
       ? codexAuthHandoffUrl(
           {
             authorizationUrl: url,
@@ -631,7 +604,7 @@ function ManagedCodexSetup({
           <div className="min-w-0 flex-1">
             <Input
               aria-label={gt`ChatGPT sign-in redirect URL`}
-              type="text"
+              type="password"
               autoComplete="off"
               placeholder={gt`Paste the URL from the sign-in tab`}
               value={callbackUrl}

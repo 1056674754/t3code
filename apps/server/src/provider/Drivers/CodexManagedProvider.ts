@@ -154,7 +154,10 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
               (error) => error._tag === "ChatGptCatalogError" && error.status === 401,
               () =>
                 Effect.gen(function* () {
-                  const renewed = yield* runtime.auth.refresh;
+                  const renewed = yield* runtime.auth.refresh({
+                    expectedProfileKey: effective.revision,
+                    staleAccessToken: credentials.accessToken,
+                  });
                   if ((yield* runtime.auth.profileKey(renewed)) !== effective.revision)
                     return yield* new ProviderSetupError({
                       instanceId,

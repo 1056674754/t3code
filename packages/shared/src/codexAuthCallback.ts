@@ -2,7 +2,10 @@
 import * as Schema from "effect/Schema";
 import * as NodeHttp from "node:http";
 import { codexAuthorizationRequest, codexCallbackUrl } from "@t3tools/shared/codexAuthHandoff";
-import { oauthCallbackUrl } from "@t3tools/shared/oauthCallback";
+import {
+  oauthCallbackUrl,
+  parseLoopbackOAuthAuthorizationUrl,
+} from "@t3tools/shared/oauthCallback";
 
 export class CodexAuthCallbackError extends Schema.TaggedError<CodexAuthCallbackError>()(
   "CodexAuthCallbackError",
@@ -16,6 +19,7 @@ export class CodexAuthCallbackError extends Schema.TaggedError<CodexAuthCallback
 interface LoopbackAuthorizationRequest {
   readonly authorizationUrl: string;
   readonly redirectUri: string;
+  readonly redirectHost: "127.0.0.1" | "localhost";
   readonly state: string;
   readonly requestedPort: number;
   readonly validateCallback: (value: string, redirectUri: string, state: string) => URL;
@@ -29,6 +33,7 @@ function parseLoopbackAuthorizationRequest(
     const request = codexAuthorizationRequest(value);
     return {
       ...request,
+      redirectHost: "127.0.0.1",
       requestedPort: Number(new URL(request.redirectUri).port),
       validateCallback: codexCallbackUrl,
     };
@@ -38,48 +43,18 @@ function parseLoopbackAuthorizationRequest(
     const request = codexAuthorizationRequest(value);
     return {
       ...request,
+      redirectHost: "127.0.0.1",
       requestedPort: Number(new URL(request.redirectUri).port),
       validateCallback: codexCallbackUrl,
     };
   }
-  if (
-    value.length > 16_384 ||
-    url.protocol !== "https:" ||
-    url.username ||
-    url.password ||
-    url.hash
-  ) {
-    throw new Error("Invalid provider sign-in request.");
-  }
-  const single = (key: string) => {
-    const values = url.searchParams.getAll(key);
-    if (values.length !== 1 || !values[0]) throw new Error("Invalid provider sign-in request.");
-    return values[0];
-  };
-  const state = single("state");
-  const redirectUri = single("redirect_uri");
-  const redirect = new URL(redirectUri);
-  const requestedPort = redirect.port === "" ? 0 : Number(redirect.port);
-  if (
-    single("response_type") !== "code" ||
-    state.length > 512 ||
-    /\s/.test(state) ||
-    redirect.protocol !== "http:" ||
-    (redirect.hostname !== "127.0.0.1" && redirect.hostname !== "localhost") ||
-    !Number.isInteger(requestedPort) ||
-    requestedPort < 0 ||
-    requestedPort > 65_535 ||
-    redirect.username ||
-    redirect.password ||
-    redirect.hash
-  ) {
-    throw new Error("Invalid provider sign-in request.");
-  }
+  const parsed = parseLoopbackOAuthAuthorizationUrl(value);
   return {
-    authorizationUrl: url.toString(),
-    redirectUri,
-    state,
-    requestedPort,
+    authorizationUrl: parsed.authorizationUrl,
+    redirectUri: parsed.redirectUri,
+    redirectHost: parsed.redirectHost,
+    state: parsed.state,
+    requestedPort: parsed.port,
     validateCallback: oauthCallbackUrl,
   };
 }
@@ -111,18 +86,23 @@ async function receiveLoopbackAuthCallback(
   const callback = Promise.withResolvers<string>();
   // Keep early open/bind failures from leaving an unobserved rejection behind.
   void callback.promise.catch(() => undefined);
-  let boundRedirectUri = request.redirectUri;
-  const server = NodeHttp.createServer((incoming, response) => {
+  let settled = false;
+  const handleRequest: NodeHttp.RequestListener = (incoming, response) => {
+    if (settled) {
+      response.writeHead(410).end("Sign-in is no longer active.");
+      return;
+    }
     try {
       if (incoming.method !== "GET") throw new Error("method");
       const url = request
         .validateCallback(
-          new URL(incoming.url ?? "/", boundRedirectUri).toString(),
-          boundRedirectUri,
+          new URL(incoming.url ?? "/", request.redirectUri).toString(),
+          request.redirectUri,
           request.state,
         )
         .toString();
       const returnUrl = destination?.(url);
+      settled = true;
       response.setHeader("cache-control", "no-store");
       response.setHeader("referrer-policy", "no-referrer");
       response.setHeader("x-content-type-options", "nosniff");
@@ -143,7 +123,18 @@ async function receiveLoopbackAuthCallback(
     } catch {
       response.writeHead(400).end("This response does not belong to the active sign-in.");
     }
-  });
+  };
+  const bindServer = (host: "127.0.0.1" | "::1") =>
+    new Promise<NodeHttp.Server>((resolve, reject) => {
+      const listener = NodeHttp.createServer(handleRequest);
+      const onError = (error: Error) => reject(error);
+      listener.once("error", onError);
+      listener.listen(request.requestedPort, host, () => {
+        listener.off("error", onError);
+        listener.on("error", () => {});
+        resolve(listener);
+      });
+    });
   const cancelled = () => callback.reject(new Error("Sign-in cancelled on this computer."));
   abort.signal.addEventListener("abort", cancelled, { once: true });
   const timer = setTimeout(
@@ -151,34 +142,31 @@ async function receiveLoopbackAuthCallback(
     300_000,
   );
   timer.unref();
+  const servers: Array<NodeHttp.Server> = [];
   try {
     if (signal?.aborted) throw new Error("Sign-in cancelled on this computer.");
-    const listenPort = request.requestedPort > 0 ? request.requestedPort : 0;
-    await new Promise<void>((resolve, reject) => {
-      server.once("error", () =>
-        reject(
-          new Error(
-            "The sign-in callback port is in use on this computer. Close the other sign-in and try again, or paste the redirect URL in T3 Code.",
-          ),
-        ),
+    try {
+      servers.push(await bindServer("127.0.0.1"));
+    } catch {
+      throw new Error(
+        "The sign-in callback port is in use on this computer. Close the other sign-in and try again, or paste the redirect URL in T3 Code.",
       );
-      server.listen(listenPort, "127.0.0.1", resolve);
-    });
-    const address = server.address();
-    if (!address || typeof address === "string") {
-      throw new Error("Could not bind the local sign-in callback listener.");
     }
-    let browserUrl = request.authorizationUrl;
-    if (listenPort === 0) {
-      const updatedRedirect = new URL(request.redirectUri);
-      updatedRedirect.port = String(address.port);
-      boundRedirectUri = updatedRedirect.toString();
-      const updatedAuthorization = new URL(request.authorizationUrl);
-      updatedAuthorization.searchParams.set("redirect_uri", boundRedirectUri);
-      browserUrl = updatedAuthorization.toString();
+    if (request.redirectHost === "localhost") {
+      try {
+        servers.push(await bindServer("::1"));
+      } catch (error) {
+        const code =
+          error && typeof error === "object" && "code" in error ? String(error.code) : "";
+        if (code === "EADDRINUSE") {
+          throw new Error(
+            "The sign-in callback port is in use on this computer. Close the other sign-in and try again, or paste the redirect URL in T3 Code.",
+          );
+        }
+      }
     }
     if (abort.signal.aborted) throw new Error("Sign-in cancelled on this computer.");
-    const opened = await Promise.race([openBrowser(browserUrl), callback.promise]);
+    const opened = await Promise.race([openBrowser(request.authorizationUrl), callback.promise]);
     if (!opened) throw new Error("Could not open your sign-in browser.");
     return await callback.promise;
   } finally {
@@ -186,8 +174,12 @@ async function receiveLoopbackAuthCallback(
     signal?.removeEventListener("abort", interrupted);
     abort.signal.removeEventListener("abort", cancelled);
     listeners.delete(request.state);
-    server.closeAllConnections();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await Promise.all(
+      servers.map((server) => {
+        server.closeAllConnections();
+        return new Promise<void>((resolve) => server.close(() => resolve()));
+      }),
+    );
   }
 }
 

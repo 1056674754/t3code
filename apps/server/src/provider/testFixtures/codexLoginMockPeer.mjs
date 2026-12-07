@@ -88,7 +88,7 @@ rl.on("line", (line) => {
               result: {
                 type: "chatgpt",
                 loginId: "login-browser",
-                authUrl: `https://auth.openai.com/oauth/authorize?state=${state}&redirect_uri=${encodeURIComponent(redirectUri)}`,
+                authUrl: `https://auth.openai.com/oauth/authorize?response_type=code&state=${state}&redirect_uri=${encodeURIComponent(redirectUri)}`,
               },
             });
           });

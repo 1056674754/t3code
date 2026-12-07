@@ -1,8 +1,8 @@
 import {
+  AcpRegistryOperationError,
   officialAcpRegistryIconUrlForAgentId,
   ProviderDriverKind,
   resolveOfficialAcpRegistryIconUrl,
-  type AcpRegistryOperationError,
   type AcpRegistryProbeModel,
   type CustomModelSetting,
   type ServerProvider,
@@ -658,14 +658,15 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
     const host = yield* ProviderHost.ProviderHost;
     const envCredentials = yield* makeAcpRegistryEnvCredentialStore(instanceId);
     const readEffectiveEnvironmentWith = (extraVars?: Readonly<Record<string, string>>) =>
-      envCredentials.read.pipe(
+      envCredentials.readState.pipe(
         Effect.flatMap((saved) =>
           mergeProviderInstanceEnvironment(
             environment,
             mergeAcpRegistryEnvVars(
               hostEnvironment,
-              extraVars ? { ...saved, ...extraVars } : saved,
+              extraVars ? { ...saved.vars, ...extraVars } : saved.vars,
               platform === "win32",
+              saved.cleared,
             ),
           ),
         ),
@@ -1405,15 +1406,31 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
             ),
           ),
         logout: (cwd) => {
-          const logout = readEffectiveEnvironment.pipe(
-            Effect.flatMap((currentEnvironment) =>
-              logoutAcpRegistry({
-                instanceId,
-                settings: effectiveConfig,
-                cwd,
-                environment: currentEnvironment,
-              }),
-            ),
+          const logout = Effect.gen(function* () {
+            const hadSavedEnvVars = yield* envCredentials.hasStored;
+            const currentEnvironment = yield* readEffectiveEnvironment;
+            yield* logoutAcpRegistry({
+              instanceId,
+              settings: effectiveConfig,
+              cwd,
+              environment: currentEnvironment,
+            }).pipe(
+              Effect.catchIf(
+                (error) => hadSavedEnvVars && error.reason === "logout_unsupported",
+                () => Effect.void,
+              ),
+            );
+            yield* envCredentials.clear.pipe(
+              Effect.mapError(
+                (cause) =>
+                  new AcpRegistryOperationError({
+                    reason: "logout_failed",
+                    message: cause.detail,
+                    cause,
+                  }),
+              ),
+            );
+          }).pipe(
             Effect.provideService(AcpRegistrySupport.AcpRegistryCatalog, catalog),
             Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
             Effect.provideService(SecureRandom.SecureRandom, random),

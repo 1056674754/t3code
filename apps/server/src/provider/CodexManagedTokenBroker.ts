@@ -16,11 +16,12 @@ import * as Scope from "effect/Scope";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
-import { makeCodexChatGptAuth } from "./CodexChatGptAuth.ts";
+import { makeCodexChatGptTokenAccessor } from "./CodexChatGptAuth.ts";
 import * as Protocol from "./CodexManagedTokenProtocol.ts";
 
 const MAX_CONNECTIONS = 32;
 const MAX_JOBS = 16;
+const MAX_CACHED_ACCESSORS = 64;
 // Stay below macOS's 104-byte and Linux's 108-byte sockaddr_un limits, including NUL.
 const UNIX_SOCKET_PATH_BYTES = 100;
 const encodeResponse = Schema.encodeSync(Schema.fromJsonString(Protocol.Response));
@@ -102,20 +103,25 @@ const acquireListener = Effect.gen(function* () {
           await NodeFSP.rmdir(owned.directory).catch(() => undefined);
       }),
   );
-  const listenerScope = yield* Effect.scope;
   const authCacheLock = yield* Semaphore.make(1);
   const authCache = new Map<
     ProviderInstanceId,
-    Effect.Success<ReturnType<typeof makeCodexChatGptAuth>>
+    Effect.Success<ReturnType<typeof makeCodexChatGptTokenAccessor>>
   >();
   const getAuth = (instanceId: ProviderInstanceId) =>
     authCacheLock.withPermit(
       Effect.gen(function* () {
         const cached = authCache.get(instanceId);
-        if (cached !== undefined) return cached;
-        const created = yield* makeCodexChatGptAuth({ instanceId }).pipe(
-          Effect.provideService(Scope.Scope, listenerScope),
-        );
+        if (cached !== undefined) {
+          authCache.delete(instanceId);
+          authCache.set(instanceId, cached);
+          return cached;
+        }
+        const created = yield* makeCodexChatGptTokenAccessor({ instanceId });
+        if (authCache.size >= MAX_CACHED_ACCESSORS) {
+          const oldest = authCache.keys().next().value;
+          if (oldest !== undefined) authCache.delete(oldest);
+        }
         authCache.set(instanceId, created);
         return created;
       }),
@@ -132,10 +138,7 @@ const acquireListener = Effect.gen(function* () {
   const jobs = yield* FiberSet.make<void>();
   const runJob =
     yield* FiberSet.runtime(jobs)<
-      Exclude<
-        Effect.Services<ReturnType<typeof makeCodexChatGptAuth>>,
-        import("effect/Scope").Scope
-      >
+      Effect.Services<ReturnType<typeof makeCodexChatGptTokenAccessor>>
     >();
   const connections = yield* FiberSet.make<void>();
   const runConnection = yield* FiberSet.runtime(connections)();

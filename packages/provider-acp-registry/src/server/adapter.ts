@@ -470,11 +470,16 @@ export const AcpRegistryAdapterV2Driver: ProviderAdapterDriver<
       const homeDirectory = yield* HostProcess.HomeDirectory;
       const platform = yield* HostProcess.Platform;
       const envCredentials = yield* makeAcpRegistryEnvCredentialStore(input.instanceId);
-      const readEnvironment = envCredentials.read.pipe(
+      const readEnvironment = envCredentials.readState.pipe(
         Effect.flatMap((saved) =>
           mergeProviderInstanceEnvironment(
             input.environment,
-            mergeAcpRegistryEnvVars(hostEnvironment, saved, platform === "win32"),
+            mergeAcpRegistryEnvVars(
+              hostEnvironment,
+              saved.vars,
+              platform === "win32",
+              saved.cleared,
+            ),
           ),
         ),
         Effect.provideService(HostProcess.HomeDirectory, homeDirectory),
