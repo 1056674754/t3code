@@ -297,7 +297,6 @@ export const make = Effect.fn("ProviderAuthFlow.make")(function* (options: {
                 operation: "start",
                 detail: "The provider did not advertise this sign-in method.",
               });
-            yield* stopSessions.pipe(Effect.ensuring(stopOwnedSessions));
             yield* options.authenticate(methodId, {
               flowId: id,
               expiresAt: flow.expiresAt,
@@ -354,18 +353,21 @@ export const make = Effect.fn("ProviderAuthFlow.make")(function* (options: {
                 );
                 if (!finishing) return;
                 if (flow.responseFiber) yield* Fiber.interrupt(flow.responseFiber);
+                const finalResult = Exit.isSuccess(result)
+                  ? yield* stopSessions.pipe(Effect.ensuring(stopOwnedSessions), Effect.exit)
+                  : result;
                 yield* lock.withPermit(
                   Effect.gen(function* () {
                     if (active !== flow) return;
                     if (options.refreshMethodsAfterAuth) yield* refreshMethods;
                     yield* publish(flow, {
-                      phase: Exit.isSuccess(result) ? "succeeded" : "failed",
+                      phase: Exit.isSuccess(finalResult) ? "succeeded" : "failed",
                       interaction: null,
                       authorizationUrl: null,
                       expiresAt: null,
-                      message: Exit.isSuccess(result)
+                      message: Exit.isSuccess(finalResult)
                         ? "Sign-in complete."
-                        : failureMessage(result.cause),
+                        : failureMessage(finalResult.cause),
                     });
                     active = undefined;
                     operation = "idle";

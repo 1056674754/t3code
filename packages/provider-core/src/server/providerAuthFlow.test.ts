@@ -113,24 +113,37 @@ it.effect("cancellation rejects late consent and permits another login", () =>
   }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
 
-it.effect("closes admitted provider processes and blocks new ones while login is pending", () =>
-  Effect.gen(function* () {
-    const { controller, started } = yield* makeHarness;
-    let closed = false;
-    yield* controller.withAccess!(
-      Effect.addFinalizer(() =>
-        Effect.sync(() => {
-          closed = true;
-        }),
-      ),
-    );
-    yield* controller.start("owner");
-    yield* Deferred.await(started);
-    assert.isTrue(closed);
-    assert.isTrue(
-      (yield* controller.withAccess!(Effect.void).pipe(Effect.result))._tag === "Failure",
-    );
-  }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+it.effect(
+  "keeps admitted provider processes alive during pending login and closes them only after auth succeeds",
+  () =>
+    Effect.gen(function* () {
+      const { controller, phase, started, verified } = yield* makeHarness;
+      let closed = false;
+      yield* controller.withAccess!(
+        Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            closed = true;
+          }),
+        ),
+      );
+      const state = yield* controller.start("owner");
+      yield* Deferred.await(started);
+      assert.isFalse(closed);
+      assert.isTrue(
+        (yield* controller.withAccess!(Effect.void).pipe(Effect.result))._tag === "Failure",
+      );
+      yield* controller.respond!("owner", {
+        instanceId,
+        flowId: state.flowId!,
+        interactionId: "consent",
+        response: { type: "browser", action: "accept" },
+      });
+      yield* phase("verifying");
+      assert.isFalse(closed);
+      yield* Deferred.succeed(verified, undefined);
+      yield* phase("succeeded");
+      assert.isTrue(closed);
+    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
 
 it.effect("shared credential invalidation closes admitted processes before permitting reuse", () =>

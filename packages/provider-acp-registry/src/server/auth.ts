@@ -82,6 +82,12 @@ export const makeAcpRegistryAuth = Effect.fn("makeAcpRegistryAuth")(function* (o
   readonly settings: AcpRegistrySettings;
   readonly cwd: string;
   readonly environment: NodeJS.ProcessEnv;
+  readonly getEnvironment?: Effect.Effect<NodeJS.ProcessEnv>;
+  readonly saveEnvVars?: (
+    vars: Readonly<Record<string, string>>,
+  ) => Effect.Effect<void, ProviderSetupError>;
+  readonly clearEnvVars?: Effect.Effect<void, ProviderSetupError>;
+  readonly hasSavedEnvVars?: Effect.Effect<boolean>;
   readonly onChanged: (authenticated: boolean) => Effect.Effect<void>;
   readonly makeRuntime?: (
     spawn: AcpSessionRuntime.AcpSpawnInput,
@@ -103,13 +109,16 @@ export const makeAcpRegistryAuth = Effect.fn("makeAcpRegistryAuth")(function* (o
       detail: formatFailureDetail(detail, cause),
       cause,
     });
-  const resolve = catalog
-    .resolve(options.settings, options.cwd, options.environment)
-    .pipe(
-      Effect.mapError((cause) =>
-        failure("start", "Could not prepare the selected ACP agent.", cause),
-      ),
-    );
+  const getEnvironment = options.getEnvironment ?? Effect.succeed(options.environment);
+  const resolveWith = (environment: NodeJS.ProcessEnv) =>
+    catalog
+      .resolve(options.settings, options.cwd, environment)
+      .pipe(
+        Effect.mapError((cause) =>
+          failure("start", "Could not prepare the selected ACP agent.", cause),
+        ),
+      );
+  const resolve = getEnvironment.pipe(Effect.flatMap(resolveWith));
   const makeRuntime =
     options.makeRuntime ??
     ((spawn) =>
@@ -149,8 +158,9 @@ export const makeAcpRegistryAuth = Effect.fn("makeAcpRegistryAuth")(function* (o
     | undefined;
   const discoverMethods = Effect.scoped(
     Effect.gen(function* () {
+      const currentEnvironment = yield* getEnvironment;
       const inspected = yield* catalog
-        .inspect(options.settings, options.environment)
+        .inspect(options.settings, currentEnvironment)
         .pipe(
           Effect.mapError((cause) =>
             failure("methods", "Could not inspect the selected ACP agent.", cause),
@@ -219,14 +229,15 @@ export const makeAcpRegistryAuth = Effect.fn("makeAcpRegistryAuth")(function* (o
       );
     const exited = yield* Deferred.make<number>();
     const output = yield* Queue.sliding<string>(64);
+    const currentEnvironment = yield* getEnvironment;
     const process = yield* pty.value
       .spawn({
         shell: resolved.spawn.command,
-        args: [...resolved.spawn.args, ...(method.args ?? [])],
+        args: [...(method.args ?? [])],
         cwd: options.cwd,
         cols: 80,
         rows: 24,
-        env: { ...options.environment, ...resolved.spawn.env, ...method.env },
+        env: { ...currentEnvironment, ...resolved.spawn.env, ...method.env },
       })
       .pipe(
         Effect.mapError((cause) =>
@@ -358,6 +369,66 @@ export const makeAcpRegistryAuth = Effect.fn("makeAcpRegistryAuth")(function* (o
                 ),
               ),
             );
+        } else if (method.type === "env_var") {
+          const fields = method.vars
+            .flatMap((variable) => {
+              const name = variable.name.trim();
+              if (!name || name.length > 128) return [];
+              const label = variable.label?.trim() || name;
+              return [{ name, label, secret: true as const }];
+            })
+            .slice(0, 16);
+          if (fields.length === 0) {
+            return yield* failure(
+              "start",
+              "This sign-in method did not specify any environment variables.",
+            );
+          }
+          const submitted = yield* Deferred.make<Readonly<Record<string, string>>>();
+          yield* context.setInteraction(
+            {
+              type: "credentials",
+              id: `${context.flowId}:${method.id}`,
+              fields,
+            },
+            (response) =>
+              Effect.gen(function* () {
+                if (response.type !== "credentials") return;
+                const entered: Record<string, string> = {};
+                for (const field of fields) {
+                  const value = response.values[field.name]?.trim() ?? "";
+                  if (!value) {
+                    return yield* failure("respond", `Enter a value for ${field.label}.`);
+                  }
+                  entered[field.name] = value;
+                }
+                yield* Deferred.succeed(submitted, entered);
+              }),
+          );
+          const enteredVars = yield* Deferred.await(submitted);
+          yield* Scope.close(runtimeScope, Exit.void);
+          yield* context.verifying;
+          const baseEnv = yield* getEnvironment;
+          const verifiedResolved = yield* resolveWith({ ...baseEnv, ...enteredVars });
+          const verifiedSpawn: AcpSessionRuntime.AcpSpawnInput = {
+            ...verifiedResolved.spawn,
+            env: { ...verifiedResolved.spawn.env, ...enteredVars },
+          };
+          const verifiedRuntime = yield* makeRuntime(verifiedSpawn);
+          yield* verifiedRuntime
+            .start()
+            .pipe(
+              Effect.mapError((cause) =>
+                failure(
+                  "verify",
+                  "The provider could not create a session with those credentials.",
+                  cause,
+                ),
+              ),
+            );
+          if (options.saveEnvVars) {
+            yield* options.saveEnvVars(enteredVars);
+          }
         } else {
           if (method.type === undefined || method.type === "agent") {
             if (!runtime.authenticate)
@@ -370,8 +441,6 @@ export const makeAcpRegistryAuth = Effect.fn("makeAcpRegistryAuth")(function* (o
                 ),
               );
           }
-          // Legacy env_var methods use the secret-backed environment fields in
-          // provider settings. Never send their ID to authenticate.
           yield* context.verifying;
           yield* runtime
             .start()
@@ -390,15 +459,23 @@ export const makeAcpRegistryAuth = Effect.fn("makeAcpRegistryAuth")(function* (o
   });
   const logout = Effect.scoped(
     Effect.gen(function* () {
+      const hadSavedEnvVars = options.hasSavedEnvVars ? yield* options.hasSavedEnvVars : false;
+      if (options.clearEnvVars) {
+        yield* options.clearEnvVars;
+      }
       const resolved = yield* resolve;
       const runtime = yield* makeRuntime(resolved.spawn);
       yield* runtime.logout.pipe(
-        Effect.mapError((cause) =>
-          failure(
-            "logout",
-            "This ACP agent could not sign out. It may not advertise logout support.",
-            cause,
-          ),
+        Effect.catch((cause) =>
+          hadSavedEnvVars
+            ? Effect.void
+            : Effect.fail(
+                failure(
+                  "logout",
+                  "This ACP agent could not sign out. It may not advertise logout support.",
+                  cause,
+                ),
+              ),
         ),
       );
     }),

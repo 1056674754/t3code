@@ -155,7 +155,7 @@ describe("ACP Registry probe", () => {
         name: "Terminal login",
         description: null,
         type: "terminal",
-        command: "FORCE_TTY=1 /opt/agents/devin --acp auth 'log in'",
+        command: "FORCE_TTY=1 /opt/agents/devin auth 'log in'",
       },
     ]);
   });

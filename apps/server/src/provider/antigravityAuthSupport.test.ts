@@ -61,6 +61,7 @@ describe("Antigravity process environment", () => {
       GEMINI_HOME: "/shared-gemini-home",
       gemini_home: "/alias-shared-home",
       AGY_ACP_FORCE_FILE_STORAGE: "0",
+      AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "0",
       agy_cli_disable_auto_update: "0",
       BROWSER: "open-real-browser",
       browser: "another-real-browser",
@@ -89,9 +90,8 @@ describe("Antigravity process environment", () => {
         PATH: "/usr/bin",
         TMPDIR: "/var/folders/xy/T/",
         CUSTOM_SETTING: "keep-this",
-        SSH_CONNECTION: "127.0.0.1 0 127.0.0.1 0",
         GEMINI_HOME: profile.geminiHome,
-        AGY_ACP_FORCE_FILE_STORAGE: "1",
+        AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
         AGY_CLI_DISABLE_AUTO_UPDATE: "true",
         BROWSER: profile.browserCommand,
         PYTHONUNBUFFERED: "1",
@@ -139,12 +139,30 @@ describe("Antigravity process environment", () => {
     expect(business.GEMINI_API_KEY).toBeUndefined();
     expect(business.GOOGLE_API_KEY).toBeUndefined();
 
-    // Only the Google account method has the `--login` sign-in that works without the keyring.
+    // SSH_CONNECTION is only spoofed when explicitly requested for headless `--login` code flow.
     for (const env of [geminiKey, vertexKey, business]) expect(env.SSH_CONNECTION).toBeUndefined();
     expect(
       spawnFor({ authMethod: "oauth-personal", apiKey: "", gcpProject: "", gcpLocation: "" })
         .SSH_CONNECTION,
+    ).toBeUndefined();
+    expect(
+      spawnFor({
+        authMethod: "oauth-personal",
+        apiKey: "",
+        gcpProject: "",
+        gcpLocation: "",
+        spoofSshConnection: true,
+      }).SSH_CONNECTION,
     ).toBe("127.0.0.1 0 127.0.0.1 0");
+    expect(
+      spawnFor({
+        authMethod: "agent-platform",
+        apiKey: "",
+        gcpProject: "proj",
+        gcpLocation: "us-central1",
+        googleApplicationCredentials: "/instance/service-account.json",
+      }).GOOGLE_APPLICATION_CREDENTIALS,
+    ).toBe("/instance/service-account.json");
   });
 });
 

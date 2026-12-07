@@ -14,7 +14,8 @@ import type {
   ServerProvider,
 } from "@t3tools/contracts";
 import { msg, T, useGT, useMessages, Var } from "gt-react";
-import { lazy, Suspense, useRef, useState } from "react";
+import * as Option from "effect/Option";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { CopyIcon } from "lucide-react";
 
 import { writeTextToClipboard } from "../../hooks/useCopyToClipboard";
@@ -22,6 +23,7 @@ import { isWebUrl } from "../../browser/webUrl";
 import { ensureLocalApi } from "../../localApi";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
+import { usePreparedConnection } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
@@ -29,7 +31,7 @@ import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../
 import { SettingsRow } from "./settingsLayout";
 import { RedactedSensitiveText } from "./RedactedSensitiveText";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
-import { readProviderAuthCallbackMode } from "./providerSignInRouting";
+import { isLocalConnection, readProviderAuthCallbackMode } from "./providerSignInRouting";
 
 const ProviderAuthTerminal = lazy(() => import("./ProviderAuthTerminal"));
 
@@ -60,6 +62,10 @@ export function ProviderAuthenticationSection({
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
   const pendingRef = useRef(false);
+  const receivingCallback = useRef<string | null>(null);
+  const localEnvironment = isLocalConnection(
+    Option.getOrNull(usePreparedConnection(environmentId)),
+  );
   const terminalQueue = useRef<ProviderAuthRespondInput[]>([]);
   const terminalSending = useRef(false);
   const auth = query.data;
@@ -112,6 +118,22 @@ export function ProviderAuthenticationSection({
     interaction?.type === "browser" || interaction?.type === "deviceCode"
       ? interaction.url
       : auth?.authorizationUrl;
+  const usesDesktopRemoteCallback =
+    !localEnvironment &&
+    window.desktopBridge?.receiveProviderAuthCallback !== undefined &&
+    auth?.phase === "waiting" &&
+    Boolean(auth?.flowId) &&
+    interaction?.type === "browser" &&
+    interaction.acceptsCallback === true;
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- cancels the desktop loopback callback listener when the sign-in URL changes or unmounts
+  useEffect(() => {
+    if (!usesDesktopRemoteCallback || !url || !window.desktopBridge) return;
+    return () => {
+      if (receivingCallback.current === url) receivingCallback.current = null;
+      void window.desktopBridge?.cancelProviderAuthCallback(url).catch(() => undefined);
+    };
+  }, [usesDesktopRemoteCallback, url]);
 
   async function run(command: () => Promise<AtomCommandResult<unknown, unknown>>) {
     if (pendingRef.current) return false;
@@ -164,7 +186,37 @@ export function ProviderAuthenticationSection({
         return;
       }
       if (pending) pending.location.href = url;
-      else await ensureLocalApi().shell.openExternal(url);
+      else if (
+        usesDesktopRemoteCallback &&
+        auth?.flowId &&
+        window.desktopBridge?.receiveProviderAuthCallback
+      ) {
+        const receive = window.desktopBridge.receiveProviderAuthCallback;
+        if (receivingCallback.current === url) {
+          await ensureLocalApi().shell.openExternal(url);
+          return;
+        }
+        receivingCallback.current = url;
+        let callbackUrl: string | undefined;
+        let receiveFailed = false;
+        try {
+          callbackUrl = await receive(url);
+        } catch {
+          if (receivingCallback.current !== url) return;
+          receivingCallback.current = null;
+          receiveFailed = true;
+        }
+        if (receiveFailed || callbackUrl === undefined) {
+          setError(gt`Could not open the sign-in page. Copy the link and open it in your browser.`);
+          return;
+        }
+        if (receivingCallback.current !== url) return;
+        receivingCallback.current = null;
+        const flowId = auth.flowId;
+        await run(() => complete({ environmentId, input: { instanceId, flowId, callbackUrl } }));
+      } else {
+        await ensureLocalApi().shell.openExternal(url);
+      }
       setError(null);
     } catch {
       pending?.close();

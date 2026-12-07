@@ -100,7 +100,18 @@ export const CursorDriver: ProviderDriver<
     const path = yield* Path.Path;
     const httpClient = yield* HttpClient.HttpClient;
     const sdkRunner = yield* CursorAgentSdk.CursorAgentSdkRunner;
-    const processEnv = yield* mergeProviderInstanceEnvironment(environment);
+    const configuredApiKey = environment?.findLast(
+      (entry) => entry.name.toUpperCase() === "CURSOR_API_KEY" && typeof entry.value === "string",
+    )?.value;
+    const instanceApiKey =
+      typeof configuredApiKey === "string" ? configuredApiKey.trim() || undefined : undefined;
+    const mergedEnv = yield* mergeProviderInstanceEnvironment(environment);
+    const processEnv: NodeJS.ProcessEnv = { ...mergedEnv };
+    if (instanceApiKey === undefined) {
+      for (const key of Object.keys(processEnv)) {
+        if (key.toUpperCase() === "CURSOR_API_KEY") delete processEnv[key];
+      }
+    }
     const continuationIdentity = defaultProviderContinuationIdentity({
       driverKind: DRIVER_KIND,
       instanceId,
@@ -136,7 +147,7 @@ export const CursorDriver: ProviderDriver<
       instanceId,
       displayName: displayName ?? "Grok Build",
       enabled,
-      ...(processEnv.CURSOR_API_KEY ? { apiKey: processEnv.CURSOR_API_KEY } : {}),
+      ...(instanceApiKey ? { apiKey: instanceApiKey } : {}),
       store: credentials.store,
       credentialBinding: credentials.binding,
       onChanged: (signedIn): Effect.Effect<void, ProviderSetupError> =>

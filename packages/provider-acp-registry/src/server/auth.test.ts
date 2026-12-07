@@ -285,7 +285,7 @@ it.effect(
       assert.isTrue(h.closedBeforeTerminal());
       assert.deepEqual(h.terminalSpawn(), {
         shell: "/managed/agent",
-        args: ["--acp", "login"],
+        args: ["login"],
         cwd: "/workspace",
         cols: 80,
         rows: 24,

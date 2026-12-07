@@ -156,7 +156,8 @@ function ManagedCodexSetup({
   const hasSavedAccount = auth?.methods?.some((method) => method.id.startsWith("chatgpt-profile:"));
   const url = auth?.interaction?.type === "browser" ? auth.interaction.url : auth?.authorizationUrl;
   const installation = installQuery.data;
-  const local = isLocalConnection(Option.getOrNull(usePreparedConnection(environmentId)));
+  const preparedConnection = Option.getOrNull(usePreparedConnection(environmentId));
+  const local = isLocalConnection(preparedConnection);
   const options = { reportFailure: false, reportDefect: false };
   const startAuth = useAtomCommand(serverEnvironment.startProviderAuth, options);
   const refreshProviders = useAtomCommand(serverEnvironment.refreshProviders, options);
@@ -197,9 +198,31 @@ function ManagedCodexSetup({
     return controller.signal;
   };
   const abortOperation = () => operation.current?.abort();
-  // Once the card unmounts, nothing may start a sign-in or open a page on its behalf.
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- aborts the in-flight setup or sign-in AbortController on unmount
-  useEffect(() => () => operation.current?.abort(), []);
+  const pendingFlowId =
+    !handoff && auth?.flowId && (auth.phase === "starting" || auth.phase === "waiting")
+      ? auth.flowId
+      : null;
+  const activeFlowRef = useRef<string | null>(null);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- mirrors the active owned flow id so unmount cleanup cancels only an unfinished flow
+  useEffect(() => {
+    activeFlowRef.current = pendingFlowId;
+  }, [pendingFlowId]);
+  // Once the card unmounts, nothing may start a sign-in or open a page on its behalf,
+  // and any pending owned auth flow is cancelled so it does not leak a server lock.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- aborts the in-flight AbortController and cancels any active owned auth flow on unmount
+  useEffect(
+    () => () => {
+      operation.current?.abort();
+      const flowId = activeFlowRef.current;
+      if (flowId) {
+        void cancelAuth({
+          environmentId,
+          input: { instanceId, flowId },
+        }).catch(() => undefined);
+      }
+    },
+    [cancelAuth, environmentId, instanceId],
+  );
   const [autoStartHandled, setAutoStartHandled] = useState(false);
   const installed = installation?.installedVersion != null;
   const authenticated = provider?.auth.status === "authenticated";
@@ -338,7 +361,19 @@ function ManagedCodexSetup({
           return;
         }
         receivingCallback.current = authorizationUrl;
-        const callbackUrl = await receive(authorizationUrl);
+        let callbackUrl: string | undefined;
+        let receiveFailed = false;
+        try {
+          callbackUrl = await receive(authorizationUrl);
+        } catch {
+          if (receivingCallback.current !== authorizationUrl) return;
+          receivingCallback.current = null;
+          receiveFailed = true;
+        }
+        if (receiveFailed || callbackUrl === undefined) {
+          setError(gt`Could not finish sign-in on this computer. Try again.`);
+          return;
+        }
         if (receivingCallback.current !== authorizationUrl) return;
         receivingCallback.current = null;
         await run(() =>
@@ -523,8 +558,14 @@ function ManagedCodexSetup({
     (reconnectEmail ?? gt`Use your ChatGPT subscription.`)
   );
 
+  const trustedReturnOrigins = preparedConnection?.httpBaseUrl
+    ? [window.location.origin, preparedConnection.httpBaseUrl]
+    : [window.location.origin];
   const handoffUrl =
-    needsManualCallback && url && auth?.flowId && providerAuthReturnUrl(returnUrl.toString())
+    needsManualCallback &&
+    url &&
+    auth?.flowId &&
+    providerAuthReturnUrl(returnUrl.toString(), { trustedOrigins: trustedReturnOrigins })
       ? codexAuthHandoffUrl(
           {
             authorizationUrl: url,
@@ -590,7 +631,7 @@ function ManagedCodexSetup({
           <div className="min-w-0 flex-1">
             <Input
               aria-label={gt`ChatGPT sign-in redirect URL`}
-              type="password"
+              type="text"
               autoComplete="off"
               placeholder={gt`Paste the URL from the sign-in tab`}
               value={callbackUrl}
@@ -753,6 +794,16 @@ function ManagedCodexSetup({
                 >
                   <T>Disconnect</T>
                 </Button>
+                {allowExistingCli ? (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    disabled={readOnly || busy}
+                    onClick={() => onModeChange("existing")}
+                  >
+                    <T>Use existing CLI</T>
+                  </Button>
+                ) : null}
               </>
             ) : (
               <>

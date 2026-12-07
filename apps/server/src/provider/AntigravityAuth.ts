@@ -116,6 +116,7 @@ export interface AntigravityAuthOptions<
   /** Undefined when the runtime signs in through ACP `authenticate` and T3's browser helper. */
   readonly codeLogin?: (input: {
     readonly onAuthorizationUrl: (url: string) => Effect.Effect<void, AcpErrors.AcpError>;
+    readonly callbackMode?: "server" | "client" | undefined;
   }) => Effect.Effect<
     AntigravityCodeLogin | undefined,
     AcpErrors.AcpError | ProviderSetupError,
@@ -336,13 +337,18 @@ export const makeAntigravityAuth = Effect.fn("makeAntigravityAuth")(function* <
     );
 
   const runSignIn = Effect.fn("AntigravityAuth.runSignIn")(
-    function* (flow: AuthFlow, stopSessions: Effect.Effect<void, ProviderSetupError>) {
+    function* (
+      flow: AuthFlow,
+      stopSessions: Effect.Effect<void, ProviderSetupError>,
+      callbackMode: "server" | "client" | undefined,
+    ) {
       yield* stopSessions.pipe(Effect.ensuring(stopOwnedProcesses));
       const signedIn = yield* Effect.scoped(
         Effect.gen(function* () {
           const login = yield* (
             options.codeLogin?.({
               onAuthorizationUrl: (url) => receiveAuthorizationUrl(flow, url, "code"),
+              callbackMode,
             }) ?? Effect.undefined
           );
           if (login === undefined) return false;
@@ -377,7 +383,7 @@ export const makeAntigravityAuth = Effect.fn("makeAntigravityAuth")(function* <
       );
       yield* options.onAuthenticated(started, runtime);
     },
-    (effect, flow, _stopSessions) =>
+    (effect, flow, _stopSessions, _callbackMode) =>
       effect.pipe(
         Effect.scoped,
         Effect.timeoutOrElse({
@@ -446,7 +452,7 @@ export const makeAntigravityAuth = Effect.fn("makeAntigravityAuth")(function* <
   });
 
   const controller: ProviderAuthController = {
-    start: (ownerSessionId, stopSessions = Effect.void) =>
+    start: (ownerSessionId, stopSessions = Effect.void, _methodId, _returnUrl, callbackMode) =>
       lock.withPermits(1)(
         Effect.uninterruptible(
           Effect.gen(function* () {
@@ -487,7 +493,7 @@ export const makeAntigravityAuth = Effect.fn("makeAntigravityAuth")(function* <
             activeFlow = flow;
             operation = "auth";
             yield* publishFlow(flow, state);
-            flow.fiber = yield* runSignIn(flow, stopSessions).pipe(
+            flow.fiber = yield* runSignIn(flow, stopSessions, callbackMode).pipe(
               Effect.interruptible,
               Effect.forkIn(instanceScope),
             );
