@@ -152,6 +152,7 @@ export function useThreadPicks(ref: ThreadRef | null) {
   const options = buildModelOptions(config, selection, projectId);
   const current = findModelOption(config, options, selection);
   return {
+    hasShell: shell !== null,
     config,
     projectId,
     options,
@@ -516,7 +517,7 @@ function ContextBreakdownRow(props: {
         </Text>
       </View>
       {props.detail ? (
-        <Text fontSize={11} color={theme.muted} textAlign="end" numberOfLines={1}>
+        <Text fontSize={11} color={theme.muted} textAlign="end">
           {props.detail}
         </Text>
       ) : null}
@@ -922,7 +923,9 @@ function ModelPickerContent() {
   const draftTarget = isDraftTarget(target) ? target : null;
   const threadPicks = useThreadPicks(threadTarget);
   const thread = useAtomValue(
-    threadTarget ? environmentThreadDetails.quietThreadAtom(threadTarget) : NO_QUIET_THREAD,
+    threadTarget && threadPicks.hasShell
+      ? environmentThreadDetails.quietThreadAtom(threadTarget)
+      : NO_QUIET_THREAD,
   );
   const contextBreakdown = deriveThreadContextWindowBreakdown(thread?.projection);
   const draftConfig = useAtomValue(
@@ -1140,8 +1143,13 @@ function ModelPickerContent() {
     contextSignature,
   ].join("\0");
   const availableHeight = sheetSize.height - insets.top - insets.bottom;
-  const pinsOptions = !searching && availableHeight >= PINNED_OPTIONS_MIN_HEIGHT;
-  const pinnedMaxDetailsHeight = Math.max(100, Math.min(220, Math.floor(availableHeight * 0.28)));
+  const minPinnedHeight =
+    contextBreakdown !== null ? PINNED_OPTIONS_MIN_HEIGHT + 180 : PINNED_OPTIONS_MIN_HEIGHT;
+  const pinsOptions = !searching && availableHeight >= minPinnedHeight;
+  const pinnedMaxDetailsHeight = Math.max(
+    88,
+    Math.min(200, Math.floor((availableHeight - 360) * 0.5)),
+  );
 
   const optionsState: OptionsState = {
     descriptors,
@@ -1371,8 +1379,10 @@ function ModelPickerContent() {
 let native: T3UIKit | undefined;
 const uikit = () => (native ??= new T3UIKit());
 let sheet: ViewController | undefined;
+let presentationToken = 0;
 
 function presentModelSheet(target: PickerTarget): void {
+  const token = ++presentationToken;
   appAtomRegistry.set(targetAtom, target);
   appAtomRegistry.set(queryAtom, "");
   appAtomRegistry.set(railAtom, null);
@@ -1393,7 +1403,12 @@ function presentModelSheet(target: PickerTarget): void {
     mNow(msg("Model")),
     mNow(msg("Find a model")),
     (text) => appAtomRegistry.set(queryAtom, text),
-    () => appAtomRegistry.set(queryAtom, ""),
+    () => {
+      if (presentationToken !== token) return;
+      appAtomRegistry.set(queryAtom, "");
+      appAtomRegistry.set(targetAtom, null);
+      appAtomRegistry.set(contextExpandedAtom, false);
+    },
   );
 }
 
