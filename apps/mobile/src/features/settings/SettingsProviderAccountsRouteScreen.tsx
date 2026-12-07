@@ -234,6 +234,7 @@ function ProviderAccount({
     state?.methods === undefined;
   const needsExternalSetup =
     provider.enabled &&
+    provider.installed &&
     !active &&
     !signedIn &&
     !isFreeOnly &&
@@ -349,12 +350,12 @@ function ProviderAccount({
             ? gt`Free models ready · Sign in for Zen & Go`
             : isDiscovering
               ? gt`Discovering sign-in methods…`
-              : needsExternalSetup
-                ? gt`No in-app sign-in advertised. Follow the provider's docs to finish setup.`
-                : !provider.installed
-                  ? installState?.phase === "failed" && installState.message
-                    ? installState.message
-                    : gt`Not installed`
+              : !provider.installed
+                ? installState?.phase === "failed" && installState.message?.trim()
+                  ? installState.message.trim()
+                  : gt`Not installed`
+                : needsExternalSetup
+                  ? gt`No in-app sign-in advertised. Follow the provider's docs to finish setup.`
                   : usesCredentials
                     ? gt`Connect to load models`
                     : primaryMethod && methods.length > 1

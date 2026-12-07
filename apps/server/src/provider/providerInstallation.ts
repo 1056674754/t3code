@@ -308,6 +308,13 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
               "This instance's database is still on OpenCode 1. Managed installation installs OpenCode 2, which converts the database in place; upgrade OpenCode manually when ready to migrate.",
           });
         }
+        if (targetDbGeneration === "unknown") {
+          return yield* new OpenCodeInstallation.OpenCodeInstallationError({
+            operation: "install",
+            detail:
+              "This instance's OpenCode database exists but could not be inspected (it may be locked by a running OpenCode process or unreadable). Close any running OpenCode processes and retry.",
+          });
+        }
         if (hasManagedBinary) return;
 
         const allInstances = yield* instances.listInstances;
@@ -368,6 +375,13 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
               operation: "install",
               detail:
                 "An enabled OpenCode instance sharing this database is still on OpenCode 1. Upgrade OpenCode manually when ready to migrate.",
+            });
+          }
+          if (peer.dbGeneration === "unknown") {
+            return yield* new OpenCodeInstallation.OpenCodeInstallationError({
+              operation: "install",
+              detail:
+                "An enabled OpenCode instance's database exists but could not be inspected (it may be locked by a running OpenCode process or unreadable). Close any running OpenCode processes and retry.",
             });
           }
           executablesToCheck.push({ env: peer.env, binaryPath: peer.binaryPath });

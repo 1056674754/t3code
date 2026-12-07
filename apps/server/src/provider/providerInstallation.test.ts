@@ -517,6 +517,122 @@ describe("provider installation routing", () => {
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
+  it.effect("refuses managed OpenCode 2 install when target database cannot be inspected", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const dataHome = yield* fs.makeTempDirectoryScoped({ prefix: "t3-opencode-unknown-db-" });
+      const dbDir = path.join(dataHome, "opencode");
+      yield* fs.makeDirectory(dbDir, { recursive: true });
+      yield* fs.writeFileString(path.join(dbDir, "opencode.db"), "not a sqlite database");
+      const id = ProviderInstanceId.make("opencode");
+      const harness = yield* makeHarness({
+        openCodeLocalGeneration: "absent",
+        instance: instance(ProviderDriverKind.make("opencode"), id),
+        settings: {
+          providerInstances: {
+            [id]: {
+              driver: ProviderDriverKind.make("opencode"),
+              config: {},
+              environment: [{ name: "XDG_DATA_HOME", value: dataHome, sensitive: false }],
+            },
+          },
+        },
+      });
+      const error = yield* Effect.flip(harness.router.start({ instanceId: id }));
+      assert.include(error.detail, "could not be inspected");
+      assert.include(error.detail, "Close any running OpenCode processes");
+      assert.deepEqual(harness.calls, []);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "refuses managed OpenCode 2 install when an enabled default-binary peer database cannot be inspected",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const targetDataHome = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-opencode-target-db-",
+        });
+        const peerDataHome = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-opencode-peer-unknown-db-",
+        });
+        const peerDbDir = path.join(peerDataHome, "opencode");
+        yield* fs.makeDirectory(peerDbDir, { recursive: true });
+        yield* fs.writeFileString(path.join(peerDbDir, "opencode.db"), "not a sqlite database");
+        const id = ProviderInstanceId.make("opencode");
+        const peerId = ProviderInstanceId.make("opencode-peer");
+        const harness = yield* makeHarness({
+          openCodeLocalGeneration: "absent",
+          instance: instance(ProviderDriverKind.make("opencode"), id),
+          others: [
+            Object.assign(instance(ProviderDriverKind.make("opencode"), peerId), { enabled: true }),
+          ],
+          settings: {
+            providerInstances: {
+              [id]: {
+                driver: ProviderDriverKind.make("opencode"),
+                config: {},
+                environment: [{ name: "XDG_DATA_HOME", value: targetDataHome, sensitive: false }],
+              },
+              [peerId]: {
+                driver: ProviderDriverKind.make("opencode"),
+                config: {},
+                environment: [{ name: "XDG_DATA_HOME", value: peerDataHome, sensitive: false }],
+              },
+            },
+          },
+        });
+        const error = yield* Effect.flip(harness.router.start({ instanceId: id }));
+        assert.include(error.detail, "could not be inspected");
+        assert.deepEqual(harness.calls, []);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "allows managed OpenCode 2 install when an enabled custom-binary peer with its own database cannot be inspected",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const targetDataHome = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-opencode-target-db-",
+        });
+        const peerDataHome = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-opencode-custom-unknown-db-",
+        });
+        const peerDbDir = path.join(peerDataHome, "opencode");
+        yield* fs.makeDirectory(peerDbDir, { recursive: true });
+        yield* fs.writeFileString(path.join(peerDbDir, "opencode.db"), "not a sqlite database");
+        const id = ProviderInstanceId.make("opencode");
+        const peerId = ProviderInstanceId.make("opencode-custom");
+        const harness = yield* makeHarness({
+          openCodeLocalGeneration: "absent",
+          instance: instance(ProviderDriverKind.make("opencode"), id),
+          others: [
+            Object.assign(instance(ProviderDriverKind.make("opencode"), peerId), { enabled: true }),
+          ],
+          settings: {
+            providerInstances: {
+              [id]: {
+                driver: ProviderDriverKind.make("opencode"),
+                config: {},
+                environment: [{ name: "XDG_DATA_HOME", value: targetDataHome, sensitive: false }],
+              },
+              [peerId]: {
+                driver: ProviderDriverKind.make("opencode"),
+                config: { binaryPath: "/opt/opencode-custom/bin/opencode" },
+                environment: [{ name: "XDG_DATA_HOME", value: peerDataHome, sensitive: false }],
+              },
+            },
+          },
+        });
+        yield* harness.router.start({ instanceId: id });
+        assert.deepEqual(harness.calls, ["opencode-start"]);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
   it.effect.each([
     { label: "fresh install", openCodeManagedBinary: null, openCodeLocalGeneration: "absent" },
     { label: "existing local v2", openCodeManagedBinary: null, openCodeLocalGeneration: "v2" },

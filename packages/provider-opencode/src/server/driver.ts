@@ -74,7 +74,7 @@ import { OpenCodeManagedBinary } from "./OpenCodeManagedBinary.ts";
 import { detectOpenCodeDatabaseGeneration, resolveOpenCodeDatabasePath } from "./database.ts";
 import * as OpenCode2Client from "./v2/OpenCode2Client.ts";
 import * as OpenCode2Server from "./v2/OpenCode2Server.ts";
-import { makeOpenCode2Auth } from "./v2/auth.ts";
+import { makeOpenCode2Auth, type OpenCode2Auth } from "./v2/auth.ts";
 import { replaceOutdatedService } from "./v2/OpenCode2Service.ts";
 import {
   defaultProviderContinuationIdentity,
@@ -105,6 +105,7 @@ const DRIVER_KIND = ProviderDriverKind.make("opencode");
 interface SharedCredentialPeer {
   readonly instanceId: ProviderInstanceId;
   readonly refresh: Effect.Effect<void>;
+  readonly auth: OpenCode2Auth["controller"];
 }
 
 const sharedCredentialPeers = new WeakMap<object, Map<string, Set<SharedCredentialPeer>>>();
@@ -436,15 +437,23 @@ export const OpenCodeDriver: ProviderDriver<
           : runtimeProbe.get,
       ),
     );
+    let cachedMaintenanceBinaryPath: string | undefined;
     const resolveMaintenance = (options?: { readonly fresh?: boolean }) =>
       !effectiveConfig.enabled
         ? Effect.succeed(noUpdate)
-        : options?.fresh === true
-          ? runtimeProbe.refresh.pipe(
-              Effect.ignore,
-              Effect.andThen(cachedMaintenance({ fresh: true })),
-            )
-          : cachedMaintenance();
+        : Effect.gen(function* () {
+            const currentBinaryPath = yield* resolveBinaryPath;
+            const pathChanged =
+              cachedMaintenanceBinaryPath !== undefined &&
+              cachedMaintenanceBinaryPath !== currentBinaryPath;
+            const fresh = options?.fresh === true || pathChanged;
+            if (fresh) {
+              yield* runtimeProbe.refresh.pipe(Effect.ignore);
+            }
+            const capabilities = yield* cachedMaintenance({ fresh });
+            cachedMaintenanceBinaryPath = currentBinaryPath;
+            return capabilities;
+          });
     const openCodeV1Adapter = yield* OpenCodeAdapterV2.OpenCodeAdapterV2Driver.create({
       instanceId,
       displayName,
@@ -719,22 +728,56 @@ export const OpenCodeDriver: ProviderDriver<
     const rawOpenCode2TextGeneration = yield* OpenCode2TextGeneration.make().pipe(
       Effect.provideService(OpenCode2Server.OpenCode2Server, openCode2Server),
     );
-    const protectOpenCode2TextGeneration = <A>(
-      operation: string,
-      effect: Effect.Effect<A, TextGenerationError>,
-    ) =>
-      openCode2Auth.controller.withAccess!(effect).pipe(
-        Effect.scoped,
-        Effect.mapError((cause) =>
-          isTextGenerationError(cause)
-            ? cause
-            : new TextGenerationError({
-                operation,
-                detail: "detail" in cause ? cause.detail : "OpenCode text generation failed.",
-                cause,
-              }),
+    const protectOpenCode2TextGeneration = Effect.fn(
+      "OpenCodeDriver.protectOpenCode2TextGeneration",
+    )(
+      function* <A>(_operation: string, effect: Effect.Effect<A, TextGenerationError>) {
+        const registered = sharedCredentialPeers.get(host)?.get(credentialBinding.key);
+        const peerAuths = new Map<ProviderInstanceId, OpenCode2Auth["controller"]>([
+          [instanceId, openCode2Auth.controller],
+        ]);
+        if (registered) {
+          for (const peer of registered) {
+            peerAuths.set(peer.instanceId, peer.auth);
+          }
+        }
+        const orderedPeers = Array.from(peerAuths.entries()).toSorted(([left], [right]) =>
+          left < right ? -1 : left > right ? 1 : 0,
+        );
+        for (const [, peerAuth] of orderedPeers) {
+          if (peerAuth.isChangingCredentials && (yield* peerAuth.isChangingCredentials)) {
+            return yield* new ProviderSetupError({
+              instanceId,
+              operation: "session",
+              detail: "Provider sign-in is changing. Try again after it finishes.",
+            });
+          }
+        }
+        let admitted: Effect.Effect<A, TextGenerationError | ProviderSetupError, Scope.Scope> =
+          effect;
+        // Acquire peer access gates in deterministic instanceId order so sibling credential
+        // changes block and interrupt shared text generation without lock-order cycles.
+        for (const [, peerAuth] of orderedPeers.toReversed()) {
+          if (peerAuth.withAccess) {
+            admitted = peerAuth.withAccess(admitted);
+          }
+        }
+        return yield* admitted;
+      },
+      (self, operation) =>
+        self.pipe(
+          Effect.scoped,
+          Effect.mapError((cause) =>
+            isTextGenerationError(cause)
+              ? cause
+              : new TextGenerationError({
+                  operation,
+                  detail: "detail" in cause ? cause.detail : "OpenCode text generation failed.",
+                  cause,
+                }),
+          ),
         ),
-      );
+    );
     const guardedOpenCode2TextGeneration: ProviderTextGeneration = {
       generateCommitMessage: (input) =>
         protectOpenCode2TextGeneration(
@@ -817,80 +860,85 @@ export const OpenCodeDriver: ProviderDriver<
         })),
       ),
     );
-    const checkProvider = Effect.all(
-      {
-        // A configured loopback server reports its running version. Probe the local
-        // CLI separately so a completed npm update is not mistaken for a failure
-        // while that independently managed server still runs the previous binary.
-        installedVersion:
-          effectiveConfig.enabled && isLocalOpenCodeServerUrl(effectiveConfig.serverUrl)
-            ? probeOpenCodeBinary(
-                effectiveConfig.binaryPath,
-                providerProbeEnvironment(processEnv),
-              ).pipe(
-                Effect.map((probed) => probed.version),
-                Effect.orElseSucceed(() => undefined),
-              )
-            : Effect.void,
-        provider: checkOpenCodeProviderStatus(
-          effectiveConfig,
-          host.paths.cwd,
-          runtimeProbe.refresh,
-          loadOpenCode2Models,
-          processEnv,
-          host.compatibility,
-        ).pipe(
-          Effect.annotateLogs({ providerInstanceId: instanceId }),
-          Effect.annotateSpans({ providerInstanceId: instanceId }),
-        ),
-        usageLimits: checkUsageLimits,
-      },
-      { concurrency: "unbounded" },
-    ).pipe(
-      Effect.flatMap(({ provider, usageLimits, installedVersion }) =>
-        Effect.gen(function* () {
-          const probed = Option.getOrUndefined(yield* runtimeProbe.lastSuccess);
-          const isV1 = probed?.generation === "v1";
-          const isV2 = probed?.generation === "v2";
-          const hasV1Database = yield* isUnmigratedV1Database;
-          const authSummary =
-            isV2 && provider.enabled && provider.installed
-              ? yield* openCode2Auth.readAuthSummary
-              : null;
-          const auth =
-            authSummary !== null
-              ? authSummary.connectedCount > 0
-                ? {
-                    ...provider.auth,
-                    status: "authenticated" as const,
-                    type: "opencode",
-                    label: authSummary.labels.join(", "),
-                    canLogout: authSummary.canLogout,
-                  }
-                : provider.status === "ready"
-                  ? {
-                      ...provider.auth,
-                      type: "opencode-free",
-                      label: "Free models",
-                      canLogout: false,
-                    }
-                  : {
-                      ...provider.auth,
-                      canLogout: false,
-                    }
-              : provider.auth;
-          return {
-            ...provider,
-            auth,
-            setup: {
-              canAuthenticate: effectiveConfig.enabled && provider.installed && isV2,
-              canInstall: !isV1 && !hasV1Database && canInstallManaged,
-            },
-            usageLimits,
-            ...(installedVersion === undefined ? {} : { installedVersion }),
-          };
-        }),
-      ),
+    const checkProvider = Effect.gen(function* () {
+      let latestProbed: ProbedOpenCode | undefined;
+      const { provider, usageLimits, installedVersion } = yield* Effect.all(
+        {
+          // A configured loopback server reports its running version. Probe the local
+          // CLI separately so a completed npm update is not mistaken for a failure
+          // while that independently managed server still runs the previous binary.
+          installedVersion:
+            effectiveConfig.enabled && isLocalOpenCodeServerUrl(effectiveConfig.serverUrl)
+              ? probeOpenCodeBinary(
+                  effectiveConfig.binaryPath,
+                  providerProbeEnvironment(processEnv),
+                ).pipe(
+                  Effect.map((probed) => probed.version),
+                  Effect.orElseSucceed(() => undefined),
+                )
+              : Effect.void,
+          provider: checkOpenCodeProviderStatus(
+            effectiveConfig,
+            host.paths.cwd,
+            runtimeProbe.refresh.pipe(
+              Effect.tap((probed) =>
+                Effect.sync(() => {
+                  latestProbed = probed;
+                }),
+              ),
+            ),
+            loadOpenCode2Models,
+            processEnv,
+            host.compatibility,
+          ).pipe(
+            Effect.annotateLogs({ providerInstanceId: instanceId }),
+            Effect.annotateSpans({ providerInstanceId: instanceId }),
+          ),
+          usageLimits: checkUsageLimits,
+        },
+        { concurrency: "unbounded" },
+      );
+      const probed = latestProbed ?? Option.getOrUndefined(yield* runtimeProbe.lastSuccess);
+      const isV1 = probed?.generation === "v1";
+      const isV2 = probed?.generation === "v2";
+      const hasV1Database = yield* isUnmigratedV1Database;
+      const authSummary =
+        isV2 && provider.enabled && provider.installed
+          ? yield* openCode2Auth.readAuthSummary
+          : null;
+      const auth =
+        authSummary !== null
+          ? authSummary.connectedCount > 0
+            ? {
+                ...provider.auth,
+                status: "authenticated" as const,
+                type: "opencode",
+                label: authSummary.labels.join(", "),
+                canLogout: authSummary.canLogout,
+              }
+            : provider.status === "ready"
+              ? {
+                  ...provider.auth,
+                  type: "opencode-free",
+                  label: "Free models",
+                  canLogout: false,
+                }
+              : {
+                  ...provider.auth,
+                  canLogout: false,
+                }
+          : provider.auth;
+      return {
+        ...provider,
+        auth,
+        setup: {
+          canAuthenticate: effectiveConfig.enabled && provider.installed && isV2,
+          canInstall: !isV1 && !hasV1Database && canInstallManaged,
+        },
+        usageLimits,
+        ...(installedVersion === undefined ? {} : { installedVersion }),
+      };
+    }).pipe(
       Effect.map(stampIdentity),
       Effect.provideService(OpenCodeServerOwner.OpenCodeServerOwner, serverOwner),
       Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, openCodeRuntime),
@@ -1097,6 +1145,7 @@ export const OpenCodeDriver: ProviderDriver<
 
     const peerEntry: SharedCredentialPeer = {
       instanceId,
+      auth: openCode2Auth.controller,
       refresh: !effectiveConfig.enabled
         ? Effect.void
         : (openCode2Auth.controller.refreshMethods ?? Effect.void).pipe(

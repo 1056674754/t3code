@@ -29,7 +29,7 @@ import { GroupedRow, GroupedSection } from "../../ui/Grouped.tsx";
 import { OpenLink } from "../../ui/OpenLink.tsx";
 import { Pressable } from "../../ui/Pressable.tsx";
 import { useTheme } from "../../ui/theme.ts";
-import { copyText, showAlert } from "../../ui/uikit.ts";
+import { copyText, promptSecrets, showAlert } from "../../ui/uikit.ts";
 import { AddClaudeAccount, ClaudeAccount } from "./ClaudeAccounts.tsx";
 import { CLAUDE_DRIVER } from "./claudeAccounts.ts";
 import { ActionRow, FieldRow, Note, SettingsPage, TextBlock } from "./controls.tsx";
@@ -172,6 +172,8 @@ function ProviderAccount(props: {
       : null;
   const [pending, setPending] = useState(false);
   const pendingRef = useRef(false);
+  const [prompting, setPrompting] = useState(false);
+  const promptingRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const [consented, setConsented] = useState<string | null>(null);
   const [copiedCodeId, setCopiedCodeId] = useState<string | null>(null);
@@ -204,6 +206,7 @@ function ProviderAccount(props: {
     state?.methods === undefined;
   const needsExternalSetup =
     provider.enabled &&
+    provider.installed &&
     !active &&
     !signedIn &&
     !isFreeOnly &&
@@ -221,7 +224,7 @@ function ProviderAccount(props: {
     signedIn &&
     !isFreeOnly &&
     (provider.auth.canLogout ?? provider.setup?.canAuthenticate) === true;
-  const disabled = pending || authError !== null || discovering || state === null;
+  const disabled = pending || prompting || authError !== null || discovering || state === null;
   const url: string | null =
     (interaction?.type === "browser" || interaction?.type === "deviceCode"
       ? interaction.url
@@ -357,17 +360,59 @@ function ProviderAccount(props: {
             ? m(msg("Free models ready · Sign in for Zen & Go"))
             : discovering
               ? m(msg("Discovering sign-in methods…"))
-              : needsExternalSetup
-                ? m(
-                    msg(
-                      "No in-app sign-in advertised. Follow the provider's docs to finish setup.",
-                    ),
-                  )
-                : !provider.installed
-                  ? installState?.phase === "failed" && installState.message
-                    ? installState.message
-                    : m(msg("Not installed"))
+              : !provider.installed
+                ? installState?.phase === "failed" && installState.message?.trim()
+                  ? installState.message.trim()
+                  : m(msg("Not installed"))
+                : needsExternalSetup
+                  ? m(
+                      msg(
+                        "No in-app sign-in advertised. Follow the provider's docs to finish setup.",
+                      ),
+                    )
                   : m(msg("Not signed in"));
+
+  const credentialFields = interaction?.type === "credentials" ? interaction.fields : [];
+  const visibleCredentialFields = credentialFields.filter((entry) => !entry.secret);
+  const secretCredentialFields = credentialFields.filter((entry) => entry.secret);
+  const submitCredentials = async () => {
+    if (secretCredentialFields.length === 0) {
+      const sent = await send({ type: "credentials", values: fields });
+      if (sent) setValues({ id: "", fields: {} });
+      return;
+    }
+    if (promptingRef.current || pendingRef.current) return;
+    promptingRef.current = true;
+    setPrompting(true);
+    let entered: ReadonlyArray<string> | undefined;
+    try {
+      entered = await promptSecrets({
+        title: name,
+        message: state?.message?.trim() ?? "",
+        fields: secretCredentialFields.map((entry) => ({
+          label: entry.label,
+          placeholder: entry.label,
+          secure: entry.secret,
+        })),
+        confirmText: m(msg("Connect")),
+      });
+    } catch {
+      setError(m(msg("Could not update provider sign-in.")));
+      return;
+    } finally {
+      promptingRef.current = false;
+      setPrompting(false);
+    }
+    if (entered === undefined) return;
+    const secretValues = Object.fromEntries(
+      secretCredentialFields.map((entry, index) => [entry.name, entered[index] ?? ""]),
+    );
+    const sent = await send({
+      type: "credentials",
+      values: { ...fields, ...secretValues },
+    });
+    if (sent) setValues({ id: "", fields: {} });
+  };
 
   const signOut = async () => {
     const choice = await showAlert(
@@ -497,7 +542,7 @@ function ProviderAccount(props: {
       ) : null}
       {interaction?.type === "credentials" ? (
         <>
-          {interaction.fields.map((entry) => (
+          {visibleCredentialFields.map((entry) => (
             <FieldRow
               key={`${draftId}:${entry.name}`}
               placeholder={entry.label}
@@ -506,14 +551,16 @@ function ProviderAccount(props: {
             />
           ))}
           <ActionRow
-            icon="person.crop.circle"
-            title={m(msg("Connect"))}
-            disabled={disabled}
-            onPress={() =>
-              void send({ type: "credentials", values: fields }).then((sent) => {
-                if (sent) setValues({ id: "", fields: {} });
-              })
+            icon={secretCredentialFields.length > 0 ? "lock" : "person.crop.circle"}
+            title={
+              secretCredentialFields.length > 0 && visibleCredentialFields.length === 0
+                ? secretCredentialFields.length > 1
+                  ? m(msg("Enter values securely"))
+                  : m(msg("Enter securely"))
+                : m(msg("Connect"))
             }
+            disabled={disabled}
+            onPress={() => void submitCredentials()}
           />
         </>
       ) : null}

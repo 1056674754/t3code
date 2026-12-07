@@ -29,8 +29,10 @@ import type * as OpenCode2Server from "./OpenCode2Server.ts";
 const MAX_AUTH_METHODS = 32;
 const MAX_FORM_FIELDS = 16;
 const MAX_INTERACTION_ID_LENGTH = 128;
+const MAX_USER_CODE_LENGTH = 256;
 const POLL_INTERVAL_MS = 1_500;
 const DISCOVERY_TIMEOUT = "15 seconds";
+const AUTH_RPC_TIMEOUT = "30 seconds";
 const AUTH_DEFAULT_EXPIRES_MS = 10 * 60_000;
 
 const isSetupError = Schema.is(ProviderSetupError);
@@ -71,7 +73,9 @@ function isOpenCodeConsoleIntegration(id: string): boolean {
 function validHttpUrl(value: string | null | undefined): string | null {
   if (!value) return null;
   const trimmed = value.trim();
-  if (trimmed.length === 0 || trimmed.length > 16_384) return null;
+  if (trimmed.length === 0 || trimmed.length > 16_384 || !/^https?:\/\//i.test(trimmed)) {
+    return null;
+  }
   const parsed = URL.parse(trimmed);
   if (parsed === null || (parsed.protocol !== "http:" && parsed.protocol !== "https:")) {
     return null;
@@ -110,7 +114,10 @@ function extractDeviceUserCode(
     /(?:enter(?:\s+the)?\s+code|verification\s+code|one-time\s+code|code)\s*[:#-]?\s*[`"']?([A-Z0-9]{3,}(?:-[A-Z0-9]{3,})+|[A-Z0-9]{6,16})[`"']?/i.exec(
       instructions,
     );
-  if (labeled?.[1]) return labeled[1].trim();
+  if (labeled?.[1]) {
+    const labeledCode = labeled[1].trim();
+    return labeledCode.length <= MAX_USER_CODE_LENGTH ? labeledCode : null;
+  }
   const dashed = /\b([A-Z0-9]{4}-[A-Z0-9]{4})\b/.exec(instructions);
   if (dashed?.[1]) return dashed[1].trim();
   return null;
@@ -129,7 +136,9 @@ function encodeMethodId(
 ): string | null {
   const raw =
     method.type === "key" ? `key:${integrationId}` : `${method.type}:${integrationId}:${method.id}`;
-  return raw.length > 0 && raw.length <= MAX_INTERACTION_ID_LENGTH ? raw : null;
+  return raw === raw.trim() && raw.length > 0 && raw.length <= MAX_INTERACTION_ID_LENGTH
+    ? raw
+    : null;
 }
 
 function formatMethodLabel(
@@ -189,8 +198,13 @@ function isSupportedForm(fields: Form.Fields | undefined, includeApiKey: boolean
       return false;
     }
     if (field.key === "key" && includeApiKey) continue;
-    const trimmedKey = field.key.trim();
-    if (trimmedKey.length === 0 || trimmedKey.length > MAX_INTERACTION_ID_LENGTH) return false;
+    if (
+      field.key !== field.key.trim() ||
+      field.key.length === 0 ||
+      field.key.length > MAX_INTERACTION_ID_LENGTH
+    ) {
+      return false;
+    }
     visibleCount += 1;
     if (visibleCount > MAX_FORM_FIELDS) return false;
   }
@@ -268,6 +282,13 @@ function credentialFieldsFromForm(
     if (field.type === "external" || field.hidden === true) continue;
     if (field.type !== "string" && field.type !== "number" && field.type !== "integer") continue;
     if (field.key === "key" && includeApiKey) continue;
+    if (
+      field.key !== field.key.trim() ||
+      field.key.length === 0 ||
+      field.key.length > MAX_INTERACTION_ID_LENGTH
+    ) {
+      continue;
+    }
     const label = (field.title ?? field.description ?? field.key).trim() || field.key;
     const secret =
       /key|token|secret|password/i.test(field.key) || /key|token|secret|password/i.test(label);
@@ -442,6 +463,34 @@ export const makeOpenCode2Auth = Effect.fn("makeOpenCode2Auth")(function* (optio
         ...(hasDiscovered ? { methods: discoveredMethods.map((entry) => entry.descriptor) } : {}),
       },
     });
+
+  const publishIfActive = (flow: ActiveFlow, patch: Partial<ProviderAuthState>) =>
+    gate.withPermit(
+      Effect.gen(function* () {
+        if (activeFlow !== flow) return false;
+        yield* publish(flow.ownerSessionId, baseState(patch));
+        return true;
+      }),
+    );
+
+  const publishActiveOrCancel = (flow: ActiveFlow, patch: Partial<ProviderAuthState>) =>
+    publishIfActive(flow, patch).pipe(
+      Effect.flatMap((published) =>
+        published ? Effect.void : Effect.fail(setupError("start", "Sign-in was cancelled.")),
+      ),
+    );
+
+  const withRpcTimeout = <A, E, R>(
+    effect: Effect.Effect<A, E, R>,
+    operationName: string,
+    detail: string,
+  ) =>
+    effect.pipe(
+      Effect.timeoutOrElse({
+        duration: AUTH_RPC_TIMEOUT,
+        orElse: () => Effect.fail(setupError(operationName, detail)),
+      }),
+    );
 
   const recordDiscoveredIntegrations = Effect.fn("OpenCode2Auth.recordDiscoveredIntegrations")(
     function* (integrations: ReadonlyArray<Integration.Info>) {
@@ -693,20 +742,21 @@ export const makeOpenCode2Auth = Effect.fn("makeOpenCode2Auth")(function* (optio
             return yield* setupError("respond", `Enter your ${integrationName} API key.`);
           }
           const answer = yield* parseFormOrFail(method.form, response.values);
-          yield* publish(
-            flow.ownerSessionId,
-            baseState({
-              phase: "verifying",
-              flowId: flow.id,
-              message: `Connecting to ${integrationName}…`,
-            }),
-          );
-          yield* client.integration.connect.key({
-            integrationID,
-            key,
-            ...(answer ? { answer } : {}),
-            ...(location ? { location } : {}),
+          yield* publishActiveOrCancel(flow, {
+            phase: "verifying",
+            flowId: flow.id,
+            message: `Connecting to ${integrationName}…`,
           });
+          yield* withRpcTimeout(
+            client.integration.connect.key({
+              integrationID,
+              key,
+              ...(answer ? { answer } : {}),
+              ...(location ? { location } : {}),
+            }),
+            "start",
+            `Timed out connecting to ${integrationName}. Try again.`,
+          );
           yield* finishSuccess(client, location);
           return;
         }
@@ -741,30 +791,35 @@ export const makeOpenCode2Auth = Effect.fn("makeOpenCode2Auth")(function* (optio
           } else {
             answer = yield* parseFormOrFail(method.form, {});
           }
-          yield* publish(
-            flow.ownerSessionId,
-            baseState({
-              phase: "verifying",
-              flowId: flow.id,
-              message: `Connecting to ${integrationName}…`,
-            }),
-          );
-          yield* client.integration.connect.external({
-            integrationID,
-            methodID: method.id,
-            ...(answer ? { answer } : {}),
-            ...(location ? { location } : {}),
+          yield* publishActiveOrCancel(flow, {
+            phase: "verifying",
+            flowId: flow.id,
+            message: `Connecting to ${integrationName}…`,
           });
+          yield* withRpcTimeout(
+            client.integration.connect.external({
+              integrationID,
+              methodID: method.id,
+              ...(answer ? { answer } : {}),
+              ...(location ? { location } : {}),
+            }),
+            "start",
+            `Timed out connecting to ${integrationName}. Try again.`,
+          );
           yield* finishSuccess(client, location);
           return;
         }
 
         if (method.type === "command") {
-          const started = yield* client.integration.command.connect({
-            integrationID,
-            methodID: method.id,
-            ...(location ? { location } : {}),
-          });
+          const started = yield* withRpcTimeout(
+            client.integration.command.connect({
+              integrationID,
+              methodID: method.id,
+              ...(location ? { location } : {}),
+            }),
+            "start",
+            `Timed out starting ${integrationName} sign-in. Try again.`,
+          );
           const attemptID = started.data.attemptID;
           flow.cancelRemote = client.integration.command
             .cancel({
@@ -779,15 +834,12 @@ export const makeOpenCode2Auth = Effect.fn("makeOpenCode2Auth")(function* (optio
               ? started.data.time.expires
               : nowMs + AUTH_DEFAULT_EXPIRES_MS;
           const expiresAt = DateTime.formatIso(DateTime.makeUnsafe(expiresAtMs));
-          yield* publish(
-            flow.ownerSessionId,
-            baseState({
-              phase: "waiting",
-              flowId: flow.id,
-              expiresAt,
-              message: `Completing ${integrationName} sign-in…`,
-            }),
-          );
+          yield* publishActiveOrCancel(flow, {
+            phase: "waiting",
+            flowId: flow.id,
+            expiresAt,
+            message: `Completing ${integrationName} sign-in…`,
+          });
           while (true) {
             const remainingMs = Math.max(0, expiresAtMs - (yield* Clock.currentTimeMillis));
             const statusOption = yield* client.integration.command
@@ -819,15 +871,12 @@ export const makeOpenCode2Auth = Effect.fn("makeOpenCode2Auth")(function* (optio
               return yield* setupError("start", `${integrationName} sign-in expired. Try again.`);
             }
             if (status.data.message?.trim()) {
-              yield* publish(
-                flow.ownerSessionId,
-                baseState({
-                  phase: "waiting",
-                  flowId: flow.id,
-                  expiresAt,
-                  message: status.data.message.trim(),
-                }),
-              );
+              yield* publishActiveOrCancel(flow, {
+                phase: "waiting",
+                flowId: flow.id,
+                expiresAt,
+                message: status.data.message.trim(),
+              });
             }
             const remainingAfterPollMs = expiresAtMs - (yield* Clock.currentTimeMillis);
             if (remainingAfterPollMs <= 0) {
@@ -869,12 +918,16 @@ export const makeOpenCode2Auth = Effect.fn("makeOpenCode2Auth")(function* (optio
           answer = yield* parseFormOrFail(method.form, {});
         }
 
-        const started = yield* client.integration.oauth.connect({
-          integrationID,
-          methodID: method.id,
-          ...(answer ? { answer } : {}),
-          ...(location ? { location } : {}),
-        });
+        const started = yield* withRpcTimeout(
+          client.integration.oauth.connect({
+            integrationID,
+            methodID: method.id,
+            ...(answer ? { answer } : {}),
+            ...(location ? { location } : {}),
+          }),
+          "start",
+          `Timed out starting ${integrationName} sign-in. Try again.`,
+        );
         const attempt = started.data;
         const attemptID = attempt.attemptID;
         flow.cancelRemote = client.integration.oauth
@@ -914,20 +967,21 @@ export const makeOpenCode2Auth = Effect.fn("makeOpenCode2Auth")(function* (optio
               interaction,
             },
           );
-          yield* publish(
-            flow.ownerSessionId,
-            baseState({
-              phase: "verifying",
-              flowId: flow.id,
-              message: `Verifying ${integrationName} sign-in…`,
-            }),
-          );
-          yield* client.integration.oauth.complete({
-            integrationID,
-            attemptID,
-            code,
-            ...(location ? { location } : {}),
+          yield* publishActiveOrCancel(flow, {
+            phase: "verifying",
+            flowId: flow.id,
+            message: `Verifying ${integrationName} sign-in…`,
           });
+          yield* withRpcTimeout(
+            client.integration.oauth.complete({
+              integrationID,
+              attemptID,
+              code,
+              ...(location ? { location } : {}),
+            }),
+            "start",
+            `Timed out verifying ${integrationName} sign-in. Try again.`,
+          );
           flow.cancelRemote = undefined;
           yield* finishSuccess(client, location);
           return;
@@ -951,17 +1005,14 @@ export const makeOpenCode2Auth = Effect.fn("makeOpenCode2Auth")(function* (optio
                   requiresConsent: false,
                 }
               : null;
-        yield* publish(
-          flow.ownerSessionId,
-          baseState({
-            phase: "waiting",
-            flowId: flow.id,
-            authorizationUrl: authUrl,
-            expiresAt,
-            message: instructions,
-            interaction,
-          }),
-        );
+        yield* publishActiveOrCancel(flow, {
+          phase: "waiting",
+          flowId: flow.id,
+          authorizationUrl: authUrl,
+          expiresAt,
+          message: instructions,
+          interaction,
+        });
 
         while (true) {
           const remainingMs = Math.max(0, expiresAtMs - (yield* Clock.currentTimeMillis));
@@ -1005,11 +1056,11 @@ export const makeOpenCode2Auth = Effect.fn("makeOpenCode2Auth")(function* (optio
   });
 
   const stopFlow = Effect.fn("OpenCode2Auth.stopFlow")(function* (flow: ActiveFlow) {
-    yield* cancelRemoteAttempt(flow);
     if (flow.fiber) {
       yield* Fiber.interrupt(flow.fiber).pipe(Effect.ignore);
     }
-  });
+    yield* cancelRemoteAttempt(flow);
+  }, Effect.uninterruptible);
 
   yield* Effect.addFinalizer(() =>
     Effect.gen(function* () {
@@ -1309,47 +1360,44 @@ export const makeOpenCode2Auth = Effect.fn("makeOpenCode2Auth")(function* (optio
     }),
 
     cancel: Effect.fn("OpenCode2Auth.cancel")(function* (ownerSessionId, flowId) {
-      return yield* Effect.uninterruptibleMask((restore) =>
-        Effect.gen(function* () {
-          const flow = yield* gate.withPermit(
-            Effect.sync(() => {
-              const current = activeFlow;
-              if (!current || current.id !== flowId || current.ownerSessionId !== ownerSessionId) {
-                return null;
-              }
-              activeFlow = undefined;
-              operation = "stopping";
-              return current;
-            }),
-          );
-          if (flow === null) {
-            return visibleSnapshot(yield* SubscriptionRef.get(snapshot), ownerSessionId);
+      const flow = yield* gate.withPermit(
+        Effect.sync(() => {
+          const current = activeFlow;
+          if (!current || current.id !== flowId || current.ownerSessionId !== ownerSessionId) {
+            return null;
           }
-          return yield* restore(stopFlow(flow)).pipe(
-            Effect.ensuring(
-              gate.withPermit(
-                Effect.gen(function* () {
-                  if (operation === "stopping") operation = "idle";
-                  yield* publish(
-                    ownerSessionId,
-                    baseState({
-                      phase: "cancelled",
-                      flowId,
-                      message: "Sign-in cancelled.",
-                    }),
-                  );
-                }),
-              ),
-            ),
-            Effect.andThen(
-              SubscriptionRef.get(snapshot).pipe(
-                Effect.map((current) => visibleSnapshot(current, ownerSessionId)),
-              ),
-            ),
-          );
+          activeFlow = undefined;
+          operation = "stopping";
+          return current;
         }),
       );
-    }),
+      if (flow === null) {
+        return visibleSnapshot(yield* SubscriptionRef.get(snapshot), ownerSessionId);
+      }
+      return yield* stopFlow(flow).pipe(
+        Effect.ensuring(
+          gate.withPermit(
+            Effect.gen(function* () {
+              if (operation !== "stopping") return;
+              operation = "idle";
+              yield* publish(
+                ownerSessionId,
+                baseState({
+                  phase: "cancelled",
+                  flowId,
+                  message: "Sign-in cancelled.",
+                }),
+              );
+            }),
+          ),
+        ),
+        Effect.andThen(
+          SubscriptionRef.get(snapshot).pipe(
+            Effect.map((current) => visibleSnapshot(current, ownerSessionId)),
+          ),
+        ),
+      );
+    }, Effect.uninterruptible),
 
     logout: Effect.fn("OpenCode2Auth.logout")(function* (stopSessions) {
       return yield* Effect.uninterruptibleMask((restore) =>
@@ -1369,11 +1417,12 @@ export const makeOpenCode2Auth = Effect.fn("makeOpenCode2Auth")(function* (optio
             }),
           );
 
+          if (flow) {
+            yield* stopFlow(flow);
+          }
+
           const result = yield* restore(
             Effect.gen(function* () {
-              if (flow) {
-                yield* stopFlow(flow);
-              }
               yield* options.ensureV2Ready("logout");
               yield* stopSessions.pipe(Effect.ensuring(stopOwnedSessions));
               const connected = yield* Deferred.make<void>();

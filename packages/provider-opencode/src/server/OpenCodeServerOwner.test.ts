@@ -206,3 +206,35 @@ it.effect("cleans up an interrupted startup and allows a retry", () =>
     ).pipe(Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, runtime));
   }),
 );
+
+it.effect("preserves idle TTL when interrupting binary path resolution", () =>
+  Effect.gen(function* () {
+    const testRuntime = yield* makeRuntime;
+    const resolvingSecond = yield* Deferred.make<void>();
+    let resolveCount = 0;
+    yield* Effect.scoped(
+      Effect.gen(function* () {
+        const owner = yield* OpenCodeServerOwner.make({
+          binaryPath: Effect.suspend(() => {
+            resolveCount += 1;
+            if (resolveCount === 1) return Effect.succeed("opencode");
+            return Deferred.succeed(resolvingSecond, undefined).pipe(Effect.andThen(Effect.never));
+          }),
+          directory: "/project",
+        });
+        expect(yield* owner.withServer((server) => Effect.succeed(server.url))).toBe(
+          "http://127.0.0.1:1",
+        );
+        const interruptedBorrower = yield* owner
+          .withServer((server) => Effect.succeed(server.url))
+          .pipe(Effect.forkChild);
+        yield* Deferred.await(resolvingSecond);
+        yield* Fiber.interrupt(interruptedBorrower);
+
+        yield* TestClock.adjust(Duration.seconds(31));
+        yield* Deferred.await(testRuntime.closed);
+        expect(yield* Ref.get(testRuntime.closes)).toBe(1);
+      }),
+    ).pipe(Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, testRuntime.runtime));
+  }).pipe(Effect.provide(TestClock.layer())),
+);

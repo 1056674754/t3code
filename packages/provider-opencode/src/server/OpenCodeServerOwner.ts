@@ -104,19 +104,29 @@ export const make = Effect.fn("OpenCodeServerOwner.make")(function* (input: {
 
   const acquireServer = mutex.withPermit(
     Effect.gen(function* () {
-      yield* cancelIdleClose();
       const desiredBinaryPath =
         typeof input.binaryPath === "string" ? input.binaryPath : yield* input.binaryPath;
       if (state.active !== null) {
+        const active = state.active;
         if (
-          !state.active.retired &&
-          state.active.binaryPath === desiredBinaryPath &&
-          (yield* state.active.server.isRunning)
+          !active.retired &&
+          active.binaryPath === desiredBinaryPath &&
+          (yield* active.server.isRunning)
         ) {
-          state.active.borrowers += 1;
-          return state.active;
+          return yield* Effect.uninterruptible(
+            cancelIdleClose().pipe(
+              Effect.as(active),
+              Effect.tap(() =>
+                Effect.sync(() => {
+                  active.borrowers += 1;
+                }),
+              ),
+            ),
+          );
         }
         yield* retireActive();
+      } else {
+        yield* cancelIdleClose();
       }
 
       return yield* Effect.uninterruptibleMask((restore) =>
