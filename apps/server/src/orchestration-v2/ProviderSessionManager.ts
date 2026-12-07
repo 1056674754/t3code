@@ -3756,6 +3756,7 @@ export const layerWithOptions = (
             if (existing !== undefined) {
               yield* checkDriver(target, existing.runtime.driver);
               const attached = existing.attachedThreadIds.has(input.threadId);
+              let stillLive = true;
               if (!attached) {
                 if (!existing.supportsMultipleProviderThreads) {
                   return yield* new ProviderSessionOpenError({
@@ -3794,6 +3795,10 @@ export const layerWithOptions = (
                         cause: `Thread ${input.threadId} changed while its prewarmed session opened.`,
                       });
                     }
+                    if ((yield* Ref.get(sessions)).get(key)?.runtime !== existing.runtime) {
+                      stillLive = false;
+                      return;
+                    }
                     yield* agentScope.clear(input.threadId);
                     yield* ensureThreadAttached({
                       providerSessionId: input.providerSessionId,
@@ -3809,8 +3814,10 @@ export const layerWithOptions = (
                   providerInstanceId: existing.runtime.instanceId,
                 });
               }
-              yield* touchActivity(input.providerSessionId);
-              return existing.exposedRuntime;
+              if (stillLive && (yield* Ref.get(sessions)).get(key)?.runtime === existing.runtime) {
+                yield* touchActivity(input.providerSessionId);
+                return existing.exposedRuntime;
+              }
             }
 
             const adapter = yield* lookupAdapter(target);
