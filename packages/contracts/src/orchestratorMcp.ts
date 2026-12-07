@@ -847,12 +847,12 @@ export const OrchestratorMcpScheduleTaskInput = Schema.Struct({
   gateScript: Schema.optional(
     Schema.NullOr(TrimmedNonEmptyString).annotate({
       description:
-        "Shell check run before waking any model; exit 0 with empty output skips (0 tokens). JSON state persists in T3_GATE_STATE_FILE. Null clears.",
+        "Pre-run shell check; exit 0 with empty output skips. JSON state in T3_GATE_STATE_FILE. Null clears.",
     }),
   ),
   gateTimeoutSeconds: Schema.optional(
     Schema.NullOr(ScheduledTaskGateTimeoutSeconds).annotate({
-      description: "Gate timeout in seconds (5-300, default 30).",
+      description: "Gate timeout (s), default 30.",
     }),
   ),
   modelSelection: Schema.optional(ModelSelection),

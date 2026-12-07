@@ -160,7 +160,7 @@ export const PreviewSnapshotTool = safeBrowserTool(
       ),
       full: Schema.optional(
         Schema.Boolean.annotate({
-          description: "Default false. True for full snapshot instead of diff.",
+          description: "True for full snapshot instead of diff.",
         }),
       ),
     }),
