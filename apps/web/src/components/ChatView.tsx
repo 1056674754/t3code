@@ -395,6 +395,7 @@ import { ComposerSurface } from "./chat/ComposerSurface";
 import { resolveThreadSyncPhase } from "../threadSync";
 import { hasAvailableCompactionProvider } from "./chat/compaction.logic";
 import {
+  deriveContextWindowBreakdown,
   deriveLatestContextWindowSnapshot,
   hasDismissedResumeCompaction,
   latestProviderTurnTokenUsage,
@@ -1740,6 +1741,13 @@ export default function ChatView(props: ChatViewProps) {
     activeThreadLiveTokenUsage,
     activeProviderThread,
   );
+  const activeContextBreakdown = activeContextWindow
+    ? deriveContextWindowBreakdown(
+        activeContextWindow,
+        serverProjection?.providerTurns ?? [],
+        activeProviderThread,
+      )
+    : null;
   const pendingBackgroundTasks = deriveThreadPendingBackgroundTasks(
     serverProjection,
     serverThreadShell,
@@ -4503,6 +4511,7 @@ export default function ChatView(props: ChatViewProps) {
                     providers: providerStatuses,
                     sources: serverConfig?.usageLimitSources ?? EMPTY_USAGE_LIMIT_SOURCES,
                     contextWindow: activeContextWindow,
+                    contextBreakdown: activeContextBreakdown,
                   }}
                   taskList={detailsTaskList}
                 />

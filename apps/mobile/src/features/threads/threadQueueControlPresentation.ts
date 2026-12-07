@@ -71,3 +71,39 @@ export function buildCancelQueuedRunCommand(input: {
     },
   };
 }
+
+export function resolveQueuedRunReorderTarget(
+  reorderableRunIds: ReadonlyArray<RunId>,
+  runId: RunId,
+  direction: "up" | "down",
+): RunId | null | undefined {
+  const index = reorderableRunIds.indexOf(runId);
+  if (index === -1) return undefined;
+  if (direction === "up") {
+    return index > 0 ? reorderableRunIds[index - 1]! : undefined;
+  }
+  return index < reorderableRunIds.length - 1 ? (reorderableRunIds[index + 2] ?? null) : undefined;
+}
+
+export function buildReorderQueuedRunCommand(input: {
+  readonly environmentId: EnvironmentId;
+  readonly runId: RunId;
+  readonly beforeRunId: RunId | null;
+  readonly threadId: ThreadId;
+}): {
+  readonly environmentId: EnvironmentId;
+  readonly input: {
+    readonly runId: RunId;
+    readonly beforeRunId: RunId | null;
+    readonly threadId: ThreadId;
+  };
+} {
+  return {
+    environmentId: input.environmentId,
+    input: {
+      runId: input.runId,
+      beforeRunId: input.beforeRunId,
+      threadId: input.threadId,
+    },
+  };
+}

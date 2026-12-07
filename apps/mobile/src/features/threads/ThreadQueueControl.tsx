@@ -47,6 +47,8 @@ import { useAtomCommand } from "../../state/use-atom-command";
 import {
   REMOVE_QUEUED_MESSAGE_ACCESSIBILITY_LABEL,
   buildCancelQueuedRunCommand,
+  buildReorderQueuedRunCommand,
+  resolveQueuedRunReorderTarget,
   resolveThreadQueueRowControls,
 } from "./threadQueueControlPresentation";
 
@@ -57,7 +59,7 @@ const EMPTY_QUEUED_COUNT_ATOM = Atom.make(0).pipe(
 );
 
 type QueueTarget = { readonly environmentId: EnvironmentId; readonly threadId: ThreadId };
-type QueueAction = "steer" | "edit" | "remove";
+type QueueAction = "steer" | "edit" | "moveUp" | "moveDown" | "remove";
 
 function useThreadQueueWorkflow(target: QueueTarget) {
   return useAtomValue(environmentThreadDetails.queueWorkflowAtom(target));
@@ -148,6 +150,7 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
   );
   const promote = useAtomCommand(threadEnvironment.promoteQueuedRun, "promote queued message");
   const cancel = useAtomCommand(threadEnvironment.cancelQueuedRun, "remove queued message");
+  const reorder = useAtomCommand(threadEnvironment.reorderQueuedRun, "reorder queued message");
   const resume = useAtomCommand(threadEnvironment.resumeThreadQueue, "resume queue");
   const resumeHeldQueue = useAtomCommand(threadEnvironment.resumeThreadQueue, {
     label: "resume queue",
@@ -158,6 +161,13 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
   const [previewFile, setPreviewFile] = useState<FilePreviewSource | null>(null);
   const busyRef = useRef(false);
   const queuedRuns = workflow?.queuedRuns ?? [];
+  const reorderableRunIds = queuedRuns
+    .filter(
+      (entry) =>
+        entry.message?.delegatedCompletion === undefined &&
+        entry.message?.notification === undefined,
+    )
+    .map(({ run }) => run.id);
 
   const hadQueuedRuns = useRef(queuedRuns.length > 0);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- pops the navigator once the server-side queue empties after it had runs
@@ -201,6 +211,28 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
         }),
       );
       navigation.goBack();
+      return;
+    }
+    if (action === "moveUp" || action === "moveDown") {
+      const beforeRunId = resolveQueuedRunReorderTarget(
+        reorderableRunIds,
+        runId,
+        action === "moveUp" ? "up" : "down",
+      );
+      if (beforeRunId === undefined) return;
+      busyRef.current = true;
+      setBusyRunId(runId);
+      void Haptics.selectionAsync();
+      const result = await reorder(buildReorderQueuedRunCommand({ ...target, runId, beforeRunId }));
+      busyRef.current = false;
+      setBusyRunId(null);
+      if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+        const error = squashAtomCommandFailure(result);
+        Dialog.alert(
+          m(msg("Could not reorder queued message")),
+          errorDisplayMessage(error, m) ?? m(msg("Try again.")),
+        );
+      }
       return;
     }
     if (action !== "steer" && action !== "remove") return;
@@ -298,6 +330,15 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
         });
         const title =
           controls.displayText || (attachments.length > 0 ? gt`Attachments` : gt`Queued message`);
+        const reorderIndex = reorderableRunIds.indexOf(run.id);
+        const showReorderControls = reorderableRunIds.length >= 2 && reorderIndex !== -1;
+        const canMoveUp =
+          showReorderControls && !controls.isEditing && busyRunId === null && reorderIndex > 0;
+        const canMoveDown =
+          showReorderControls &&
+          !controls.isEditing &&
+          busyRunId === null &&
+          reorderIndex < reorderableRunIds.length - 1;
         return (
           <View key={run.id} className="flex-row items-center border-b border-border bg-sheet">
             <QueueRowSwipeable
@@ -318,6 +359,22 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
                             title: gt`Send now`,
                             attributes: { disabled: !controls.canSend },
                             image: "arrow.up",
+                          },
+                        ]
+                      : []),
+                    ...(showReorderControls
+                      ? [
+                          {
+                            id: "moveUp",
+                            title: gt`Move up`,
+                            attributes: { disabled: !canMoveUp },
+                            image: "chevron.up",
+                          },
+                          {
+                            id: "moveDown",
+                            title: gt`Move down`,
+                            attributes: { disabled: !canMoveDown },
+                            image: "chevron.down",
                           },
                         ]
                       : []),
@@ -383,6 +440,42 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
                     ) : null}
                   </Pressable>
                 </Menu>
+                {showReorderControls && !controls.isEditing ? (
+                  <View className="shrink-0 flex-row items-center gap-0.5 pl-2">
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={gt`Move queued message ${{ number: index + 1 }} up`}
+                      hitSlop={6}
+                      disabled={!canMoveUp}
+                      onPress={() => void act(run.id, "moveUp")}
+                      className="h-9 w-8 items-center justify-center rounded-full active:bg-subtle disabled:opacity-35"
+                    >
+                      <SymbolView
+                        name="chevron.up"
+                        size={14}
+                        weight="semibold"
+                        tintColorClassName="accent-foreground-muted"
+                        type="monochrome"
+                      />
+                    </Pressable>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={gt`Move queued message ${{ number: index + 1 }} down`}
+                      hitSlop={6}
+                      disabled={!canMoveDown}
+                      onPress={() => void act(run.id, "moveDown")}
+                      className="h-9 w-8 items-center justify-center rounded-full active:bg-subtle disabled:opacity-35"
+                    >
+                      <SymbolView
+                        name="chevron.down"
+                        size={14}
+                        weight="semibold"
+                        tintColorClassName="accent-foreground-muted"
+                        type="monochrome"
+                      />
+                    </Pressable>
+                  </View>
+                ) : null}
                 {workflow?.canPromoteToSteer || workflow?.canSendNow ? (
                   // Outside the edit row and full row height, so a near miss never opens the editor.
                   <Pressable

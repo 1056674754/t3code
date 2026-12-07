@@ -42,6 +42,116 @@ export type ContextWindowSnapshot = NullableContextWindowUsage & {
   readonly updatedAt: string;
 };
 
+export interface ContextWindowBreakdown {
+  readonly usedTokens: number;
+  readonly maxTokens: number | null;
+  readonly usedPercentage: number | null;
+  readonly openingPromptTokens: number | null;
+  readonly openingPromptPercentage: number | null;
+  readonly inputTokens: number | null;
+  readonly cachedReadTokens: number | null;
+  readonly cacheWriteTokens: number | null;
+  readonly outputTokens: number | null;
+  readonly reasoningOutputTokens: number | null;
+  readonly autoCompactThreshold: number | null;
+  readonly hasDetails: boolean;
+}
+
+/**
+ * Derives a factual token & opening-prompt breakdown from real thread/turn usage fields.
+ * Any counter a provider did not report stays null.
+ */
+export function deriveContextWindowBreakdown(
+  snapshot: ContextWindowSnapshot,
+  turns: ReadonlyArray<
+    Pick<
+      OrchestrationV2ProviderTurn,
+      "providerThreadId" | "ordinal" | "tokenUsage" | "turnTokenUsage" | "promptDropped"
+    >
+  >,
+  providerThread?: Pick<OrchestrationV2ProviderThread, "id"> | null,
+): ContextWindowBreakdown {
+  const maxTokens =
+    snapshot.maxTokens != null && snapshot.maxTokens > 0 ? snapshot.maxTokens : null;
+  const usedPercentage =
+    maxTokens !== null && snapshot.usedPercentage !== null
+      ? Math.max(0, Math.min(100, snapshot.usedPercentage))
+      : null;
+
+  let firstTurn: (typeof turns)[number] | null = null;
+  let latestTurnWithTurnUsage: (typeof turns)[number] | null = null;
+
+  for (const turn of turns) {
+    if (turn.promptDropped === true) continue;
+    if (providerThread != null && turn.providerThreadId !== providerThread.id) continue;
+
+    const firstTurnInput =
+      asFiniteNumber(turn.tokenUsage?.inputTokens) ??
+      asFiniteNumber(turn.turnTokenUsage?.inputTokens) ??
+      asFiniteNumber(turn.tokenUsage?.usedTokens);
+    if (firstTurnInput !== null && (firstTurn === null || turn.ordinal < firstTurn.ordinal)) {
+      firstTurn = turn;
+    }
+
+    if (
+      turn.turnTokenUsage !== undefined &&
+      turn.turnTokenUsage.usageStatus !== "unavailable" &&
+      (latestTurnWithTurnUsage === null || turn.ordinal >= latestTurnWithTurnUsage.ordinal)
+    ) {
+      latestTurnWithTurnUsage = turn;
+    }
+  }
+
+  const openingPromptTokens =
+    firstTurn === null
+      ? null
+      : (asFiniteNumber(firstTurn.tokenUsage?.inputTokens) ??
+        asFiniteNumber(firstTurn.turnTokenUsage?.inputTokens) ??
+        asFiniteNumber(firstTurn.tokenUsage?.usedTokens));
+  const openingPromptPercentage =
+    maxTokens !== null && openingPromptTokens !== null
+      ? Math.max(0, Math.min(100, (openingPromptTokens / maxTokens) * 100))
+      : null;
+
+  // A post-compaction snapshot only carries compacted counts; avoid mixing pre-compaction turn totals into it.
+  const isCompactionOnlySnapshot =
+    snapshot.inputTokens === null &&
+    snapshot.cachedInputTokens === null &&
+    snapshot.outputTokens === null &&
+    snapshot.totalProcessedTokens !== null;
+  const turnUsage = isCompactionOnlySnapshot ? undefined : latestTurnWithTurnUsage?.turnTokenUsage;
+
+  const inputTokens = snapshot.inputTokens ?? asFiniteNumber(turnUsage?.inputTokens);
+  const cachedReadTokens =
+    snapshot.cachedInputTokens ?? asFiniteNumber(turnUsage?.cachedInputTokens);
+  const cacheWriteTokens = asFiniteNumber(turnUsage?.cacheCreationTokens);
+  const outputTokens = snapshot.outputTokens ?? asFiniteNumber(turnUsage?.outputTokens);
+  const reasoningOutputTokens =
+    snapshot.reasoningOutputTokens ?? asFiniteNumber(turnUsage?.reasoningTokens);
+
+  const hasDetails =
+    openingPromptTokens !== null ||
+    inputTokens !== null ||
+    cachedReadTokens !== null ||
+    cacheWriteTokens !== null ||
+    outputTokens !== null;
+
+  return {
+    usedTokens: snapshot.usedTokens,
+    maxTokens,
+    usedPercentage,
+    openingPromptTokens,
+    openingPromptPercentage,
+    inputTokens,
+    cachedReadTokens,
+    cacheWriteTokens,
+    outputTokens,
+    reasoningOutputTokens,
+    autoCompactThreshold: snapshot.autoCompactThreshold ?? null,
+    hasDetails,
+  };
+}
+
 /**
  * Newest report by timestamp among the active provider thread's turns, since a provider switch leaves
  * the previous provider's report behind. Without an active provider thread, every turn is a candidate.

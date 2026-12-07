@@ -29,6 +29,7 @@ import {
   ArrowUpIcon,
   CalendarClockIcon,
   ChevronDownIcon,
+  ChevronUpIcon,
   Clock3Icon,
   MessagesSquareIcon,
   PencilIcon,
@@ -123,6 +124,7 @@ export function QueuedRunsControl({
   const promote = useAtomCommand(threadEnvironment.promoteQueuedRun);
   const resume = useAtomCommand(threadEnvironment.resumeThreadQueue);
   const cancel = useAtomCommand(threadEnvironment.cancelQueuedRun);
+  const reorder = useAtomCommand(threadEnvironment.reorderQueuedRun);
   const [showAll, setShowAll] = useState(false);
   const queueListId = useId();
   const [busyRunId, setBusyRunId] = useState<RunId | null>(null);
@@ -267,6 +269,14 @@ export function QueuedRunsControl({
 
   if (items.length === 0) return null;
 
+  const reorderableRunIds = queued
+    .filter(
+      (entry) =>
+        entry.message?.delegatedCompletion === undefined &&
+        entry.message?.notification === undefined,
+    )
+    .map(({ run }) => run.id);
+
   const remove = async (runId: RunId) => {
     setBusyRunId(runId);
     await cancel({
@@ -274,6 +284,38 @@ export function QueuedRunsControl({
       input: { threadId: props.threadId, runId },
     });
     setBusyRunId(null);
+  };
+
+  const move = async (runId: RunId, direction: "up" | "down") => {
+    if (busyRunId !== null) return;
+    const reorderIndex = reorderableRunIds.indexOf(runId);
+    if (reorderIndex === -1) return;
+    const beforeRunId =
+      direction === "up"
+        ? reorderIndex > 0
+          ? reorderableRunIds[reorderIndex - 1]!
+          : undefined
+        : reorderIndex < reorderableRunIds.length - 1
+          ? (reorderableRunIds[reorderIndex + 2] ?? null)
+          : undefined;
+    if (beforeRunId === undefined) return;
+    setBusyRunId(runId);
+    const result = await reorder({
+      environmentId: props.environmentId,
+      input: { threadId: props.threadId, runId, beforeRunId },
+    });
+    setBusyRunId(null);
+    if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+      const error = squashAtomCommandFailure(result);
+      toastManager.add({
+        type: "error",
+        title: m(msg("Could not reorder queued message")),
+        description:
+          error instanceof Error
+            ? (thrownErrorMessage(error, m) ?? error.message)
+            : m(msg("An error occurred.")),
+      });
+    }
   };
 
   const collapsible = items.length > QUEUE_VISIBLE_ROWS;
@@ -311,6 +353,10 @@ export function QueuedRunsControl({
                 ),
               );
           const isEditing = item.runId !== null && item.runId === props.editingRunId;
+          const reorderIndex = item.runId !== null ? reorderableRunIds.indexOf(item.runId) : -1;
+          const showReorderControls = reorderableRunIds.length >= 2 && reorderIndex !== -1;
+          const canMoveUp = showReorderControls && reorderIndex > 0;
+          const canMoveDown = showReorderControls && reorderIndex < reorderableRunIds.length - 1;
           // The server decides on the agent's text, and a goal command can stop the turn.
           const sentText = { text: item.message?.text ?? item.text, attachments: item.attachments };
           const movesCommandFirst = isSlashCommand(sentText) && parseGoalCommand(sentText) === null;
@@ -406,6 +452,42 @@ export function QueuedRunsControl({
                   </>
                 ) : (
                   <>
+                    {showReorderControls && item.runId !== null ? (
+                      <>
+                        <SharedTooltipTrigger
+                          render={<span className="flex shrink-0" />}
+                          label={gt`Move earlier in queue`}
+                        >
+                          <Button
+                            size="icon-xs"
+                            variant="ghost-muted"
+                            aria-label={gt`Move queued message up`}
+                            disabled={!canMoveUp || busyRunId !== null}
+                            onClick={() => {
+                              if (item.runId !== null) void move(item.runId, "up");
+                            }}
+                          >
+                            <ChevronUpIcon />
+                          </Button>
+                        </SharedTooltipTrigger>
+                        <SharedTooltipTrigger
+                          render={<span className="flex shrink-0" />}
+                          label={gt`Move later in queue`}
+                        >
+                          <Button
+                            size="icon-xs"
+                            variant="ghost-muted"
+                            aria-label={gt`Move queued message down`}
+                            disabled={!canMoveDown || busyRunId !== null}
+                            onClick={() => {
+                              if (item.runId !== null) void move(item.runId, "down");
+                            }}
+                          >
+                            <ChevronDownIcon />
+                          </Button>
+                        </SharedTooltipTrigger>
+                      </>
+                    ) : null}
                     {/* The span keeps the tooltip, and its reason, on a disabled button. */}
                     <SharedTooltipTrigger
                       render={<span className="flex shrink-0" />}
