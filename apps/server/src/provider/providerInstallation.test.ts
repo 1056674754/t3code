@@ -72,6 +72,10 @@ const makeHarness = Effect.fn("providerInstallation.test.makeHarness")(function*
     vendorOperations?: ReadonlyArray<string>;
     /** The vendor service's current phase. */
     vendorPhase?: ProviderInstallState["phase"] | undefined;
+    /** Active managed OpenCode binary path, if installed. */
+    openCodeManagedBinary?: string | null;
+    /** Generation of local OpenCode found on PATH. */
+    openCodeLocalGeneration?: "v1" | "v2" | null;
   } = {},
 ) {
   const calls: string[] = [];
@@ -147,7 +151,8 @@ const makeHarness = Effect.fn("providerInstallation.test.makeHarness")(function*
     Layer.mock(OpenCodeInstallation.OpenCodeInstallation)({
       managedDirectory: "/unused-managed-opencode",
       canInstall: true,
-      resolveBinaryPath: Effect.succeed(null),
+      resolveBinaryPath: Effect.succeed(input.openCodeManagedBinary ?? null),
+      probeLocalGeneration: () => Effect.succeed(input.openCodeLocalGeneration ?? null),
       start: Effect.sync(() => {
         calls.push("opencode-start");
         return { ...state, driver: ProviderDriverKind.make("opencode") };
@@ -370,5 +375,49 @@ describe("provider installation routing", () => {
       assert.include(error.detail, "custom executable");
       assert.deepEqual(harness.calls, []);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("refuses managed OpenCode 2 install over OpenCode 1 on PATH", () =>
+    Effect.gen(function* () {
+      const id = ProviderInstanceId.make("opencode");
+      const harness = yield* makeHarness({
+        openCodeLocalGeneration: "v1",
+        instance: instance(ProviderDriverKind.make("opencode"), id),
+        settings: {
+          providerInstances: { [id]: { driver: ProviderDriverKind.make("opencode"), config: {} } },
+        },
+      });
+      const error = yield* Effect.flip(harness.router.start({ instanceId: id }));
+      assert.include(error.detail, "OpenCode 1");
+      assert.deepEqual(harness.calls, []);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect.each([
+    { label: "fresh install", openCodeManagedBinary: null, openCodeLocalGeneration: null },
+    { label: "existing local v2", openCodeManagedBinary: null, openCodeLocalGeneration: "v2" },
+    {
+      label: "existing managed v2",
+      openCodeManagedBinary: "/managed/2.4.5/bin/opencode",
+      openCodeLocalGeneration: "v1",
+    },
+  ] as const)(
+    "allows managed OpenCode install for $label",
+    ({ openCodeManagedBinary, openCodeLocalGeneration }) =>
+      Effect.gen(function* () {
+        const id = ProviderInstanceId.make("opencode");
+        const harness = yield* makeHarness({
+          openCodeManagedBinary,
+          openCodeLocalGeneration,
+          instance: instance(ProviderDriverKind.make("opencode"), id),
+          settings: {
+            providerInstances: {
+              [id]: { driver: ProviderDriverKind.make("opencode"), config: {} },
+            },
+          },
+        });
+        yield* harness.router.start({ instanceId: id });
+        assert.deepEqual(harness.calls, ["opencode-start"]);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });

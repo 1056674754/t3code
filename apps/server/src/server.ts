@@ -863,7 +863,11 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
           canInstall: installation.canInstall,
           resolveBinaryPath: installation.resolveBinaryPath,
         })),
-      ).pipe(Layer.provideMerge(OpenCodeInstallation.OpenCodeInstallation.layer)),
+      ).pipe(
+        Layer.provideMerge(
+          OpenCodeInstallation.OpenCodeInstallation.layer.pipe(Layer.provide(layerServerSettings)),
+        ),
+      ),
       VendorCliInstallation.layer,
     ),
   ),

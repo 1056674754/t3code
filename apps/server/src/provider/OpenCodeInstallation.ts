@@ -1,5 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off - Effect has no incremental digest.
 import { ProviderDriverKind, type ProviderInstallState } from "@t3tools/contracts";
+import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
+import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import { cliArchiveTarCommand } from "@t3tools/shared/cliRelease";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { compareSemverVersions, parseSemver } from "@t3tools/shared/semver";
@@ -9,6 +11,7 @@ import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
+import * as Hex from "effect/encoding/Hex";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -25,6 +28,8 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as NodeCrypto from "node:crypto";
 
 import * as ServerConfig from "../config.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import { deriveProviderInstanceConfigMap } from "./ProviderInstanceRegistryHydration.ts";
 
 const DRIVER = ProviderDriverKind.make("opencode");
 const STAGING_STALE_AFTER_MS = 24 * 60 * 60_000;
@@ -36,7 +41,14 @@ const LATEST_CLI_METADATA_URL = "https://opencode.ai/update/api/latest/cli/npm";
 const NPM_REGISTRY_ORIGIN = "https://registry.npmjs.org";
 
 const Version = Schema.String.check(Schema.isPattern(/^\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?$/u));
-const ActiveRelease = Schema.Struct({ version: Version });
+const ReleaseDirectory = Schema.String.check(
+  Schema.isPattern(/^\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?$/u),
+);
+const ActiveRelease = Schema.Struct({
+  version: Version,
+  directory: Schema.optionalKey(ReleaseDirectory),
+});
+const hasBinaryPath = Schema.is(Schema.Struct({ binaryPath: Schema.String }));
 const InstalledRelease = Schema.Struct({
   version: Version,
   target: Schema.String,
@@ -61,6 +73,7 @@ const NpmPackageVersionMetadata = Schema.Struct({
 });
 
 const decodeVersion = Schema.decodeUnknownEffect(Version);
+const decodeReleaseDirectory = Schema.decodeUnknownEffect(ReleaseDirectory);
 const decodeLatestCliMetadata = Schema.decodeUnknownEffect(LatestCliMetadata);
 const decodeNpmPackageVersion = Schema.decodeUnknownEffect(NpmPackageVersionMetadata);
 const encodeRecord = Schema.encodeEffect(Schema.fromJsonString(InstalledRelease));
@@ -102,6 +115,7 @@ interface OpenCodeInstallationService {
   readonly managedDirectory: string;
   readonly canInstall: boolean;
   readonly resolveBinaryPath: Effect.Effect<string | null>;
+  readonly probeLocalGeneration: (env: NodeJS.ProcessEnv) => Effect.Effect<"v1" | "v2" | null>;
   readonly start: Effect.Effect<ProviderInstallState, OpenCodeInstallationError>;
   readonly cancel: (
     operationId: string,
@@ -122,13 +136,54 @@ export class OpenCodeInstallation extends Context.Service<
     OpenCodeInstallation,
     Effect.gen(function* () {
       const config = yield* ServerConfig.ServerConfig;
-      return yield* makeOpenCodeInstallation({ baseDir: config.baseDir });
+      const settings = yield* ServerSettings.ServerSettingsService;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const platform = yield* HostProcess.Platform;
+      const environment = yield* HostProcess.Environment;
+      const homeDirectory = yield* HostProcess.HomeDirectory;
+      const protectedBinaryPaths = settings.getSettings.pipe(
+        Effect.flatMap((current) =>
+          Effect.forEach(
+            Object.values(deriveProviderInstanceConfigMap(current)),
+            Effect.fnUntraced(function* (entry) {
+              if (!hasBinaryPath(entry.config) || !entry.config.binaryPath.trim()) {
+                return [];
+              }
+              const rawBinaryPath = entry.config.binaryPath.trim();
+              const binaryPath = expandHomePath(rawBinaryPath, homeDirectory);
+              const resolved = yield* resolveCommandPath(binaryPath, {
+                env: yield* mergeProviderInstanceEnvironment(entry.environment, environment).pipe(
+                  Effect.provideService(HostProcess.Platform, platform),
+                  Effect.provideService(HostProcess.HomeDirectory, homeDirectory),
+                ),
+              }).pipe(
+                Effect.provideService(HostProcess.Platform, platform),
+                Effect.provideService(FileSystem.FileSystem, fileSystem),
+                Effect.provideService(Path.Path, path),
+              );
+              return [
+                rawBinaryPath,
+                ...(binaryPath !== rawBinaryPath ? [binaryPath] : []),
+                ...(resolved === null ? [] : [resolved]),
+              ];
+            }),
+          ),
+        ),
+        Effect.map((lists) => lists.flat()),
+        Effect.mapError(wrapFailure("prune", "Could not read configured OpenCode binary paths.")),
+      );
+      return yield* makeOpenCodeInstallation({
+        baseDir: config.baseDir,
+        protectedBinaryPaths,
+      });
     }),
   );
 }
 
 interface OpenCodeInstallationOptions {
   readonly baseDir: string;
+  readonly protectedBinaryPaths?: Effect.Effect<ReadonlyArray<string>, OpenCodeInstallationError>;
   readonly resolveRelease?: () => Effect.Effect<
     OpenCodeReleaseAsset | null,
     OpenCodeInstallationError
@@ -204,12 +259,18 @@ const makeOpenCodeInstallation = Effect.fn("makeOpenCodeInstallation")(function*
   const runCommand = Effect.fn("OpenCodeInstallation.runCommand")(function* (
     command: string,
     args: ReadonlyArray<string>,
+    commandEnv?: NodeJS.ProcessEnv,
   ) {
-    const resolved = yield* resolveSpawnCommand(command, args).pipe(
-      Effect.provideService(HostProcess.Platform, platform),
-    );
+    const resolved = yield* resolveSpawnCommand(
+      command,
+      args,
+      commandEnv ? { env: commandEnv } : {},
+    ).pipe(Effect.provideService(HostProcess.Platform, platform));
     const child = yield* spawner.spawn(
-      ChildProcess.make(resolved.command, resolved.args, { shell: resolved.shell }),
+      ChildProcess.make(resolved.command, resolved.args, {
+        shell: resolved.shell,
+        ...(commandEnv ? { env: commandEnv, extendEnv: false } : {}),
+      }),
     );
     const [output, , exitCode] = yield* Effect.all(
       [
@@ -334,11 +395,27 @@ const makeOpenCodeInstallation = Effect.fn("makeOpenCodeInstallation")(function*
     return filePath;
   });
 
+  const activeDirectoryName = (active: typeof ActiveRelease.Type) =>
+    active.directory ?? active.version;
+
+  const isInsideDirectory = (candidate: string, directory: string) =>
+    platform === "win32"
+      ? candidate.toLowerCase() === directory.toLowerCase() ||
+        candidate.toLowerCase().startsWith(`${directory.toLowerCase()}${path.sep}`)
+      : candidate === directory || candidate.startsWith(`${directory}${path.sep}`);
+
+  const resolveCanonicalPaths = (paths: ReadonlyArray<string>) =>
+    Effect.forEach(paths, (binary) =>
+      fs.realPath(binary).pipe(Effect.orElseSucceed(() => path.resolve(binary))),
+    );
+
   const completedRelease = Effect.fn("OpenCodeInstallation.completedRelease")(function* (
     version: string,
+    directoryName: string = version,
   ) {
     yield* decodeVersion(version);
-    const directory = path.join(managedDirectory, version);
+    yield* decodeReleaseDirectory(directoryName);
+    const directory = path.join(managedDirectory, directoryName);
     const record = yield* readRecord(
       path.join(directory, ".install-complete.json"),
       InstalledRelease,
@@ -350,17 +427,35 @@ const makeOpenCodeInstallation = Effect.fn("makeOpenCodeInstallation")(function*
       );
     }
     const executablePath = yield* verifyBinaryFile(path.join(directory, "bin", executableName));
-    return { executablePath, version, directory, record };
+    return { executablePath, version, directoryName, directory, record };
   });
 
   const resolveManaged = Effect.fn("OpenCodeInstallation.resolveManaged")(function* () {
-    const active = yield* readRecord(activePath, ActiveRelease);
-    return yield* completedRelease(active.version);
+    let active = yield* readRecord(activePath, ActiveRelease);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const resolved = yield* Effect.exit(
+        completedRelease(active.version, activeDirectoryName(active)),
+      );
+      if (Exit.isSuccess(resolved)) return resolved.value;
+      if (Cause.hasInterrupts(resolved.cause)) {
+        return yield* Effect.failCause(resolved.cause);
+      }
+      const latest = yield* readRecord(activePath, ActiveRelease).pipe(Effect.option);
+      if (
+        Option.isNone(latest) ||
+        (latest.value.version === active.version &&
+          activeDirectoryName(latest.value) === activeDirectoryName(active))
+      ) {
+        return yield* Effect.failCause(resolved.cause);
+      }
+      active = latest.value;
+    }
+    return yield* completedRelease(active.version, activeDirectoryName(active));
   });
 
-  const resolveLocal = Effect.fn("OpenCodeInstallation.resolveLocal")(
-    function* () {
-      const executablePath = yield* resolveCommandPath("opencode", { env: environment }).pipe(
+  const probeLocalBinary = Effect.fn("OpenCodeInstallation.probeLocalBinary")(
+    function* (env: NodeJS.ProcessEnv) {
+      const executablePath = yield* resolveCommandPath("opencode", { env }).pipe(
         Effect.provideService(HostProcess.Platform, platform),
         Effect.provideService(FileSystem.FileSystem, fs),
         Effect.provideService(Path.Path, path),
@@ -369,31 +464,44 @@ const makeOpenCodeInstallation = Effect.fn("makeOpenCodeInstallation")(function*
       const realExecutablePath = yield* fs.realPath(executablePath);
       const realManaged = yield* fs.realPath(managedDirectory).pipe(Effect.option);
       if (
-        realExecutablePath.startsWith(
-          `${Option.getOrElse(realManaged, () => managedDirectory)}${path.sep}`,
+        isInsideDirectory(
+          realExecutablePath,
+          Option.getOrElse(realManaged, () => managedDirectory),
         )
       ) {
         return null;
       }
-      const output = yield* runCommand(executablePath, ["--version"]).pipe(
+      const output = yield* runCommand(executablePath, ["--version"], env).pipe(
         Effect.timeout("5 seconds"),
         Effect.orElseSucceed(() => ""),
       );
       const version = parseVersionFromOutput(output);
       if (version === null) return null;
-      const major = parseSemver(version)?.major ?? 0;
-      if (major < 2) return null;
-      return { executablePath, version };
+      const major = parseSemver(version)?.major;
+      if (major === undefined) return null;
+      return {
+        executablePath,
+        version,
+        generation: major >= 2 ? ("v2" as const) : ("v1" as const),
+      };
     },
     Effect.orElseSucceed(() => null),
   );
 
-  const resolveBinaryPath: Effect.Effect<string | null> = Effect.gen(function* () {
-    const managed = yield* resolveManaged().pipe(Effect.option);
-    if (Option.isSome(managed)) return managed.value.executablePath;
-    const local = yield* resolveLocal();
-    return local?.executablePath ?? null;
+  const probeLocalGeneration = (env: NodeJS.ProcessEnv) =>
+    probeLocalBinary(env).pipe(Effect.map((probed) => probed?.generation ?? null));
+
+  const resolveLocal = Effect.fn("OpenCodeInstallation.resolveLocal")(function* () {
+    const probed = yield* probeLocalBinary(environment);
+    if (probed === null || probed.generation !== "v2") return null;
+    return { executablePath: probed.executablePath, version: probed.version };
   });
+
+  // Return only T3's managed binary so the driver resolves `opencode` through each instance's PATH otherwise.
+  const resolveBinaryPath: Effect.Effect<string | null> = resolveManaged().pipe(
+    Effect.map((managed) => managed.executablePath),
+    Effect.orElseSucceed(() => null),
+  );
 
   const reuseLocal = Effect.fn("OpenCodeInstallation.reuseLocal")(function* () {
     const local = yield* resolveLocal();
@@ -442,16 +550,29 @@ const makeOpenCodeInstallation = Effect.fn("makeOpenCodeInstallation")(function*
 
   const pruneInactiveReleases = Effect.gen(function* () {
     const active = yield* readRecord(activePath, ActiveRelease);
+    const activeDir = activeDirectoryName(active);
+    const protectedBinaryPaths = options.protectedBinaryPaths
+      ? yield* options.protectedBinaryPaths
+      : [];
+    const protectedCandidates =
+      protectedBinaryPaths.length > 0 ? yield* resolveCanonicalPaths(protectedBinaryPaths) : [];
     for (const entry of yield* fs.readDirectory(managedDirectory)) {
       if (
-        entry === active.version ||
-        Option.isNone(yield* decodeVersion(entry).pipe(Effect.option))
+        entry === activeDir ||
+        Option.isNone(yield* decodeReleaseDirectory(entry).pipe(Effect.option))
       ) {
         continue;
       }
-      yield* fs
-        .remove(path.join(managedDirectory, entry), { recursive: true, force: true })
-        .pipe(Effect.ignore);
+      const entryDirectory = path.join(managedDirectory, entry);
+      const realEntryDirectory = yield* fs
+        .realPath(entryDirectory)
+        .pipe(Effect.orElseSucceed(() => path.resolve(entryDirectory)));
+      if (
+        protectedCandidates.some((candidate) => isInsideDirectory(candidate, realEntryDirectory))
+      ) {
+        continue;
+      }
+      yield* fs.remove(entryDirectory, { recursive: true, force: true }).pipe(Effect.ignore);
     }
   }).pipe(gate.withPermitsIfAvailable(1), Effect.ignore);
 
@@ -487,20 +608,27 @@ const makeOpenCodeInstallation = Effect.fn("makeOpenCodeInstallation")(function*
       yield* SubscriptionRef.update(state, (current) => ({ ...current, canRemove: true }));
 
       const expectedDigest = release.integrity ?? release.shasum ?? "";
-      const destination = path.join(managedDirectory, release.version);
 
       const activate = Effect.fn("OpenCodeInstallation.activate")(
-        function* () {
-          const completed = yield* completedRelease(release.version);
+        function* (directoryName: string) {
+          const completed = yield* completedRelease(release.version, directoryName);
           const temporary = yield* fs.makeTempDirectoryScoped({
             directory: managedDirectory,
             prefix: ".active-",
           });
           const pointer = path.join(temporary, "active.json");
-          yield* fs.writeFileString(pointer, yield* encodeActive({ version: release.version }), {
-            mode: 0o600,
-            flag: "wx",
-          });
+          yield* fs.writeFileString(
+            pointer,
+            yield* encodeActive(
+              directoryName === release.version
+                ? { version: release.version }
+                : { version: release.version, directory: directoryName },
+            ),
+            {
+              mode: 0o600,
+              flag: "wx",
+            },
+          );
           yield* fs.rename(pointer, activePath);
           yield* pruneInactiveReleases;
           yield* SubscriptionRef.update(
@@ -521,18 +649,30 @@ const makeOpenCodeInstallation = Effect.fn("makeOpenCodeInstallation")(function*
         Effect.uninterruptible,
       );
 
-      if (yield* fs.exists(destination)) {
-        const existing = yield* completedRelease(release.version).pipe(Effect.option);
+      const currentActive = yield* readRecord(activePath, ActiveRelease).pipe(Effect.option);
+      const reuseCandidates = new Set<string>([
+        ...(Option.isSome(currentActive) && currentActive.value.version === release.version
+          ? [activeDirectoryName(currentActive.value)]
+          : []),
+        release.version,
+      ]);
+      for (const candidateDir of reuseCandidates) {
+        if (!(yield* fs.exists(path.join(managedDirectory, candidateDir)))) continue;
+        const existing = yield* completedRelease(release.version, candidateDir).pipe(Effect.option);
         if (
           Option.isSome(existing) &&
           existing.value.record.target === release.target &&
           (expectedDigest === "" || existing.value.record.digest === expectedDigest)
         ) {
-          yield* validate(existing.value.executablePath, release.version);
-          yield* activate();
-          return;
+          const valid = yield* validate(existing.value.executablePath, release.version).pipe(
+            Effect.as(true),
+            Effect.orElseSucceed(() => false),
+          );
+          if (valid) {
+            yield* activate(candidateDir);
+            return;
+          }
         }
-        yield* fs.remove(destination, { recursive: true, force: true });
       }
 
       const staging = yield* fs.makeTempDirectoryScoped({
@@ -695,11 +835,18 @@ const makeOpenCodeInstallation = Effect.fn("makeOpenCodeInstallation")(function*
         { flag: "wx", mode: 0o600 },
       );
 
+      // Stage replacements into a fresh directory so an existing active release stays usable until activation.
+      const defaultDestination = path.join(managedDirectory, release.version);
+      const destinationName = (yield* fs.exists(defaultDestination))
+        ? `${release.version}-${Hex.encode(yield* random.randomBytes(8))}`
+        : release.version;
+      const destination = path.join(managedDirectory, destinationName);
+
       const renameRuntime = fs.rename(runtime, destination);
       yield* platform === "win32"
         ? renameRuntime.pipe(Effect.retry({ times: 10, schedule: Schedule.spaced("100 millis") }))
         : renameRuntime;
-      yield* activate();
+      yield* activate(destinationName);
     },
     Effect.scoped,
     Effect.catchTags({
@@ -830,15 +977,16 @@ const makeOpenCodeInstallation = Effect.fn("makeOpenCodeInstallation")(function*
           }
           const realManaged = yield* fs.realPath(managedDirectory).pipe(Effect.option);
           if (Option.isSome(realManaged)) {
-            for (const binary of protectedBinaryPaths) {
-              const resolved = yield* fs.realPath(binary).pipe(Effect.option);
-              const candidate = Option.getOrElse(resolved, () => path.resolve(binary));
-              if (candidate.startsWith(`${realManaged.value}${path.sep}`)) {
-                return yield* installationError(
-                  "remove",
-                  "A provider instance uses a custom path inside managed OpenCode. Clear that path before removing it.",
-                );
-              }
+            const protectedCandidates = yield* resolveCanonicalPaths(protectedBinaryPaths);
+            if (
+              protectedCandidates.some((candidate) =>
+                isInsideDirectory(candidate, realManaged.value),
+              )
+            ) {
+              return yield* installationError(
+                "remove",
+                "A provider instance uses a custom path inside managed OpenCode. Clear that path before removing it.",
+              );
             }
           }
           yield* fs.remove(managedDirectory, { recursive: true, force: true });
@@ -931,6 +1079,7 @@ const makeOpenCodeInstallation = Effect.fn("makeOpenCodeInstallation")(function*
     managedDirectory,
     canInstall,
     resolveBinaryPath,
+    probeLocalGeneration,
     start,
     cancel,
     state: SubscriptionRef.get(state),

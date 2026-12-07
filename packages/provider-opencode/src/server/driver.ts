@@ -302,22 +302,24 @@ export const OpenCodeDriver: ProviderDriver<
       accentColor,
       continuationGroupKey: continuationIdentity.continuationKey,
     });
+    const homeDirectory = yield* HostProcess.HomeDirectory;
     const effectiveConfig = {
       ...config,
       enabled,
-      binaryPath: expandHomePath(config.binaryPath, yield* HostProcess.HomeDirectory),
+      binaryPath: expandHomePath(config.binaryPath, homeDirectory),
       // The instance registry has already read a referenced password from its secret provider.
       serverPassword: settingsSecretLiteral(config.serverPassword),
     } satisfies OpenCodeSettings;
     const usesDefaultBinary =
       config.binaryPath.trim().length === 0 || config.binaryPath.trim() === "opencode";
+    const usesLocalServer = effectiveConfig.serverUrl.trim().length === 0;
     const canInstallManaged =
       Option.isSome(managedBinary) &&
       managedBinary.value.canInstall &&
       usesDefaultBinary &&
-      effectiveConfig.serverUrl.trim().length === 0;
+      usesLocalServer;
     const resolveBinaryPath: Effect.Effect<string> =
-      usesDefaultBinary && Option.isSome(managedBinary)
+      usesDefaultBinary && usesLocalServer && Option.isSome(managedBinary)
         ? managedBinary.value.resolveBinaryPath.pipe(
             Effect.map((resolved) => resolved ?? effectiveConfig.binaryPath),
           )
@@ -430,9 +432,45 @@ export const OpenCodeDriver: ProviderDriver<
     // An external server may not have the host's cwd; without a location it uses its own default.
     const machineDirectory = (connection: OpenCode2Server.OpenCode2Connection) =>
       connection.external ? undefined : host.paths.cwd;
+    const resolveCredentialBindingKey = Effect.gen(function* () {
+      const configuredUrl = effectiveConfig.serverUrl.trim();
+      if (configuredUrl.length > 0) {
+        const parsed = URL.parse(configuredUrl);
+        const normalized = parsed
+          ? `${parsed.origin}${parsed.pathname.replace(/\/+$/, "")}`
+          : configuredUrl.replace(/\/+$/, "");
+        return `opencode:server:${normalized}`;
+      }
+      const databaseFile = processEnv.OPENCODE_DB?.trim() || "opencode.db";
+      if (databaseFile === ":memory:") {
+        return `opencode:memory:${instanceId}`;
+      }
+      const dataHome =
+        processEnv.XDG_DATA_HOME?.trim() ||
+        pathService.join(
+          processEnv.HOME?.trim() || processEnv.USERPROFILE?.trim() || homeDirectory,
+          ".local",
+          "share",
+        );
+      const resolvedDb = pathService.resolve(dataHome, "opencode", databaseFile);
+      const canonicalDb = yield* fileSystem.realPath(resolvedDb).pipe(
+        Effect.catch(() =>
+          fileSystem.realPath(pathService.dirname(resolvedDb)).pipe(
+            Effect.map((dir) => pathService.join(dir, pathService.basename(resolvedDb))),
+            Effect.orElseSucceed(() => resolvedDb),
+          ),
+        ),
+      );
+      return `opencode:db:${canonicalDb}`;
+    });
+    const credentialBinding = {
+      owner: "provider" as const,
+      key: yield* resolveCredentialBindingKey,
+    };
     let triggerSnapshotRefresh: Effect.Effect<void> = Effect.void;
     const openCode2Auth = yield* makeOpenCode2Auth({
       instanceId,
+      credentialBinding,
       server: openCode2Server,
       directoryForConnection: machineDirectory,
       onAuthChanged: Effect.suspend(() => triggerSnapshotRefresh),

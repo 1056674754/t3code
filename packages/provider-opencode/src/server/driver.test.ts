@@ -30,6 +30,7 @@ import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderS
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import * as ProviderMaintenance from "@t3tools/provider-core/server/maintenanceResolver";
 import * as OpenCodeRuntime from "./OpenCodeRuntime.ts";
+import { OpenCodeManagedBinary } from "./OpenCodeManagedBinary.ts";
 import { OpenCodeDriver, openCodeUpdateFor } from "./driver.ts";
 import {
   OPENCODE_2_RESPONSES,
@@ -596,6 +597,84 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
           ["session", "weekly", "monthly"],
         );
       }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+  );
+
+  it.effect(
+    "keeps configured CLI for maintenance on loopback serverUrl when managed binary exists",
+    () =>
+      Effect.gen(function* () {
+        let managedLookups = 0;
+        const instance = yield* OpenCodeDriver.create({
+          instanceId: ProviderInstanceId.make("opencode-loopback-maintenance"),
+          displayName: undefined,
+          environment: [{ name: "PATH", value: "", sensitive: false }],
+          enabled: true,
+          config: {
+            ...OpenCodeDriver.defaultConfig(),
+            serverUrl: "http://127.0.0.1:4096",
+            serverPassword: "secret",
+          },
+        }).pipe(
+          Effect.provideService(
+            HttpClient.HttpClient,
+            replayOpenCodeServer(OPENCODE_2_RESPONSES, "secret"),
+          ),
+          Effect.provideService(OpenCodeManagedBinary, {
+            canInstall: true,
+            resolveBinaryPath: Effect.sync(() => {
+              managedLookups += 1;
+              return "/managed/2.4.6/bin/opencode";
+            }),
+          }),
+        );
+        yield* instance.snapshot.resolveMaintenance({ fresh: true });
+        assert.strictEqual(managedLookups, 0);
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect("binds OpenCode 2 auth credentials by shared server URL or local database path", () =>
+    Effect.gen(function* () {
+      const makeDisabled = (
+        id: string,
+        config: Partial<OpenCodeSettings>,
+        environment: ReadonlyArray<{
+          readonly name: string;
+          readonly value: string;
+          readonly sensitive: boolean;
+        }> = [],
+      ) =>
+        OpenCodeDriver.create({
+          instanceId: ProviderInstanceId.make(id),
+          displayName: undefined,
+          environment,
+          enabled: false,
+          config: { ...OpenCodeDriver.defaultConfig(), ...config },
+        }).pipe(Effect.provideService(HttpClient.HttpClient, noHttp));
+
+      const remoteA = yield* makeDisabled("opencode-remote-a", {
+        serverUrl: "http://127.0.0.1:4096",
+      });
+      const remoteB = yield* makeDisabled("opencode-remote-b", {
+        serverUrl: "http://127.0.0.1:4096/",
+      });
+      assert.deepStrictEqual(remoteA.auth?.credentialBinding, {
+        owner: "provider",
+        key: "opencode:server:http://127.0.0.1:4096",
+      });
+      assert.deepStrictEqual(remoteA.auth?.credentialBinding, remoteB.auth?.credentialBinding);
+
+      const localA = yield* makeDisabled("opencode-local-a", {}, [
+        { name: "XDG_DATA_HOME", value: "/tmp/opencode-data-a", sensitive: false },
+      ]);
+      const localB = yield* makeDisabled("opencode-local-b", {}, [
+        { name: "XDG_DATA_HOME", value: "/tmp/opencode-data-a", sensitive: false },
+      ]);
+      const localC = yield* makeDisabled("opencode-local-c", {}, [
+        { name: "XDG_DATA_HOME", value: "/tmp/opencode-data-c", sensitive: false },
+      ]);
+      assert.deepStrictEqual(localA.auth?.credentialBinding, localB.auth?.credentialBinding);
+      assert.notDeepEqual(localA.auth?.credentialBinding, localC.auth?.credentialBinding);
+    }).pipe(Effect.scoped),
   );
 });
 

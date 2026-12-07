@@ -228,10 +228,9 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
         detail:
           "This instance uses a custom executable. Clear its binary path to manage installation in T3 Code.",
       });
+    const instanceEnv = yield* mergeProviderInstanceEnvironment(entry?.environment);
     // The vendor scripts install into these folders, so their verify step must look there too.
-    const env = yield* withVendorCliInstallPath(
-      yield* mergeProviderInstanceEnvironment(entry?.environment),
-    );
+    const env = yield* withVendorCliInstallPath(instanceEnv);
     if (driver === CODEX) {
       const config = yield* decodeCodexSettings(entry?.config ?? {}).pipe(
         Effect.mapError(invalidConfig),
@@ -270,6 +269,46 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
       const binaryPath = config.binaryPath.trim();
       if (refuseCustomExecutable && binaryPath && binaryPath !== "opencode") {
         return yield* customExecutable();
+      }
+      // OpenCode 2 converts OpenCode 1's shared database in place, so refuse implicit v1->v2 installs.
+      if (operation === "install") {
+        const managedBinaryPath = yield* openCodeInstallation.resolveBinaryPath;
+        if (managedBinaryPath === null) {
+          const allInstances = yield* instances.listInstances;
+          const envsToCheck: Array<NodeJS.ProcessEnv> = [instanceEnv];
+          for (const other of allInstances) {
+            if (
+              other.driverKind !== OPENCODE ||
+              other.instanceId === instanceId ||
+              !other.enabled
+            ) {
+              continue;
+            }
+            const otherEntry = entries[other.instanceId];
+            const otherConfig = yield* decodeOpenCodeSettings(otherEntry?.config ?? {}).pipe(
+              Effect.option,
+            );
+            if (Option.isNone(otherConfig)) continue;
+            const otherBinary = otherConfig.value.binaryPath.trim();
+            if (
+              otherConfig.value.serverUrl.trim().length > 0 ||
+              (otherBinary.length > 0 && otherBinary !== "opencode")
+            ) {
+              continue;
+            }
+            envsToCheck.push(yield* mergeProviderInstanceEnvironment(otherEntry?.environment));
+          }
+          for (const checkEnv of envsToCheck) {
+            if ((yield* openCodeInstallation.probeLocalGeneration(checkEnv)) === "v1") {
+              return yield* new ProviderSetupError({
+                instanceId,
+                operation,
+                detail:
+                  "OpenCode 1 is installed on PATH. Managed installation installs OpenCode 2, which converts the shared OpenCode database in place; upgrade OpenCode manually when ready to migrate.",
+              });
+            }
+          }
+        }
       }
       return { driver, route: managedRoute(openCodeInstallation) };
     }

@@ -1635,6 +1635,7 @@ const layerUnusedConfigRpcServices = Layer.mergeAll(
     managedDirectory: "/unused",
     canInstall: false,
     resolveBinaryPath: Effect.succeed(null),
+    probeLocalGeneration: () => Effect.succeed(null),
   }),
   Layer.mock(DeviceService.DeviceService)({}),
   Layer.mock(EnvironmentTheme.EnvironmentThemeService)({}),
