@@ -29,7 +29,6 @@ import {
   compactDynamicToolOutput,
   omitToolOutputImageData,
   previewRecordingIdFromToolItem,
-  readToolOutputImage,
   toolOutputImageBlocks,
   toolOutputImages,
 } from "@t3tools/shared/toolOutput";
@@ -503,22 +502,29 @@ function collectServedImageBlocks(value: unknown): ReadonlySet<unknown> {
   return blocks.length === 0 ? new Set() : new Set(blocks);
 }
 
+function readImageSourceRecord(
+  record: Record<string, unknown>,
+): Record<string, unknown> | undefined {
+  return typeof record.source === "object" &&
+    record.source !== null &&
+    !Array.isArray(record.source)
+    ? (record.source as Record<string, unknown>)
+    : undefined;
+}
+
 function omitServedImagePayload(block: unknown): unknown {
   if (typeof block !== "object" || block === null || Array.isArray(block)) return block;
   const record = block as Record<string, unknown>;
+  const sourceRecord = readImageSourceRecord(record);
+  if (sourceRecord !== undefined) {
+    return typeof sourceRecord.data === "string"
+      ? { ...record, source: { ...sourceRecord, data: "" } }
+      : record;
+  }
   if (typeof record.data === "string") {
     return { ...record, data: "" };
   }
-  if (
-    typeof record.source === "object" &&
-    record.source !== null &&
-    !Array.isArray(record.source) &&
-    typeof (record.source as Record<string, unknown>).data === "string"
-  ) {
-    return { ...record, source: { ...(record.source as Record<string, unknown>), data: "" } };
-  }
-  const image = readToolOutputImage(block);
-  return image === null ? block : { type: "image", mimeType: image.mimeType };
+  return record;
 }
 
 function omitServedImageBlock(block: unknown, servedImages: ReadonlySet<unknown>): unknown {
@@ -635,26 +641,23 @@ function capStringsInToolOutput(
   if (servedImages.has(value)) {
     if (Array.isArray(value)) return value;
     const record = value as Record<string, unknown>;
-    const hasTopLevelData = typeof record.data === "string";
-    const sourceRecord =
-      !hasTopLevelData &&
-      typeof record.source === "object" &&
-      record.source !== null &&
-      !Array.isArray(record.source) &&
-      typeof (record.source as Record<string, unknown>).data === "string"
-        ? (record.source as Record<string, unknown>)
+    const sourceRecord = readImageSourceRecord(record);
+    const exemptSourceRecord =
+      sourceRecord !== undefined && typeof sourceRecord.data === "string"
+        ? sourceRecord
         : undefined;
+    const exemptTopLevelData = sourceRecord === undefined && typeof record.data === "string";
     let next: Record<string, unknown> | undefined;
     for (const key in record) {
       if (!Object.hasOwn(record, key)) continue;
-      if (hasTopLevelData && key === "data") continue;
+      if (exemptTopLevelData && key === "data") continue;
       const entry = record[key];
       let capped: unknown;
-      if (sourceRecord !== undefined && key === "source") {
+      if (exemptSourceRecord !== undefined && key === "source") {
         let nextSource: Record<string, unknown> | undefined;
-        for (const sourceKey in sourceRecord) {
-          if (!Object.hasOwn(sourceRecord, sourceKey) || sourceKey === "data") continue;
-          const sourceEntry = sourceRecord[sourceKey];
+        for (const sourceKey in exemptSourceRecord) {
+          if (!Object.hasOwn(exemptSourceRecord, sourceKey) || sourceKey === "data") continue;
+          const sourceEntry = exemptSourceRecord[sourceKey];
           const cappedSource = capStringsInToolOutput(
             sourceEntry,
             servedImages,
@@ -662,7 +665,7 @@ function capStringsInToolOutput(
             depth + 2,
           );
           if (cappedSource !== sourceEntry) {
-            nextSource ??= { ...sourceRecord };
+            nextSource ??= { ...exemptSourceRecord };
             nextSource[sourceKey] = cappedSource;
           }
         }
@@ -1004,7 +1007,9 @@ function boundDynamicToolResultForStorage(
       ? Math.max(256, Math.floor((budget - nonLargeOverhead) / largeStrings.length))
       : budget;
   const stringCapped = capStringsInToolOutput(output, servedImages, perStringBudget, depth);
-  const exactCapped = trySerializeForMeasurement(stringCapped, servedImages);
+  const cappedServedImages =
+    stringCapped === output ? servedImages : collectServedImageBlocks(stringCapped);
+  const exactCapped = trySerializeForMeasurement(stringCapped, cappedServedImages);
   if (exactCapped !== undefined && exactCapped.bytes <= budget) {
     if (
       stringCapped === output ||
@@ -1019,7 +1024,13 @@ function boundDynamicToolResultForStorage(
     extractSingleContentBlockText(output, servedImages) ??
     exactCapped?.json ??
     "Unserializable tool output";
-  return buildBoundedFallbackOutput({ baseText, metadata, servedImages, budget, mcpAppResult });
+  return buildBoundedFallbackOutput({
+    baseText,
+    metadata,
+    servedImages: cappedServedImages,
+    budget,
+    mcpAppResult,
+  });
 }
 
 /** Cap persisted command and dynamic tool outputs at 50 KiB (JSON-encoded) in SQLite while preserving head + tail. */
@@ -1027,7 +1038,13 @@ export function boundToolOutputForStorage(item: OrchestrationV2TurnItem): Orches
   if (item.type === "command_execution") {
     if (item.output === undefined) return item;
     const output = truncateToolOutputTextForJson(item.output, MAX_PERSISTED_TOOL_OUTPUT_BYTES - 2);
-    return output === item.output ? item : { ...item, output };
+    if (output === item.output) return item;
+    const failed = item.exitCode === undefined && commandIndicatesFailure(item);
+    return {
+      ...item,
+      output,
+      ...(failed ? { outputIndicatesFailure: true } : {}),
+    };
   }
   if (item.type === "dynamic_tool") {
     if (item.output === undefined || item.output === null) return item;

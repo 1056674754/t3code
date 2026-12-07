@@ -215,7 +215,7 @@ const probeManagedBackendsActiveRuns = Effect.fn(
 
   const instances = yield* input.backendPool.value.list;
   const results: Array<ActiveRunsProbeResult> = [];
-  let hostChecked = false;
+  let hasHostHomeBackend = false;
   const separateHomeConfigs: Array<DesktopBackendManager.DesktopBackendStartConfig> = [];
 
   for (const instance of instances) {
@@ -232,12 +232,7 @@ const probeManagedBackendsActiveRuns = Effect.fn(
       config.runningDistro === undefined &&
       (config.bootstrap.t3Home === undefined || config.bootstrap.t3Home === input.baseDir);
     if (usesHostHome) {
-      if (!hostChecked) {
-        hostChecked = true;
-        const localResult = probeLocalHomeActiveRuns(input.stateDir);
-        if (localResult === "active") return "active";
-        results.push(localResult);
-      }
+      hasHostHomeBackend = true;
       continue;
     }
 
@@ -245,6 +240,9 @@ const probeManagedBackendsActiveRuns = Effect.fn(
   }
 
   if (separateHomeConfigs.length > 0) {
+    if (hasHostHomeBackend && probeLocalHomeActiveRuns(input.stateDir) === "active") {
+      return "active";
+    }
     if (Option.isNone(input.httpClient) || Option.isNone(input.mac)) {
       results.push("unknown");
     } else {
@@ -259,7 +257,13 @@ const probeManagedBackendsActiveRuns = Effect.fn(
     }
   }
 
-  return combineActiveRunsProbeResults(results);
+  const combined = combineActiveRunsProbeResults(results);
+  if (combined !== "idle" || !hasHostHomeBackend) {
+    return combined;
+  }
+
+  // Re-probe local state after awaiting remote HTTP probes so runs started during the wait are not missed.
+  return probeLocalHomeActiveRuns(input.stateDir);
 });
 
 function addScopedListener<Args extends ReadonlyArray<unknown>>(

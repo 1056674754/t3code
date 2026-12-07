@@ -516,6 +516,7 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
     >;
     readonly beforeOpen?: (input: {
       readonly providerSessionId: ProviderSessionId;
+      readonly runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
       readonly initialProviderItemIdentityVersion?: 2;
     }) => Effect.Effect<void>;
     readonly hasPendingBackgroundWork?: Effect.Effect<boolean>;
@@ -716,6 +717,7 @@ function layerTest(input: {
   >;
   readonly beforeOpen?: (input: {
     readonly providerSessionId: ProviderSessionId;
+    readonly runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
     readonly initialProviderItemIdentityVersion?: 2;
   }) => Effect.Effect<void>;
   readonly failReleaseEventWrites?: boolean;
@@ -5562,7 +5564,7 @@ it.effect(
               id: yield* idAllocator.allocate.event({ threadId }),
               threadId,
               occurredAt: now,
-              type: "provider-session.updated",
+              type: "provider-session.attached",
               payload: { ...providerSession, status: "stopped" },
             },
             {
@@ -5679,6 +5681,160 @@ it.effect(
                       : Effect.void,
                   ),
                 ),
+            }),
+          ),
+          Effect.scoped,
+        );
+      }
+
+      // 4. Concurrent runtimeMode change during openSession discards the stale prewarm cleanly.
+      {
+        const state = yield* Ref.make(emptyState);
+        const openStarted = yield* Deferred.make<void>();
+        const releaseOpen = yield* Deferred.make<void>();
+        const pauseFirstOpen = yield* Ref.make(true);
+        const openedModes: Array<string> = [];
+        const threadId = ThreadId.make("thread-prewarm-stale-during-open");
+        const dynamicRuntimePolicyLayer = Layer.succeed(RuntimePolicy.RuntimePolicyV2, {
+          resolve: ({ thread }) =>
+            Effect.succeed({ ...runtimePolicy, runtimeMode: thread.runtimeMode }),
+        });
+        yield* Effect.gen(function* () {
+          const providerSessionId = yield* seedReleasedThread(threadId);
+          const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+          const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+          const eventSink = yield* EventSink.EventSinkV2;
+          const idAllocator = yield* IdAllocator.IdAllocatorV2;
+          const threadCommands = yield* ThreadCommandExecutor.ThreadCommandExecutor;
+
+          const fiber = yield* Effect.forkChild(manager.prewarmThread({ threadId }));
+          yield* Deferred.await(openStarted);
+
+          yield* threadCommands.withLock(
+            threadId,
+            Effect.gen(function* () {
+              const currentThread = yield* projectionStore.getThread(threadId);
+              const updatedAt = yield* DateTime.now;
+              yield* eventSink.write({
+                events: [
+                  {
+                    id: yield* idAllocator.allocate.event({ threadId }),
+                    threadId,
+                    occurredAt: updatedAt,
+                    type: "thread.runtime-mode-updated",
+                    payload: {
+                      ...currentThread,
+                      runtimeMode: "approval-required",
+                      updatedAt,
+                    },
+                  },
+                ],
+              });
+            }),
+          );
+
+          yield* Deferred.succeed(releaseOpen, undefined);
+          const result = yield* Fiber.join(fiber);
+          assert.deepEqual(result, { warmed: false });
+          assert.isFalse(yield* manager.isLive(providerSessionId));
+          const runtimeState = yield* Ref.get(state);
+          assert.equal(runtimeState.openCount, 1);
+          assert.equal(runtimeState.closeCount, 1);
+          const { providerSessions } = yield* projectionStore.getThreadRecords(threadId, [
+            "providerSessions",
+          ]);
+          const sessionRecord = providerSessions.find(
+            (session) => session.id === providerSessionId,
+          );
+          assert.equal(sessionRecord?.status, "stopped");
+          assert.isNull(sessionRecord?.lastError ?? null);
+          assert.deepEqual(openedModes, ["full-access"]);
+
+          const retry = yield* manager.prewarmThread({ threadId });
+          assert.deepEqual(retry, { warmed: true });
+          assert.isTrue(yield* manager.isLive(providerSessionId));
+          assert.deepEqual(openedModes, ["full-access", "approval-required"]);
+        }).pipe(
+          Effect.provide(
+            layerTest({
+              state,
+              runtimePolicyLayer: dynamicRuntimePolicyLayer,
+              beforeOpen: (input) =>
+                Effect.sync(() => {
+                  openedModes.push(input.runtimePolicy.runtimeMode);
+                }).pipe(
+                  Effect.andThen(Ref.getAndSet(pauseFirstOpen, false)),
+                  Effect.flatMap((shouldPause) =>
+                    shouldPause
+                      ? Deferred.succeed(openStarted, undefined).pipe(
+                          Effect.andThen(Deferred.await(releaseOpen)),
+                        )
+                      : Effect.void,
+                  ),
+                ),
+            }),
+          ),
+          Effect.scoped,
+        );
+      }
+
+      // 5. Concurrent thread config change before open() skips opening the stale session.
+      {
+        const state = yield* Ref.make(emptyState);
+        const resolveStarted = yield* Deferred.make<void>();
+        const releaseResolve = yield* Deferred.make<void>();
+        const pauseFirstResolve = yield* Ref.make(true);
+        const threadId = ThreadId.make("thread-prewarm-stale-before-open");
+        const pausingRuntimePolicyLayer = Layer.succeed(RuntimePolicy.RuntimePolicyV2, {
+          resolve: ({ thread }) =>
+            Ref.getAndSet(pauseFirstResolve, false).pipe(
+              Effect.flatMap((shouldPause) =>
+                shouldPause
+                  ? Deferred.succeed(resolveStarted, undefined).pipe(
+                      Effect.andThen(Deferred.await(releaseResolve)),
+                    )
+                  : Effect.void,
+              ),
+              Effect.as({ ...runtimePolicy, runtimeMode: thread.runtimeMode }),
+            ),
+        });
+        yield* Effect.gen(function* () {
+          yield* seedReleasedThread(threadId);
+          const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+          const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+          const eventSink = yield* EventSink.EventSinkV2;
+          const idAllocator = yield* IdAllocator.IdAllocatorV2;
+
+          const fiber = yield* Effect.forkChild(manager.prewarmThread({ threadId }));
+          yield* Deferred.await(resolveStarted);
+
+          const currentThread = yield* projectionStore.getThread(threadId);
+          const updatedAt = yield* DateTime.now;
+          yield* eventSink.write({
+            events: [
+              {
+                id: yield* idAllocator.allocate.event({ threadId }),
+                threadId,
+                occurredAt: updatedAt,
+                type: "thread.tool-overrides-updated",
+                payload: {
+                  ...currentThread,
+                  toolOverrides: { mcpServers: { docs: false } },
+                  updatedAt,
+                },
+              },
+            ],
+          });
+
+          yield* Deferred.succeed(releaseResolve, undefined);
+          const result = yield* Fiber.join(fiber);
+          assert.deepEqual(result, { warmed: false });
+          assert.equal((yield* Ref.get(state)).openCount, 0);
+        }).pipe(
+          Effect.provide(
+            layerTest({
+              state,
+              runtimePolicyLayer: pausingRuntimePolicyLayer,
             }),
           ),
           Effect.scoped,

@@ -1,3 +1,5 @@
+import * as NodeSqlite from "node:sqlite";
+
 import { assert, describe, it } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -121,6 +123,15 @@ function layerDesktopWindow(
     runMainContentsCommand: () => Effect.void,
     syncAppearance: Effect.void,
   });
+}
+
+function execSqlite(dbPath: string, sql: string): void {
+  const db = new NodeSqlite.DatabaseSync(dbPath);
+  try {
+    db.exec(sql);
+  } finally {
+    db.close();
+  }
 }
 
 describe("DesktopLifecycle", () => {
@@ -833,5 +844,141 @@ describe("DesktopLifecycle", () => {
         }),
       ).pipe(Effect.provide(layer));
     }),
+  );
+
+  it.effect(
+    "re-probes local active runs after awaiting remote backend probes before quitting",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-lifecycle-reprobe-" });
+        const dbPath = path.join(stateDir, "statev2.sqlite");
+        yield* Effect.sync(() =>
+          execSqlite(
+            dbPath,
+            "CREATE TABLE orchestration_v2_projection_runs (id TEXT PRIMARY KEY, status TEXT NOT NULL)",
+          ),
+        );
+
+        const appListeners = new Map<string, (...args: readonly unknown[]) => void>();
+        const remoteProbeStarted = yield* Deferred.make<void>();
+        const releaseRemoteProbe = yield* Deferred.make<void>();
+        const trayShown = yield* Deferred.make<void>();
+        let quitCount = 0;
+
+        const hostInstance: DesktopBackendPool.DesktopBackendInstance = {
+          id: DesktopBackendPool.BackendInstanceId("host"),
+          label: Effect.succeed("Host"),
+          start: Effect.void,
+          stop: () => Effect.void,
+          currentConfig: Effect.succeedSome({
+            httpBaseUrl: new URL("http://127.0.0.1:3773"),
+            bootstrap: { t3Home: stateDir, desktopBootstrapSecret: "host-secret" },
+          } as unknown as DesktopBackendManager.DesktopBackendStartConfig),
+          snapshot: Effect.succeed({
+            desiredRunning: true,
+            ready: true,
+            activePid: Option.some(11),
+            restartAttempt: 0,
+            restartScheduled: false,
+          }),
+          waitForReady: () => Effect.succeed(true),
+        };
+
+        const wslInstance: DesktopBackendPool.DesktopBackendInstance = {
+          id: DesktopBackendPool.BackendInstanceId("wsl:Ubuntu"),
+          label: Effect.succeed("WSL (Ubuntu)"),
+          start: Effect.void,
+          stop: () => Effect.void,
+          currentConfig: Effect.succeedSome({
+            httpBaseUrl: new URL("http://172.27.0.99:3774"),
+            runningDistro: "Ubuntu",
+            bootstrap: { desktopBootstrapSecret: "wsl-launch-secret" },
+          } as unknown as DesktopBackendManager.DesktopBackendStartConfig),
+          snapshot: Effect.succeed({
+            desiredRunning: true,
+            ready: true,
+            activePid: Option.some(42),
+            restartAttempt: 0,
+            restartScheduled: false,
+          }),
+          waitForReady: () => Effect.succeed(true),
+        };
+
+        const layer = DesktopLifecycle.layer.pipe(
+          Layer.provideMerge(
+            layerElectronApp(
+              appListeners,
+              Effect.sync(() => {
+                quitCount += 1;
+              }),
+            ),
+          ),
+          Layer.provideMerge(layerElectronTheme),
+          Layer.provideMerge(layerElectronWindow()),
+          Layer.provideMerge(layerDesktopWindow()),
+          Layer.provideMerge(
+            Layer.succeed(DesktopEnvironment.DesktopEnvironment, {
+              platform: "win32",
+              isDevelopment: false,
+              appImagePath: Option.none(),
+              baseDir: stateDir,
+              stateDir,
+            } as unknown as DesktopEnvironment.DesktopEnvironment["Service"]),
+          ),
+          Layer.provideMerge(
+            Layer.succeed(ElectronTray.ElectronTray, {
+              show: () => Deferred.succeed(trayShown, undefined).pipe(Effect.asVoid),
+              destroy: Effect.void,
+            }),
+          ),
+          Layer.provideMerge(DesktopBackendPool.layerTest([hostInstance, wslInstance])),
+          Layer.provideMerge(
+            Layer.succeed(
+              HttpClient.HttpClient,
+              HttpClient.make((request) =>
+                Deferred.succeed(remoteProbeStarted, undefined).pipe(
+                  Effect.andThen(Deferred.await(releaseRemoteProbe)),
+                  Effect.as(
+                    HttpClientResponse.fromWeb(
+                      request,
+                      new Response(JSON.stringify({ active: false }), {
+                        status: 200,
+                        headers: { "content-type": "application/json" },
+                      }),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+          Layer.provideMerge(NodeCrypto.layerMac),
+          Layer.provideMerge(DesktopShutdown.layer),
+          Layer.provideMerge(DesktopState.layer),
+        );
+
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const lifecycle = yield* DesktopLifecycle.DesktopLifecycle;
+            yield* lifecycle.register;
+
+            appListeners.get("window-all-closed")?.();
+            yield* Deferred.await(remoteProbeStarted);
+
+            // A local run starts while the remote WSL HTTP probe is still awaiting a response.
+            yield* Effect.sync(() =>
+              execSqlite(
+                dbPath,
+                "INSERT INTO orchestration_v2_projection_runs (id, status) VALUES ('run-1', 'running')",
+              ),
+            );
+            yield* Deferred.succeed(releaseRemoteProbe, undefined);
+
+            yield* Deferred.await(trayShown);
+            assert.equal(quitCount, 0);
+          }),
+        ).pipe(Effect.provide(layer));
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });

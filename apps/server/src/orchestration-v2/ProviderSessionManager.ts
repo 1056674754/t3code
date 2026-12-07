@@ -1,5 +1,7 @@
 import { AgentScope } from "@t3tools/shared/AgentScope";
+import { threadToolOverridesEqual } from "@t3tools/shared/agentTools";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
+import { modelSelectionsEqual } from "@t3tools/shared/model";
 import { PROVIDER_SESSION_DEFAULT_IDLE_TIMEOUT_MS } from "@t3tools/shared/orchestrationTiming";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
@@ -466,6 +468,39 @@ function isLoadKeyFor(
     loadKey === undefined ||
     (JSON.parse(loadKey) as { providerThread: string }).providerThread ===
       providerThreadRuntimeKey(providerThread)
+  );
+}
+
+function samePrewarmThreadConfig(
+  initial: OrchestrationV2AppThread,
+  latest: OrchestrationV2AppThread,
+): boolean {
+  return (
+    latest.archivedAt === null &&
+    latest.deletedAt === null &&
+    latest.projectId === initial.projectId &&
+    latest.providerInstanceId === initial.providerInstanceId &&
+    latest.activeProviderThreadId === initial.activeProviderThreadId &&
+    latest.runtimeMode === initial.runtimeMode &&
+    latest.interactionMode === initial.interactionMode &&
+    latest.worktreePath === initial.worktreePath &&
+    modelSelectionsEqual(latest.modelSelection, initial.modelSelection) &&
+    threadToolOverridesEqual(latest.toolOverrides, initial.toolOverrides)
+  );
+}
+
+function sameRuntimePolicy(
+  left: ProviderAdapter.ProviderAdapterV2RuntimePolicy,
+  right: ProviderAdapter.ProviderAdapterV2RuntimePolicy,
+): boolean {
+  return (
+    left.runtimeMode === right.runtimeMode &&
+    left.interactionMode === right.interactionMode &&
+    left.cwd === right.cwd &&
+    left.maxRuntimeMode === right.maxRuntimeMode &&
+    JSON.stringify(left.approvalPolicy ?? null) === JSON.stringify(right.approvalPolicy ?? null) &&
+    JSON.stringify(left.sandboxPolicy ?? null) === JSON.stringify(right.sandboxPolicy ?? null) &&
+    JSON.stringify(left.workspace ?? null) === JSON.stringify(right.workspace ?? null)
   );
 }
 
@@ -3683,7 +3718,11 @@ export const layerWithOptions = (
           ),
         );
 
-      const open: ProviderSessionManagerV2Shape["open"] = (input) =>
+      type OpenSessionInput = Parameters<ProviderSessionManagerV2Shape["open"]>[0] & {
+        readonly validateBeforeAttach?: Effect.Effect<boolean>;
+      };
+
+      const openInternal = (input: OpenSessionInput) =>
         sessionOpen.withLock(
           input.providerSessionId,
           Effect.gen(function* () {
@@ -3717,6 +3756,17 @@ export const layerWithOptions = (
                   instanceId: input.modelSelection.instanceId,
                   providerSessionId: input.providerSessionId,
                   cause: `Provider ${existing.runtime.driver} does not support attaching multiple app threads to one session.`,
+                });
+              }
+              if (
+                !attached &&
+                input.validateBeforeAttach !== undefined &&
+                !(yield* input.validateBeforeAttach)
+              ) {
+                return yield* new ProviderSessionOpenError({
+                  instanceId: input.modelSelection.instanceId,
+                  providerSessionId: input.providerSessionId,
+                  cause: `Thread ${input.threadId} changed while its prewarmed session opened.`,
                 });
               }
               if (!attached) yield* agentScope.clear(input.threadId);
@@ -3845,8 +3895,9 @@ export const layerWithOptions = (
               return updated;
             });
             yield* dropReservation;
-            // Deletion plans and commits under this lock: it either sees this attachment and
-            // detaches it, or committed first and this open must not outlive the thread.
+            // Deletion and thread config mutations plan and commit under this lock: they either see
+            // this attachment and detach it, or committed first and this open must not outlive them.
+            let attachCancelled = false;
             yield* withActivityError(
               input.providerSessionId,
               threadCommands.withLock(
@@ -3854,10 +3905,22 @@ export const layerWithOptions = (
                 Effect.gen(function* () {
                   const thread = yield* projectionStore.findThread(input.threadId);
                   if (thread !== null && thread.deletedAt !== null) {
+                    attachCancelled = input.validateBeforeAttach !== undefined;
                     return yield* new ProviderSessionOpenError({
                       instanceId: runtime.instanceId,
                       providerSessionId: input.providerSessionId,
                       cause: `Thread ${input.threadId} was deleted while its session opened.`,
+                    });
+                  }
+                  if (
+                    input.validateBeforeAttach !== undefined &&
+                    !(yield* input.validateBeforeAttach)
+                  ) {
+                    attachCancelled = true;
+                    return yield* new ProviderSessionOpenError({
+                      instanceId: runtime.instanceId,
+                      providerSessionId: input.providerSessionId,
+                      cause: `Thread ${input.threadId} changed while its prewarmed session opened.`,
                     });
                   }
                   yield* writeProviderSessionEvents({
@@ -3878,11 +3941,17 @@ export const layerWithOptions = (
                         reason: "manual_shutdown",
                         detail: "The provider session start was interrupted.",
                       }
-                    : {
-                        providerSessionId: input.providerSessionId,
-                        reason: "runtime_error",
-                        detail: "Failed to persist the provider-session attachment.",
-                      },
+                    : attachCancelled
+                      ? {
+                          providerSessionId: input.providerSessionId,
+                          reason: "manual_shutdown",
+                          detail: "Prewarmed provider session was discarded before attach.",
+                        }
+                      : {
+                          providerSessionId: input.providerSessionId,
+                          reason: "runtime_error",
+                          detail: "Failed to persist the provider-session attachment.",
+                        },
                 ).pipe(logReleaseFailure(input.providerSessionId)),
               ),
             );
@@ -3894,6 +3963,7 @@ export const layerWithOptions = (
             return exposedRuntime;
           }),
         );
+      const open: ProviderSessionManagerV2Shape["open"] = openInternal;
 
       const prewarmThread: ProviderSessionManagerV2Shape["prewarmThread"] = Effect.fn(
         "ProviderSessionManager.prewarmThread",
@@ -3975,14 +4045,43 @@ export const layerWithOptions = (
             thread,
             modelSelection: thread.modelSelection,
           });
-          const latestRuns = yield* projectionStore.getThreadRecords(threadId, ["runs"], {
-            runStatuses: WORKING_RUN_STATUS_LIST,
+          const isPrewarmTargetCurrent = Effect.gen(function* () {
+            if (shutdownSignal.received) return false;
+            const latest = yield* projectionStore
+              .getThreadRecords(threadId, ["runs"], {
+                runStatuses: WORKING_RUN_STATUS_LIST,
+              })
+              .pipe(Effect.option);
+            if (Option.isNone(latest)) return false;
+            if (
+              !samePrewarmThreadConfig(thread, latest.value.thread) ||
+              latest.value.runs.some((run) => WORKING_RUN_STATUSES.has(run.status))
+            ) {
+              return false;
+            }
+            if (Option.isSome(serverSettings)) {
+              const currentSettings = yield* serverSettings.value.getSettings.pipe(Effect.option);
+              if (
+                Option.isNone(currentSettings) ||
+                !resolveProjectProviderInstanceEnabled(
+                  currentSettings.value,
+                  latest.value.thread.projectId,
+                  latest.value.thread.modelSelection.instanceId,
+                )
+              ) {
+                return false;
+              }
+            }
+            const latestPolicy = yield* runtimePolicyService.value
+              .resolve({
+                thread: latest.value.thread,
+                modelSelection: latest.value.thread.modelSelection,
+              })
+              .pipe(Effect.option);
+            if (Option.isNone(latestPolicy)) return false;
+            return sameRuntimePolicy(resolvedRuntimePolicy, latestPolicy.value);
           });
-          if (
-            latestRuns.thread.archivedAt !== null ||
-            latestRuns.thread.deletedAt !== null ||
-            latestRuns.runs.some((run) => WORKING_RUN_STATUSES.has(run.status))
-          ) {
+          if (!(yield* isPrewarmTargetCurrent)) {
             return { warmed: false };
           }
           if ((yield* Ref.get(sessions)).has(key)) {
@@ -3992,12 +4091,13 @@ export const layerWithOptions = (
           const existingSession = providerSessions.find(
             (session) => session.id === providerSessionId,
           );
-          yield* open({
+          yield* openInternal({
             threadId,
             providerSessionId,
             modelSelection: thread.modelSelection,
             runtimePolicy: resolvedRuntimePolicy,
             expectedDriver: providerThread.nativeThreadRef?.driver ?? providerThread.driver,
+            validateBeforeAttach: isPrewarmTargetCurrent,
             ...(existingSession === undefined ? {} : { resumeFromSession: existingSession }),
             ...(providerThread.nativeThreadRef?.nativeId == null
               ? {}

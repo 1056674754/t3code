@@ -1,4 +1,9 @@
 import type { OrchestrationV2TurnItem } from "@t3tools/contracts";
+import {
+  MCP_APP_OUTPUT_KEY,
+  readMcpAppReference,
+  type McpAppReference,
+} from "@t3tools/shared/mcpApp";
 import { viewedImagePreviewPath } from "@t3tools/shared/mediaPreview";
 import {
   MAX_TOOL_OUTPUT_IMAGE_BASE64_LENGTH,
@@ -17,6 +22,7 @@ const IMAGE_BODY_KEYS = new Set(["data", "blob", "base64", ...UNAMBIGUOUS_IMAGE_
 const MAX_DEPTH = 32;
 const MIN_BODY_LENGTH = 64;
 const MAX_INLINE_IMAGE_DATA_URI_BYTES = 16_384;
+const MAX_MCP_APP_PAYLOAD_BYTES = 256 * 1024;
 const BASE64_BODY = /^[A-Za-z0-9+/_-]+={0,2}$/;
 const INLINE_IMAGE_DATA_URI_PREFIX = /data:image\//i;
 const INLINE_IMAGE_DATA_URI =
@@ -138,9 +144,29 @@ function strip(
   return next ?? record;
 }
 
+function fitsWithinJsonBudget(value: unknown, maxBytes: number): boolean {
+  try {
+    const json = JSON.stringify(value);
+    return json !== undefined && Buffer.byteLength(json, "utf8") <= maxBytes;
+  } catch {
+    return false;
+  }
+}
+
+function readValidMcpAppEnvelope(
+  output: unknown,
+): { readonly app: McpAppReference; readonly record: UnknownRecord } | undefined {
+  if (typeof output !== "object" || output === null || Array.isArray(output)) return undefined;
+  const record = output as UnknownRecord;
+  if (!(MCP_APP_OUTPUT_KEY in record) || !("result" in record)) return undefined;
+  const app = readMcpAppReference(record[MCP_APP_OUTPUT_KEY]);
+  return app === undefined ? undefined : { app, record };
+}
+
 /** Image bytes are stored twice; retain only size-limited toolOutputImageBlocks that are served,
- * and replace oversized inline base64 image data URIs with bounded placeholders.
- * A viewedImagePath previews the file itself, so its item serves none; context handoffs skip tools. */
+ * MCP app payloads within the 256 KiB detail budget, and replace oversized inline base64 image
+ * data URIs with bounded placeholders. A viewedImagePath previews the file itself, so its item
+ * serves none; context handoffs skip tools. */
 export function stripUnservedToolOutputImageBytes(
   item: OrchestrationV2TurnItem,
 ): OrchestrationV2TurnItem {
@@ -153,6 +179,37 @@ export function stripUnservedToolOutputImageBytes(
     return item;
   }
   const served = viewedImagePreviewPath(item.viewedImagePath) === undefined ? undefined : [];
+  const mcpAppEnvelope = readValidMcpAppEnvelope(item.output);
+  if (mcpAppEnvelope !== undefined) {
+    const { app, record } = mcpAppEnvelope;
+    const keepResult = fitsWithinJsonBudget(
+      { [MCP_APP_OUTPUT_KEY]: app, result: record.result },
+      MAX_MCP_APP_PAYLOAD_BYTES,
+    );
+    let output: unknown = item.output;
+    if (!keepResult) {
+      output = strip(item.output, undefined, { output: item.output, served }, 0);
+    } else if (!fitsWithinJsonBudget(record, MAX_MCP_APP_PAYLOAD_BYTES)) {
+      let next: UnknownRecord | undefined;
+      for (const entryKey in record) {
+        if (!Object.hasOwn(record, entryKey) || entryKey === "result") continue;
+        const entry = record[entryKey];
+        const stripped = strip(entry, entryKey, { output: item.output, served }, 1);
+        if (stripped !== entry) {
+          next ??= { ...record };
+          next[entryKey] = stripped;
+        }
+      }
+      output = next ?? record;
+    }
+    const input =
+      item.input === undefined ||
+      item.input === null ||
+      fitsWithinJsonBudget(item.input, MAX_MCP_APP_PAYLOAD_BYTES)
+        ? item.input
+        : strip(item.input, undefined, { output: undefined, served: [] }, 0);
+    return output === item.output && input === item.input ? item : { ...item, input, output };
+  }
   const output =
     item.output === undefined || item.output === null
       ? item.output

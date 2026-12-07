@@ -1,4 +1,5 @@
 import { NodeId, ThreadId, TurnItemId, type OrchestrationV2TurnItem } from "@t3tools/contracts";
+import { MCP_APP_OUTPUT_KEY } from "@t3tools/shared/mcpApp";
 import { toolOutputImages } from "@t3tools/shared/toolOutput";
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
@@ -183,5 +184,88 @@ describe("stripUnservedToolOutputImageBytes", () => {
       keepText: { imageData: "not base64 content!" },
       inlineUpper: "prefix [omitted inline image/png image (20 KB)] suffix",
     });
+  });
+
+  it("keeps MCP app output.result and input image payloads within the 256 KiB budget and strips oversized or invalid envelopes", () => {
+    const app = {
+      attachmentId: "att-1",
+      server: "docs",
+      tool: "chart",
+      resourceUri: "ui://docs/chart",
+    };
+    const largeDataUri = `data:image/png;base64,${Buffer.alloc(20_000, 4).toString("base64")}`;
+    const withinBudget = {
+      ...itemBase,
+      type: "dynamic_tool" as const,
+      toolName: "docs.chart",
+      input: { imageBase64: PNG_BASE64, preview: largeDataUri },
+      output: {
+        [MCP_APP_OUTPUT_KEY]: app,
+        result: {
+          content: [{ type: "image", mimeType: "image/png", data: PNG_BASE64 }],
+          structuredContent: {
+            b64_json: PNG_BASE64,
+            image_base64: PNG_BASE64,
+            imageBase64: PADDED_BASE64,
+            imageData: PNG_BASE64,
+            inline: largeDataUri,
+          },
+        },
+      },
+    } satisfies OrchestrationV2TurnItem;
+    expect(stripUnservedToolOutputImageBytes(withinBudget)).toBe(withinBudget);
+
+    const oversizedBytes = 220_000;
+    const oversizedBase64 = Buffer.alloc(oversizedBytes, 6).toString("base64");
+    const oversizedResult = {
+      ...withinBudget,
+      input: { imageBase64: PNG_BASE64 },
+      output: {
+        [MCP_APP_OUTPUT_KEY]: app,
+        result: { structuredContent: { imageData: oversizedBase64 } },
+      },
+    } satisfies OrchestrationV2TurnItem;
+    const strippedOversizedResult = stripUnservedToolOutputImageBytes(oversizedResult);
+    expect(strippedOversizedResult.type).toBe("dynamic_tool");
+    if (strippedOversizedResult.type === "dynamic_tool") {
+      expect(strippedOversizedResult.input).toEqual({ imageBase64: PNG_BASE64 });
+      expect(strippedOversizedResult.output).toEqual({
+        [MCP_APP_OUTPUT_KEY]: app,
+        result: { structuredContent: { sizeBytes: oversizedBytes } },
+      });
+    }
+
+    const oversizedInput = {
+      ...withinBudget,
+      input: { imageBase64: oversizedBase64 },
+      output: {
+        [MCP_APP_OUTPUT_KEY]: app,
+        result: { structuredContent: { imageData: PNG_BASE64 } },
+      },
+    } satisfies OrchestrationV2TurnItem;
+    const strippedOversizedInput = stripUnservedToolOutputImageBytes(oversizedInput);
+    expect(strippedOversizedInput.type).toBe("dynamic_tool");
+    if (strippedOversizedInput.type === "dynamic_tool") {
+      expect(strippedOversizedInput.input).toEqual({ sizeBytes: oversizedBytes });
+      expect(strippedOversizedInput.output).toBe(oversizedInput.output);
+    }
+
+    const forgedApp = {
+      ...withinBudget,
+      input: { imageBase64: PNG_BASE64 },
+      output: {
+        [MCP_APP_OUTPUT_KEY]: { ...app, resourceUri: "https://example.test/chart" },
+        result: { structuredContent: { imageData: PNG_BASE64 } },
+      },
+    } satisfies OrchestrationV2TurnItem;
+    const strippedForged = stripUnservedToolOutputImageBytes(forgedApp);
+    expect(strippedForged.type).toBe("dynamic_tool");
+    if (strippedForged.type === "dynamic_tool") {
+      expect(strippedForged.input).toEqual({ sizeBytes: PNG_BYTES });
+      expect(strippedForged.output).toEqual({
+        [MCP_APP_OUTPUT_KEY]: { ...app, resourceUri: "https://example.test/chart" },
+        result: { structuredContent: { sizeBytes: PNG_BYTES } },
+      });
+    }
   });
 });

@@ -24,7 +24,7 @@ import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 
 import { MCP_APP_OUTPUT_KEY } from "@t3tools/shared/mcpApp";
-import { omitToolOutputImageData } from "@t3tools/shared/toolOutput";
+import { omitToolOutputImageData, toolOutputImages } from "@t3tools/shared/toolOutput";
 import { restoreSubagentBodies } from "@t3tools/shared/orchestrationV2DedupedBodies";
 import { coalesceLiveUpdatedEvents } from "./ThreadLiveEventCoalescer.ts";
 import {
@@ -622,6 +622,81 @@ describe("orchestration V2 wire projection", () => {
       },
       outputOmitted: true,
     });
+  });
+
+  it("preserves outputIndicatesFailure when command output truncation clips a middle failure marker", () => {
+    const middleFailureOutput = `${"a".repeat(28_000)}\ncat: missing-file: No such file or directory\n${"b".repeat(40_000)}`;
+    const failedCommand = {
+      ...base,
+      type: "command_execution" as const,
+      input: "cat missing-file",
+      output: middleFailureOutput,
+    } satisfies OrchestrationV2TurnItem;
+    const storedFailed = boundToolOutputForStorage(failedCommand);
+    expect(storedFailed).not.toBe(failedCommand);
+    expect(storedFailed.type).toBe("command_execution");
+    if (storedFailed.type !== "command_execution") return;
+    expect(storedFailed.output).not.toContain("No such file or directory");
+    expect(storedFailed.outputIndicatesFailure).toBe(true);
+    expect(boundToolOutputForStorage(storedFailed)).toBe(storedFailed);
+    expect(projectTurnItemForWire(storedFailed)).toMatchObject({
+      outputIndicatesFailure: true,
+      outputOmitted: true,
+    });
+
+    const succeededCommand = {
+      ...failedCommand,
+      exitCode: 0,
+    } satisfies OrchestrationV2TurnItem;
+    const storedSucceeded = boundToolOutputForStorage(succeededCommand);
+    expect(storedSucceeded).not.toHaveProperty("outputIndicatesFailure");
+    expect(projectTurnItemForWire(storedSucceeded)).not.toHaveProperty("outputIndicatesFailure");
+  });
+
+  it("exempts source.data before top-level data on served image blocks when bounding tool output", () => {
+    const servedBase64 = Buffer.alloc(60_000, 3).toString("base64");
+    const withSourceAndTopLevelData: OrchestrationV2TurnItem = {
+      ...base,
+      output: {
+        content: [
+          {
+            type: "image",
+            source: { type: "base64", media_type: "image/png", data: servedBase64 },
+            data: "x".repeat(80_000),
+          },
+        ],
+      },
+    };
+    const storedWithSource = boundToolOutputForStorage(withSourceAndTopLevelData);
+    expect(storedWithSource.type).toBe("dynamic_tool");
+    if (storedWithSource.type !== "dynamic_tool") return;
+    expect(toolOutputImages(storedWithSource.output)).toEqual([
+      { mimeType: "image/png", data: servedBase64 },
+    ]);
+    expect(
+      Buffer.byteLength(JSON.stringify(omitToolOutputImageData(storedWithSource.output)), "utf8"),
+    ).toBeLessThanOrEqual(51_200);
+    expect(boundToolOutputForStorage(storedWithSource)).toBe(storedWithSource);
+
+    const withSourceWithoutData: OrchestrationV2TurnItem = {
+      ...base,
+      output: {
+        content: [
+          {
+            type: "image",
+            source: { type: "base64", media_type: "image/png" },
+            data: "x".repeat(80_000),
+          },
+        ],
+      },
+    };
+    const storedWithoutSourceData = boundToolOutputForStorage(withSourceWithoutData);
+    expect(storedWithoutSourceData.type).toBe("dynamic_tool");
+    if (storedWithoutSourceData.type !== "dynamic_tool") return;
+    expect(
+      Buffer.byteLength(JSON.stringify(storedWithoutSourceData.output), "utf8"),
+    ).toBeLessThanOrEqual(51_200);
+    expect(boundToolOutputForStorage(storedWithoutSourceData)).toBe(storedWithoutSourceData);
   });
 });
 
