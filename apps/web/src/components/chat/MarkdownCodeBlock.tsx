@@ -1,7 +1,15 @@
 import { useGT } from "gt-react";
 import { PlayIcon, WrapTextIcon, CheckIcon, CopyIcon } from "lucide-react";
 import { toHtml } from "hast-util-to-html";
-import React, { Suspense, use, useEffect, useId, useRef, useState, type ReactNode } from "react";
+import React, {
+  Suspense,
+  use,
+  useEffect,
+  useId,
+  useState,
+  useSyncExternalStore,
+  type ReactNode,
+} from "react";
 
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import { useClientSettings } from "../../hooks/useSettings";
@@ -31,6 +39,7 @@ import {
   highlightCodeInWorker,
   isMarkdownWorkerAvailable,
   type WorkerHighlightResult,
+  type WorkerOutcome,
 } from "./markdownWorkerClient";
 import { PierreEntryIcon } from "./PierreEntryIcon";
 
@@ -343,9 +352,253 @@ interface UncachedShikiCodeBlockProps {
   preserveLines: boolean;
 }
 
-interface WorkerHighlightedState {
-  readonly code: string;
-  readonly result: WorkerHighlightResult;
+type WorkerCodeHighlightSnapshot =
+  | { readonly phase: "pending" }
+  | {
+      readonly phase: "ready";
+      readonly configKey: string;
+      readonly code: string;
+      readonly result: WorkerHighlightResult;
+    }
+  | { readonly phase: "fallback" };
+
+const PENDING_HIGHLIGHT_SNAPSHOT: WorkerCodeHighlightSnapshot = { phase: "pending" };
+const FALLBACK_HIGHLIGHT_SNAPSHOT: WorkerCodeHighlightSnapshot = { phase: "fallback" };
+
+type WorkerCodeHighlightMachineState =
+  | {
+      readonly phase: "idle";
+      readonly nextAttemptId: number;
+      readonly snapshot: WorkerCodeHighlightSnapshot;
+    }
+  | {
+      readonly phase: "active";
+      readonly nextAttemptId: number;
+      readonly configKey: string;
+      readonly activeAttemptId: number;
+      readonly appliedAttemptId: number;
+      readonly isStreaming: boolean;
+      readonly snapshot: WorkerCodeHighlightSnapshot;
+    }
+  | {
+      readonly phase: "fallback";
+      readonly snapshot: WorkerCodeHighlightSnapshot;
+    };
+
+type WorkerCodeHighlightEvent =
+  | {
+      readonly type: "sync";
+      readonly configKey: string;
+      readonly code: string;
+      readonly isStreaming: boolean;
+    }
+  | {
+      readonly type: "outcome";
+      readonly attemptId: number;
+      readonly configKey: string;
+      readonly code: string;
+      readonly cacheKey: string;
+      readonly outcome: WorkerOutcome<WorkerHighlightResult>;
+    }
+  | { readonly type: "dispose" };
+
+type WorkerCodeHighlightEffect =
+  | { readonly type: "request"; readonly attemptId: number }
+  | {
+      readonly type: "cache_html";
+      readonly cacheKey: string;
+      readonly result: WorkerHighlightResult;
+    }
+  | { readonly type: "dispose_worker" };
+
+function transitionWorkerCodeHighlight(
+  state: WorkerCodeHighlightMachineState,
+  event: WorkerCodeHighlightEvent,
+): {
+  readonly state: WorkerCodeHighlightMachineState;
+  readonly effects: ReadonlyArray<WorkerCodeHighlightEffect>;
+} {
+  if (state.phase === "fallback") {
+    return event.type === "dispose"
+      ? { state, effects: [{ type: "dispose_worker" }] }
+      : { state, effects: [] };
+  }
+  switch (event.type) {
+    case "sync": {
+      if (
+        state.phase === "idle" &&
+        state.snapshot.phase === "ready" &&
+        state.snapshot.configKey === event.configKey &&
+        state.snapshot.code === event.code &&
+        !event.isStreaming
+      ) {
+        return {
+          state: {
+            phase: "active",
+            nextAttemptId: state.nextAttemptId,
+            configKey: event.configKey,
+            activeAttemptId: state.nextAttemptId,
+            appliedAttemptId: state.nextAttemptId,
+            isStreaming: false,
+            snapshot: state.snapshot,
+          },
+          effects: [],
+        };
+      }
+      const attemptId = state.nextAttemptId + 1;
+      const sameConfig = state.phase === "active" && state.configKey === event.configKey;
+      return {
+        state: {
+          phase: "active",
+          nextAttemptId: attemptId,
+          configKey: event.configKey,
+          activeAttemptId: attemptId,
+          appliedAttemptId: sameConfig ? state.appliedAttemptId : 0,
+          isStreaming: event.isStreaming,
+          snapshot: state.snapshot,
+        },
+        effects: [{ type: "request", attemptId }],
+      };
+    }
+    case "outcome": {
+      if (state.phase !== "active" || state.configKey !== event.configKey) {
+        return { state, effects: [] };
+      }
+      if (event.outcome.status === "unavailable") {
+        return {
+          state: { phase: "fallback", snapshot: FALLBACK_HIGHLIGHT_SNAPSHOT },
+          effects: [],
+        };
+      }
+      if (event.outcome.status !== "ok") return { state, effects: [] };
+      if (event.attemptId <= state.appliedAttemptId) return { state, effects: [] };
+      if (!state.isStreaming && event.attemptId !== state.activeAttemptId) {
+        return { state, effects: [] };
+      }
+      return {
+        state: {
+          ...state,
+          appliedAttemptId: event.attemptId,
+          snapshot: {
+            phase: "ready",
+            configKey: event.configKey,
+            code: event.code,
+            result: event.outcome.value,
+          },
+        },
+        effects: state.isStreaming
+          ? []
+          : [{ type: "cache_html", cacheKey: event.cacheKey, result: event.outcome.value }],
+      };
+    }
+    case "dispose":
+      return {
+        state: {
+          phase: "idle",
+          nextAttemptId: state.nextAttemptId,
+          snapshot: state.snapshot,
+        },
+        effects: [{ type: "dispose_worker" }],
+      };
+  }
+}
+
+function selectActiveWorkerHighlight(
+  snapshot: WorkerCodeHighlightSnapshot,
+  input: {
+    readonly code: string;
+    readonly configKey: string;
+    readonly preserveLines: boolean;
+  },
+): WorkerHighlightResult | null {
+  if (snapshot.phase !== "ready" || snapshot.configKey !== input.configKey) return null;
+  if (snapshot.code === input.code) return snapshot.result;
+  if (input.preserveLines && input.code.startsWith(snapshot.code)) return snapshot.result;
+  return null;
+}
+
+function createWorkerHighlightController(streamKey: string) {
+  let state: WorkerCodeHighlightMachineState = {
+    phase: "idle",
+    nextAttemptId: 0,
+    snapshot: PENDING_HIGHLIGHT_SNAPSHOT,
+  };
+  const listeners = new Set<() => void>();
+
+  const apply = (
+    event: WorkerCodeHighlightEvent,
+    requestInput?: {
+      readonly code: string;
+      readonly language: string;
+      readonly themeName: DiffThemeName;
+      readonly cacheKey: string;
+      readonly configKey: string;
+      readonly preserveLines: boolean;
+    },
+  ) => {
+    const previousSnapshot = state.snapshot;
+    const next = transitionWorkerCodeHighlight(state, event);
+    state = next.state;
+    for (const effect of next.effects) {
+      if (effect.type === "dispose_worker") {
+        disposeHighlightInWorker(streamKey);
+      } else if (effect.type === "cache_html") {
+        const html =
+          effect.result.kind === "html" ? effect.result.html : toHtml(effect.result.root);
+        highlightedCodeCache.set(
+          effect.cacheKey,
+          html,
+          estimateHighlightedSize(html, effect.cacheKey),
+        );
+      } else if (effect.type === "request" && requestInput !== undefined) {
+        const { code, language, themeName, cacheKey, configKey, preserveLines } = requestInput;
+        const attemptId = effect.attemptId;
+        void highlightCodeInWorker({
+          key: streamKey,
+          code,
+          language,
+          themeName,
+          customTheme: resolveWorkerSyntaxTheme(themeName),
+          incremental: preserveLines,
+        }).then((outcome) => {
+          apply({ type: "outcome", attemptId, configKey, code, cacheKey, outcome });
+        });
+      }
+    }
+    if (state.snapshot !== previousSnapshot) {
+      for (const listener of listeners) listener();
+    }
+  };
+
+  return {
+    subscribe: (listener: () => void) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    getSnapshot: () => state.snapshot,
+    sync: (input: {
+      readonly code: string;
+      readonly language: string;
+      readonly themeName: DiffThemeName;
+      readonly cacheKey: string;
+      readonly configKey: string;
+      readonly isStreaming: boolean;
+      readonly preserveLines: boolean;
+    }) => {
+      apply(
+        {
+          type: "sync",
+          configKey: input.configKey,
+          code: input.code,
+          isStreaming: input.isStreaming,
+        },
+        input,
+      );
+    },
+    dispose: () => apply({ type: "dispose" }),
+  };
 }
 
 function WorkerShikiCodeBlock({
@@ -357,67 +610,27 @@ function WorkerShikiCodeBlock({
   preserveLines,
 }: UncachedShikiCodeBlockProps) {
   const streamKey = useId();
-  const mountedRef = useRef(false);
-  const configKeyRef = useRef("");
-  const requestSeqRef = useRef(0);
-  const appliedSeqRef = useRef(0);
-  const [highlighted, setHighlighted] = useState<WorkerHighlightedState | null>(null);
-  const [fallbackToMainThread, setFallbackToMainThread] = useState(false);
+  const configKey = `${language}\u0000${themeName}\u0000${preserveLines ? "1" : "0"}`;
+  const [controller] = useState(() => createWorkerHighlightController(streamKey));
+  const snapshot = useSyncExternalStore(controller.subscribe, controller.getSnapshot);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tracks mount lifetime and disposes the code block's incremental tokenizer in the Web Worker on unmount
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      disposeHighlightInWorker(streamKey);
-    };
-  }, [streamKey]);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- disposes the code block's incremental tokenizer in the Web Worker on unmount or Activity hide
+  useEffect(() => () => controller.dispose(), [controller]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- offloads code syntax highlighting to the markdown Web Worker with latest-wins deduplication
   useEffect(() => {
-    if (fallbackToMainThread) {
-      configKeyRef.current = "";
-      return;
-    }
-    const configKey = `${language}\u0000${themeName}\u0000${preserveLines ? "1" : "0"}`;
-    configKeyRef.current = configKey;
-    const seq = ++requestSeqRef.current;
-    const customTheme = resolveWorkerSyntaxTheme(themeName);
-    void highlightCodeInWorker({
-      key: streamKey,
+    controller.sync({
       code,
       language,
       themeName,
-      customTheme,
-      incremental: preserveLines,
-    }).then((outcome) => {
-      if (!mountedRef.current || configKeyRef.current !== configKey) return;
-      if (outcome.status === "ok") {
-        if (seq <= appliedSeqRef.current) return;
-        if (!isStreaming && seq !== requestSeqRef.current) return;
-        appliedSeqRef.current = seq;
-        const result = outcome.value;
-        if (!isStreaming) {
-          const html = result.kind === "html" ? result.html : toHtml(result.root);
-          highlightedCodeCache.set(cacheKey, html, estimateHighlightedSize(html, cacheKey));
-        }
-        setHighlighted({ code, result });
-      } else if (outcome.status === "unavailable") {
-        setFallbackToMainThread(true);
-      }
+      cacheKey,
+      configKey,
+      isStreaming,
+      preserveLines,
     });
-  }, [
-    cacheKey,
-    code,
-    fallbackToMainThread,
-    isStreaming,
-    language,
-    preserveLines,
-    streamKey,
-    themeName,
-  ]);
+  }, [cacheKey, code, configKey, controller, isStreaming, language, preserveLines, themeName]);
 
-  if (fallbackToMainThread) {
+  if (snapshot.phase === "fallback") {
     // Isolate fallback suspension so React unmounts the worker placeholder
     // instead of hiding it beside the outer Suspense boundary's fallback.
     return (
@@ -440,8 +653,11 @@ function WorkerShikiCodeBlock({
     );
   }
 
-  const activeResult =
-    highlighted !== null && (isStreaming || highlighted.code === code) ? highlighted.result : null;
+  const activeResult = selectActiveWorkerHighlight(snapshot, {
+    code,
+    configKey,
+    preserveLines,
+  });
 
   if (activeResult === null) {
     return (

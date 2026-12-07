@@ -28,7 +28,10 @@ import { usePullRequestLinking } from "../hooks/usePullRequestLinking";
 import { useComposerSelection } from "./chat/useComposerSelection";
 import { useComposerFocus } from "./chat/useComposerFocus";
 import { useProjectCloneBanner } from "./chat/useProjectCloneBanner";
-import { useAttachmentPreviewHandoff } from "./chat/useAttachmentPreviewHandoff";
+import {
+  OptimisticBlobPreviewsContext,
+  useAttachmentPreviewHandoff,
+} from "./chat/useAttachmentPreviewHandoff";
 import {
   applyOptimisticUserMessagesAction,
   createOptimisticBlobPreviews,
@@ -818,7 +821,10 @@ export default function ChatView(props: ChatViewProps) {
     return accepted;
   });
   const [isWorkspaceFileDragActive, setIsWorkspaceFileDragActive] = useState(false);
-  const [optimisticBlobPreviews] = useState(createOptimisticBlobPreviews);
+  const hostedBlobPreviews = use(OptimisticBlobPreviewsContext);
+  const [localBlobPreviews] = useState(createOptimisticBlobPreviews);
+  const useHostedBlobPreviews = !embedded && hostedBlobPreviews !== null;
+  const optimisticBlobPreviews = useHostedBlobPreviews ? hostedBlobPreviews : localBlobPreviews;
   const [heldOptimisticUserMessages, setHeldOptimisticUserMessages] = useState(() =>
     emptyOptimisticUserMessages(threadId),
   );
@@ -1812,6 +1818,7 @@ export default function ChatView(props: ChatViewProps) {
     serverVisibleTurnItems,
     handoff: optimisticState.handoff,
     blobPreviews: optimisticBlobPreviews,
+    revokeOnCleanup: !useHostedBlobPreviews,
     setOptimisticUserMessages: setHeldOptimisticUserMessages,
   });
   const anchoredTimelineMessages = feedbackSubmissions.flatMap((submission) =>
@@ -2263,6 +2270,7 @@ export default function ChatView(props: ChatViewProps) {
     activeThreadRef &&
     activePreviewMiniPlayer &&
     previewMiniPlayerVisible &&
+    !hiddenThread &&
     (activePreviewMiniPlayer.source.kind === "device" || canOperatePreview)
       ? activePreviewMiniPlayer
       : null;
@@ -3728,7 +3736,7 @@ export default function ChatView(props: ChatViewProps) {
       activeSurfaceId={activeRightPanelSurface?.id ?? null}
       threadRef={activeThreadRef}
       environmentId={activeThread.environmentId}
-      visible={rightPanelOpen}
+      visible={rightPanelOpen && !hiddenThread}
       composerDraftTarget={composerDraftTarget}
       keybindings={keybindings}
       previewScripts={activeProject ? activeProjectScripts : undefined}

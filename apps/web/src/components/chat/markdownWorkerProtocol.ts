@@ -2,11 +2,12 @@ import type { ThemeSyntax } from "@t3tools/shared/themePalettes";
 import type { Root } from "hast";
 
 import type { HighlightedLines } from "../../lib/incrementalHighlighting";
+import type { DIFF_THEME_NAMES } from "../../lib/readableSyntaxTheme";
 import type { MarkdownExtensions, WordsHastOptions } from "../../markdown/wordsHast";
 
 export interface WorkerSyntaxTheme {
   readonly name: string;
-  readonly baseTheme: "t3-light" | "pierre-dark";
+  readonly baseTheme: (typeof DIFF_THEME_NAMES)[keyof typeof DIFF_THEME_NAMES];
   readonly syntax: ThemeSyntax;
 }
 

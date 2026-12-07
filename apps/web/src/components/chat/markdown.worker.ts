@@ -1,23 +1,24 @@
 /// <reference lib="webworker" />
 
 import "@t3tools/client-runtime/highlighting-extensions";
-import "../../lib/readableSyntaxTheme";
+import {
+  DIFF_THEME_NAMES,
+  PREFERRED_HIGHLIGHTER,
+  registerSyntaxZedTheme,
+} from "../../lib/readableSyntaxTheme";
 
 import {
-  getResolvedOrResolveTheme,
   getSharedHighlighter,
   hasResolvedThemes,
-  registerCustomTheme,
-  renderTokenLines,
   resolveTheme,
   type DiffsHighlighter,
-  type HighlighterTypes,
   type SupportedLanguages,
-  type ThemedToken,
-  type TokensResult,
 } from "@pierre/diffs";
 
-import { resolveHighlightRootStyle } from "../../lib/incrementalHighlighting";
+import {
+  createIncrementalHighlightStream,
+  type IncrementalHighlightStream,
+} from "../../lib/incrementalHighlighting";
 import { wordsHast } from "../../markdown/wordsHast";
 import { splitMarkdownBlocks } from "./markdownStreamBlocks";
 import {
@@ -28,66 +29,53 @@ import {
   type WorkerSyntaxTheme,
 } from "./markdownWorkerProtocol";
 
-const WORKER_PREFERRED_HIGHLIGHTER: HighlighterTypes = "highlights";
-const WORKER_DEFAULT_THEMES = ["t3-light", "pierre-dark"] as const;
+const DEFAULT_THEMES = Object.values(DIFF_THEME_NAMES);
+const MAX_HIGHLIGHTER_CACHE_ENTRIES = 256;
 
 interface StoredProjection {
   readonly optionsKey: string;
+  readonly splitBlocks: boolean;
   readonly blocks: MarkdownProjectedBlock[];
 }
 
 interface StoredHighlightStream {
   readonly language: string;
   readonly themeName: string;
-  previous: string;
-  rootStyle: string | undefined;
-  tokenizer: ReturnType<DiffsHighlighter["createStreamTokenizer"]> | undefined;
+  readonly stream: IncrementalHighlightStream;
 }
 
 const projections = new Map<string, StoredProjection>();
 const highlightStreams = new Map<string, StoredHighlightStream>();
-const highlightGenerations = new Map<string, number>();
+// Tracks only keys with an in-flight async highlight request; removed on settle, error, or dispose.
+const activeHighlightRequestIds = new Map<string, number>();
 const highlighterPromises = new Map<string, Promise<DiffsHighlighter>>();
-const registeredThemes = new Set<string>(WORKER_DEFAULT_THEMES);
+const registeredThemes = new Set<string>(DEFAULT_THEMES);
 
 function post(response: MarkdownWorkerResponse) {
   self.postMessage(response, { transfer: [] });
 }
 
-function disposeHighlightStream(key: string) {
-  highlightGenerations.set(key, (highlightGenerations.get(key) ?? 0) + 1);
-  const stream = highlightStreams.get(key);
-  if (stream) {
-    stream.tokenizer?.dispose();
+function disposeHighlightStreamOnly(key: string) {
+  const entry = highlightStreams.get(key);
+  if (entry) {
+    entry.stream.dispose();
     highlightStreams.delete(key);
   }
+}
+
+function disposeHighlightStream(key: string) {
+  activeHighlightRequestIds.delete(key);
+  disposeHighlightStreamOnly(key);
 }
 
 async function ensureWorkerTheme(themeName: string, customTheme?: WorkerSyntaxTheme) {
   if (!customTheme) return;
   if (!registeredThemes.has(customTheme.name)) {
     registeredThemes.add(customTheme.name);
-    registerCustomTheme(
-      customTheme.name,
-      async () => {
-        const base = await getResolvedOrResolveTheme(customTheme.baseTheme, "highlights");
-        if (!base.zed) throw new Error(`${customTheme.baseTheme} has no Highlights palette`);
-        const foreground = customTheme.syntax.foreground?.color;
-        return {
-          ...base.zed,
-          name: customTheme.name,
-          style: {
-            ...base.zed.style,
-            ...(foreground ? { "editor.foreground": foreground } : {}),
-            syntax: customTheme.syntax,
-          },
-        };
-      },
-      "zed",
-    );
+    registerSyntaxZedTheme(customTheme);
   }
-  if (!hasResolvedThemes([themeName], "highlights")) {
-    await resolveTheme(themeName, "highlights");
+  if (!hasResolvedThemes([themeName], PREFERRED_HIGHLIGHTER)) {
+    await resolveTheme(themeName, PREFERRED_HIGHLIGHTER);
   }
 }
 
@@ -96,21 +84,28 @@ function getWorkerHighlighter(language: string, themeName: string): Promise<Diff
   const cached = highlighterPromises.get(cacheKey);
   if (cached) return cached;
 
-  const themes = WORKER_DEFAULT_THEMES.includes(themeName as (typeof WORKER_DEFAULT_THEMES)[number])
-    ? [...WORKER_DEFAULT_THEMES]
-    : [...WORKER_DEFAULT_THEMES, themeName];
+  const themes = DEFAULT_THEMES.includes(themeName as (typeof DEFAULT_THEMES)[number])
+    ? [...DEFAULT_THEMES]
+    : [...DEFAULT_THEMES, themeName];
 
   const promise = getSharedHighlighter({
     themes,
     langs: [language as SupportedLanguages],
-    preferredHighlighter: WORKER_PREFERRED_HIGHLIGHTER,
+    preferredHighlighter: PREFERRED_HIGHLIGHTER,
   }).catch((error) => {
-    highlighterPromises.delete(cacheKey);
     if (language === "text") {
+      highlighterPromises.delete(cacheKey);
       throw error;
     }
-    return getWorkerHighlighter("text", themeName);
+    return getWorkerHighlighter("text", themeName).catch((fallbackError) => {
+      highlighterPromises.delete(cacheKey);
+      throw fallbackError;
+    });
   });
+  if (highlighterPromises.size >= MAX_HIGHLIGHTER_CACHE_ENTRIES) {
+    const oldestKey = highlighterPromises.keys().next().value;
+    if (oldestKey !== undefined) highlighterPromises.delete(oldestKey);
+  }
   highlighterPromises.set(cacheKey, promise);
   return promise;
 }
@@ -121,7 +116,8 @@ function handleProject(request: Extract<MarkdownWorkerRequest, { type: "project"
       ? (splitMarkdownBlocks(request.text) ?? [request.text])
       : [request.text];
     const previous = projections.get(request.key);
-    const sameOptions = previous?.optionsKey === request.optionsKey;
+    const sameOptions =
+      previous?.optionsKey === request.optionsKey && previous.splitBlocks === request.splitBlocks;
     const from = sameOptions ? diffProjectedBlocks(previous.blocks, sources) : 0;
 
     const changed: MarkdownProjectedBlock[] = [];
@@ -138,6 +134,7 @@ function handleProject(request: Extract<MarkdownWorkerRequest, { type: "project"
 
     projections.set(request.key, {
       optionsKey: request.optionsKey,
+      splitBlocks: request.splitBlocks,
       blocks: nextBlocks,
     });
 
@@ -161,35 +158,17 @@ function handleProject(request: Extract<MarkdownWorkerRequest, { type: "project"
   }
 }
 
-function fullHighlightLines(
-  highlighter: DiffsHighlighter,
-  code: string,
-  language: string,
-  themeName: string,
-): { rootStyle: string | undefined; lines: ReturnType<typeof renderTokenLines> } {
-  let result: TokensResult;
-  try {
-    result = highlighter.codeToTokens(code, { lang: language, theme: themeName });
-  } catch {
-    result = highlighter.codeToTokens(code, { lang: "text", theme: themeName });
-  }
-  return {
-    rootStyle: resolveHighlightRootStyle(result),
-    lines: renderTokenLines(result.tokens, {}),
-  };
-}
-
 async function handleHighlight(request: Extract<MarkdownWorkerRequest, { type: "highlight" }>) {
-  const generation = highlightGenerations.get(request.key) ?? 0;
+  activeHighlightRequestIds.set(request.key, request.id);
   try {
     await ensureWorkerTheme(request.themeName, request.customTheme);
     const highlighter = await getWorkerHighlighter(request.language, request.themeName);
-    if ((highlightGenerations.get(request.key) ?? 0) !== generation) {
+    if (activeHighlightRequestIds.get(request.key) !== request.id) {
       return;
     }
 
     if (!request.incremental) {
-      disposeHighlightStream(request.key);
+      disposeHighlightStreamOnly(request.key);
       let html: string;
       try {
         html = highlighter.codeToHtml(request.code, {
@@ -202,6 +181,7 @@ async function handleHighlight(request: Extract<MarkdownWorkerRequest, { type: "
           theme: request.themeName,
         });
       }
+      activeHighlightRequestIds.delete(request.key);
       post({
         type: "highlight-html",
         id: request.id,
@@ -211,112 +191,36 @@ async function handleHighlight(request: Extract<MarkdownWorkerRequest, { type: "
       return;
     }
 
-    if (request.language === "ansi" || request.code.includes("\r")) {
-      const prevStream = highlightStreams.get(request.key);
-      if (prevStream) {
-        prevStream.tokenizer?.dispose();
-        highlightStreams.delete(request.key);
-      }
-      const full = fullHighlightLines(
-        highlighter,
-        request.code,
-        request.language,
-        request.themeName,
-      );
-      post({
-        type: "highlight-incremental",
-        id: request.id,
-        key: request.key,
-        reset: true,
-        rootStyle: full.rootStyle,
-        stableLines: full.lines,
-        unstableLines: [],
-      });
-      return;
-    }
-
-    const existing = highlightStreams.get(request.key);
-    const needsReset =
-      !existing ||
-      existing.language !== request.language ||
-      existing.themeName !== request.themeName ||
-      !request.code.startsWith(existing.previous);
-
-    if (needsReset && existing) {
-      existing.tokenizer?.dispose();
-      highlightStreams.delete(request.key);
-    }
-
-    let stream = needsReset ? undefined : existing;
-    if (!stream) {
-      let shell: TokensResult;
-      let tokenizer: ReturnType<DiffsHighlighter["createStreamTokenizer"]>;
-      try {
-        const options = { lang: request.language, theme: request.themeName };
-        shell = highlighter.codeToTokens("", options);
-        tokenizer = highlighter.createStreamTokenizer(options);
-      } catch {
-        const fallbackOptions = { lang: "text", theme: request.themeName };
-        shell = highlighter.codeToTokens("", fallbackOptions);
-        tokenizer = highlighter.createStreamTokenizer(fallbackOptions);
-      }
-      stream = {
+    let entry = highlightStreams.get(request.key);
+    if (!entry || entry.language !== request.language || entry.themeName !== request.themeName) {
+      entry?.stream.dispose();
+      entry = {
         language: request.language,
         themeName: request.themeName,
-        previous: "",
-        rootStyle: resolveHighlightRootStyle(shell),
-        tokenizer,
+        stream: createIncrementalHighlightStream(highlighter, request.language, request.themeName, {
+          fallbackToPlainText: true,
+        }),
       };
-      highlightStreams.set(request.key, stream);
+      highlightStreams.set(request.key, entry);
     }
 
-    const delta = request.code.slice(stream.previous.length);
-    const update = stream.tokenizer!.enqueue(delta);
-    if (update instanceof Promise) {
-      stream.tokenizer?.dispose();
-      highlightStreams.delete(request.key);
-      void update.catch(() => {});
-      const full = fullHighlightLines(
-        highlighter,
-        request.code,
-        request.language,
-        request.themeName,
-      );
-      post({
-        type: "highlight-incremental",
-        id: request.id,
-        key: request.key,
-        reset: true,
-        rootStyle: full.rootStyle,
-        stableLines: full.lines,
-        unstableLines: [],
-      });
-      return;
-    }
-
-    stream.previous = request.code;
-    const stableLines: ReturnType<typeof renderTokenLines> = [];
-    let currentLine: ThemedToken[] = [];
-    for (const token of update.stable) {
-      if (token.content === "\n") {
-        stableLines.push(...renderTokenLines([currentLine], {}));
-        currentLine = [];
-      } else {
-        currentLine.push(token);
-      }
-    }
-    const unstableLines = renderTokenLines([update.unstable], {});
-
+    const delta = entry.stream.update(request.code);
+    activeHighlightRequestIds.delete(request.key);
     post({
       type: "highlight-incremental",
       id: request.id,
       key: request.key,
-      reset: needsReset,
-      rootStyle: stream.rootStyle,
-      stableLines,
-      unstableLines,
+      reset: delta.reset,
+      rootStyle: delta.rootStyle,
+      stableLines: delta.stableLines,
+      unstableLines: delta.unstableLines,
     });
   } catch (error) {
+    if (activeHighlightRequestIds.get(request.key) !== request.id) {
+      return;
+    }
+    activeHighlightRequestIds.delete(request.key);
+    disposeHighlightStreamOnly(request.key);
     post({
       type: "error",
       id: request.id,

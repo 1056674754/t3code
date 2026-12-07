@@ -1,11 +1,5 @@
 import { parsePatchFiles } from "@pierre/diffs/utils/parsePatchFiles";
-import {
-  getResolvedOrResolveTheme,
-  hasResolvedThemes,
-  parseDiffFromFile,
-  registerCustomTheme,
-  resolveTheme,
-} from "@pierre/diffs";
+import { hasResolvedThemes, parseDiffFromFile, resolveTheme } from "@pierre/diffs";
 import type { FileDiffMetadata } from "@pierre/diffs/types";
 import type { ThemeSyntax } from "@t3tools/shared/themePalettes";
 import { msg } from "gt-react";
@@ -17,14 +11,12 @@ import {
   notifyThemeSyntaxListeners,
   subscribeToThemeSyntax,
 } from "../themePalette";
-import { READABLE_LIGHT_THEME_NAME } from "./readableSyntaxTheme";
+import {
+  DIFF_THEME_NAMES,
+  PREFERRED_HIGHLIGHTER,
+  registerSyntaxZedTheme,
+} from "./readableSyntaxTheme";
 import type { WorkerSyntaxTheme } from "../components/chat/markdownWorkerProtocol";
-
-// Light mode uses a darker pierre-light so syntax stays readable on every code surface.
-export const DIFF_THEME_NAMES = {
-  light: READABLE_LIGHT_THEME_NAME,
-  dark: "pierre-dark",
-} as const;
 
 export type DiffThemeName = string;
 
@@ -47,32 +39,15 @@ export function resolveDiffThemeName(theme: "light" | "dark"): DiffThemeName {
   const syntax = getAppliedThemeSyntax(theme);
   if (!syntax) return DIFF_THEME_NAMES[theme];
   const name = syntaxThemeName(theme, syntax);
-  if (hasResolvedThemes([name], "highlights")) return name;
+  if (hasResolvedThemes([name], PREFERRED_HIGHLIGHTER)) return name;
   if (!registeredSyntaxThemes.has(name)) {
     registeredSyntaxThemes.add(name);
-    registerCustomTheme(
-      name,
-      async () => {
-        const base = await getResolvedOrResolveTheme(DIFF_THEME_NAMES[theme], "highlights");
-        if (!base.zed) throw new Error(`${DIFF_THEME_NAMES[theme]} has no Highlights palette`);
-        const foreground = syntax.foreground?.color;
-        return {
-          ...base.zed,
-          name,
-          style: {
-            ...base.zed.style,
-            ...(foreground ? { "editor.foreground": foreground } : {}),
-            syntax,
-          },
-        };
-      },
-      "zed",
-    );
+    registerSyntaxZedTheme({ name, baseTheme: DIFF_THEME_NAMES[theme], syntax });
   }
   if (!loadingSyntaxThemes.has(name)) {
     loadingSyntaxThemes.add(name);
     // A failed load is forgotten, so the next read tries again, as Pierre's own loaders do.
-    resolveTheme(name, "highlights")
+    resolveTheme(name, PREFERRED_HIGHLIGHTER)
       .then(notifyThemeSyntaxListeners, (cause: unknown) =>
         console.error(`Could not load the ${name} code theme.`, cause),
       )

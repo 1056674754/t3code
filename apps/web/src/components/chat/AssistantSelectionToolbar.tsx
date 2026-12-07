@@ -46,6 +46,9 @@ export function AssistantSelectionToolbar({
   const backgroundThread = use(BackgroundThreadContext);
   const hiddenThread = use(HiddenThreadContext);
   const gt = useGT();
+  if (hiddenThread && selection !== null) {
+    setSelection(null);
+  }
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- measures the toolbar DOM node and clamps its position inside the window before paint
   useLayoutEffect(() => {
@@ -184,6 +187,7 @@ export function AssistantSelectionToolbar({
       document.removeEventListener("selectionchange", actions.selectionChanged);
       actions.dispose();
       actionsRef.current = null;
+      clear();
     };
   }, [backgroundThread, threadRef, viewport]);
 

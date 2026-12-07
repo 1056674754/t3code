@@ -81,6 +81,7 @@ export interface OptimisticBlobPreviews {
   readonly revoke: (threadId: ThreadId, previewUrls: ReadonlyArray<string>) => void;
   readonly release: (threadId: ThreadId, message: ChatMessage) => void;
   readonly revokeThread: (threadId: ThreadId) => void;
+  readonly revokeAll: () => void;
 }
 
 export function createOptimisticBlobPreviews(): OptimisticBlobPreviews {
@@ -93,6 +94,10 @@ export function createOptimisticBlobPreviews(): OptimisticBlobPreviews {
       handedOff.delete(previewUrl);
       if (typeof URL !== "undefined") URL.revokeObjectURL(previewUrl);
     }
+  };
+  const revokeThread = (threadId: ThreadId) => {
+    revoke(threadId, [...(ownedByThread.get(threadId) ?? [])]);
+    ownedByThread.delete(threadId);
   };
   return {
     track: (threadId, message) => {
@@ -113,9 +118,11 @@ export function createOptimisticBlobPreviews(): OptimisticBlobPreviews {
         threadId,
         collectUserMessageBlobPreviewUrls(message).filter((url) => !handedOff.has(url)),
       ),
-    revokeThread: (threadId) => {
-      revoke(threadId, [...(ownedByThread.get(threadId) ?? [])]);
-      ownedByThread.delete(threadId);
+    revokeThread,
+    revokeAll: () => {
+      for (const threadId of Array.from(ownedByThread.keys())) {
+        revokeThread(threadId);
+      }
     },
   };
 }

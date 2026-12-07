@@ -31,7 +31,7 @@ export const EMPTY_WARM_THREAD_CACHE: WarmThreadCacheState = {
 interface WarmThreadReconcileInput {
   readonly activeTarget: ThreadRouteTarget | null;
   readonly maxEntries?: number;
-  readonly liveServerThreadKeys: ReadonlySet<string>;
+  readonly isInLiveServerShell: (ref: ScopedThreadRef) => boolean;
   readonly hiddenThreadKeys: ReadonlySet<string>;
   readonly draftExists: (draftId: DraftId) => boolean;
   readonly promotedDraftRedirect: (draftId: DraftId) => ScopedThreadRef | null;
@@ -69,7 +69,11 @@ export function reconcileWarmThreadCache(
       if (redirect !== null) {
         const promotedTarget: ThreadRouteTarget = { kind: "server", threadRef: redirect };
         const promotedKey = warmThreadTargetKey(promotedTarget);
-        const inLive = input.liveServerThreadKeys.has(scopedThreadKey(redirect));
+        // Drop a temporary revisited-draft redirect slot when the promoted server entry is already warm.
+        if (state.entries.some((other) => other !== entry && other.targetKey === promotedKey)) {
+          continue;
+        }
+        const inLive = input.isInLiveServerShell(redirect);
         if (
           promotedKey !== activeTargetKey &&
           (input.hiddenThreadKeys.has(threadKey(redirect)) ||
@@ -98,8 +102,8 @@ export function reconcileWarmThreadCache(
       continue;
     }
 
-    const scopedKey = scopedThreadKey(entry.target.threadRef);
-    const nextSeenInLive = entry.seenInLiveShell || input.liveServerThreadKeys.has(scopedKey);
+    const nextSeenInLive =
+      entry.seenInLiveShell || input.isInLiveServerShell(entry.target.threadRef);
     if (
       entry.targetKey !== activeTargetKey &&
       (input.hiddenThreadKeys.has(threadKey(entry.target.threadRef)) ||
@@ -130,6 +134,11 @@ export function reconcileWarmThreadCache(
         ...entry,
         seenInLiveShell: entry.seenInLiveShell || existing.seenInLiveShell,
       };
+    } else if (entry.seenInLiveShell && !existing.seenInLiveShell) {
+      deduped[existingIndex] = {
+        ...existing,
+        seenInLiveShell: true,
+      };
     }
   }
 
@@ -141,9 +150,7 @@ export function reconcileWarmThreadCache(
     }
 
     const activeSeenInLive =
-      activeTarget.kind === "server"
-        ? input.liveServerThreadKeys.has(scopedThreadKey(activeTarget.threadRef))
-        : false;
+      activeTarget.kind === "server" ? input.isInLiveServerShell(activeTarget.threadRef) : false;
 
     if (activeIndex >= 0) {
       const current = deduped[activeIndex]!;
@@ -172,8 +179,17 @@ export function reconcileWarmThreadCache(
       }
     } else {
       seq += 1;
+      const usedInstanceKeys = new Set(deduped.map((entry) => entry.instanceKey));
+      let instanceKey = activeTargetKey;
+      if (usedInstanceKeys.has(instanceKey)) {
+        instanceKey = `${activeTargetKey}#${seq}`;
+        while (usedInstanceKeys.has(instanceKey)) {
+          seq += 1;
+          instanceKey = `${activeTargetKey}#${seq}`;
+        }
+      }
       deduped.push({
-        instanceKey: activeTargetKey,
+        instanceKey,
         targetKey: activeTargetKey,
         target: activeTarget,
         lastUsedSeq: seq,

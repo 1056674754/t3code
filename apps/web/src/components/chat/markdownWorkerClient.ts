@@ -14,9 +14,12 @@ import {
   type WorkerSyntaxTheme,
 } from "./markdownWorkerProtocol";
 
+const WORKER_REQUEST_TIMEOUT_MS = 8_000;
+
 export interface WorkerProjectionResult {
   readonly key: string;
   readonly optionsKey: string;
+  readonly splitBlocks: boolean;
   readonly text: string;
   readonly blocks: ReadonlyArray<MarkdownProjectedBlock>;
 }
@@ -25,24 +28,13 @@ export type WorkerHighlightResult =
   | { readonly kind: "html"; readonly html: string }
   | { readonly kind: "root"; readonly root: HighlightedRoot };
 
-type WorkerOutcome<T> =
+export type WorkerOutcome<T> =
   | { readonly status: "ok"; readonly value: T }
   | { readonly status: "superseded" }
   | { readonly status: "unavailable" };
 
 const SUPERSEDED: WorkerOutcome<never> = { status: "superseded" };
 const UNAVAILABLE: WorkerOutcome<never> = { status: "unavailable" };
-
-interface LaneResolver<Payload, T> {
-  readonly id: number;
-  readonly payload: Payload;
-  readonly resolve: (outcome: WorkerOutcome<T>) => void;
-}
-
-interface QueuedTask<Payload, T> {
-  readonly payload: Payload;
-  readonly resolve: (outcome: WorkerOutcome<T>) => void;
-}
 
 interface ProjectPayload {
   readonly text: string;
@@ -59,76 +51,111 @@ interface HighlightPayload {
   readonly incremental: boolean;
 }
 
-interface LaneState<Payload, T> {
-  inFlight: LaneResolver<Payload, T> | null;
-  queued: QueuedTask<Payload, T> | null;
-}
+type LaneState<Payload, Result> =
+  | {
+      readonly phase: "in_flight";
+      readonly attemptId: number;
+      readonly payload: Payload;
+      readonly resolve: (outcome: WorkerOutcome<Result>) => void;
+    }
+  | {
+      readonly phase: "in_flight_with_queued";
+      readonly attemptId: number;
+      readonly payload: Payload;
+      readonly resolve: (outcome: WorkerOutcome<Result>) => void;
+      readonly queuedPayload: Payload;
+      readonly queuedResolve: (outcome: WorkerOutcome<Result>) => void;
+    };
 
 interface ClientHighlightState {
-  rootStyle: string | undefined;
-  completedLines: HighlightedLines;
+  readonly rootStyle: string | undefined;
+  readonly completedLines: HighlightedLines;
 }
 
-interface ClientProjectionState {
-  key: string;
-  optionsKey: string;
-  text: string;
-  blocks: ReadonlyArray<MarkdownProjectedBlock>;
-}
+type WorkerUnavailableReason = "unsupported" | "failed" | "timed_out";
 
-let worker: Worker | null = null;
-let workerUnavailable = false;
-let nextRequestId = 0;
+type WorkerClientState =
+  | { readonly phase: "idle"; readonly nextAttemptId: number }
+  | {
+      readonly phase: "active";
+      readonly nextAttemptId: number;
+      readonly projectLanes: ReadonlyMap<string, LaneState<ProjectPayload, WorkerProjectionResult>>;
+      readonly highlightLanes: ReadonlyMap<
+        string,
+        LaneState<HighlightPayload, WorkerHighlightResult>
+      >;
+      readonly projectionStates: ReadonlyMap<string, WorkerProjectionResult>;
+      readonly highlightStates: ReadonlyMap<string, ClientHighlightState>;
+    }
+  | { readonly phase: "unavailable"; readonly reason: WorkerUnavailableReason };
 
-const projectLanes = new Map<string, LaneState<ProjectPayload, WorkerProjectionResult>>();
-const highlightLanes = new Map<string, LaneState<HighlightPayload, WorkerHighlightResult>>();
-const projectionStates = new Map<string, ClientProjectionState>();
-const highlightStates = new Map<string, ClientHighlightState>();
+type ActiveWorkerClientState = Extract<WorkerClientState, { readonly phase: "active" }>;
 
-export function isMarkdownWorkerAvailable(): boolean {
-  return !workerUnavailable && typeof Worker === "function";
-}
+type WorkerClientEvent =
+  | {
+      readonly type: "enqueue_project";
+      readonly key: string;
+      readonly payload: ProjectPayload;
+      readonly resolve: (outcome: WorkerOutcome<WorkerProjectionResult>) => void;
+    }
+  | {
+      readonly type: "enqueue_highlight";
+      readonly key: string;
+      readonly payload: HighlightPayload;
+      readonly resolve: (outcome: WorkerOutcome<WorkerHighlightResult>) => void;
+    }
+  | {
+      readonly type: "dispose";
+      readonly lane: MarkdownWorkerLane;
+      readonly key: string;
+    }
+  | { readonly type: "worker_message"; readonly response: MarkdownWorkerResponse }
+  | {
+      readonly type: "request_timeout";
+      readonly lane: MarkdownWorkerLane;
+      readonly key: string;
+      readonly attemptId: number;
+    }
+  | { readonly type: "worker_failed"; readonly reason: WorkerUnavailableReason };
 
-function failAllLanes() {
-  workerUnavailable = true;
-  if (worker) {
-    worker.onmessage = null;
-    worker.onerror = null;
-    worker.onmessageerror = null;
-    worker.terminate();
-    worker = null;
-  }
-  for (const lane of projectLanes.values()) {
-    lane.inFlight?.resolve(UNAVAILABLE);
-    lane.queued?.resolve(UNAVAILABLE);
-  }
-  for (const lane of highlightLanes.values()) {
-    lane.inFlight?.resolve(UNAVAILABLE);
-    lane.queued?.resolve(UNAVAILABLE);
-  }
-  projectLanes.clear();
-  highlightLanes.clear();
-  projectionStates.clear();
-  highlightStates.clear();
-}
+type WorkerClientEffect =
+  | { readonly type: "ensure_worker" }
+  | { readonly type: "post_message"; readonly message: MarkdownWorkerRequest }
+  | {
+      readonly type: "arm_timeout";
+      readonly lane: MarkdownWorkerLane;
+      readonly key: string;
+      readonly attemptId: number;
+    }
+  | { readonly type: "clear_timeout"; readonly lane: MarkdownWorkerLane; readonly key: string }
+  | { readonly type: "clear_all_timeouts" }
+  | { readonly type: "terminate_worker" }
+  | { readonly type: "settle"; readonly run: () => void };
 
-function postProject(activeWorker: Worker, key: string, payload: ProjectPayload, id: number) {
-  const message: MarkdownWorkerRequest = {
+function buildProjectRequest(
+  key: string,
+  payload: ProjectPayload,
+  attemptId: number,
+): MarkdownWorkerRequest {
+  return {
     type: "project",
-    id,
+    id: attemptId,
     key,
     text: payload.text,
     splitBlocks: payload.splitBlocks,
     options: payload.options,
     optionsKey: payload.optionsKey,
   };
-  activeWorker.postMessage(message, []);
 }
 
-function postHighlight(activeWorker: Worker, key: string, payload: HighlightPayload, id: number) {
-  const message: MarkdownWorkerRequest = {
+function buildHighlightRequest(
+  key: string,
+  payload: HighlightPayload,
+  attemptId: number,
+): MarkdownWorkerRequest {
+  return {
     type: "highlight",
-    id,
+    id: attemptId,
     key,
     code: payload.code,
     language: payload.language,
@@ -136,163 +163,477 @@ function postHighlight(activeWorker: Worker, key: string, payload: HighlightPayl
     customTheme: payload.customTheme,
     incremental: payload.incremental,
   };
-  activeWorker.postMessage(message, []);
 }
 
-function flushProjectLane(key: string, lane: LaneState<ProjectPayload, WorkerProjectionResult>) {
-  if (lane.inFlight !== null) return;
-  const next = lane.queued;
-  if (next === null) {
-    projectLanes.delete(key);
-    return;
-  }
-  lane.queued = null;
-  const activeWorker = ensureWorker();
-  if (!activeWorker) {
-    next.resolve(UNAVAILABLE);
-    projectLanes.delete(key);
-    return;
-  }
-  const id = ++nextRequestId;
-  lane.inFlight = { id, payload: next.payload, resolve: next.resolve };
-  try {
-    postProject(activeWorker, key, next.payload, id);
-  } catch {
-    failAllLanes();
-  }
-}
-
-function flushHighlightLane(key: string, lane: LaneState<HighlightPayload, WorkerHighlightResult>) {
-  if (lane.inFlight !== null) return;
-  const next = lane.queued;
-  if (next === null) {
-    highlightLanes.delete(key);
-    return;
-  }
-  lane.queued = null;
-  const activeWorker = ensureWorker();
-  if (!activeWorker) {
-    next.resolve(UNAVAILABLE);
-    highlightLanes.delete(key);
-    return;
-  }
-  const id = ++nextRequestId;
-  lane.inFlight = { id, payload: next.payload, resolve: next.resolve };
-  try {
-    postHighlight(activeWorker, key, next.payload, id);
-  } catch {
-    failAllLanes();
-  }
-}
-
-function handleWorkerMessage(event: MessageEvent<MarkdownWorkerResponse>) {
-  const response = event.data;
-  if (response.type === "project") {
-    const lane = projectLanes.get(response.key);
-    if (!lane || lane.inFlight?.id !== response.id) return;
-    const resolver = lane.inFlight;
-    lane.inFlight = null;
-
-    const previous = projectionStates.get(response.key);
-    const sameOptions = previous?.optionsKey === response.optionsKey;
-    const blocks = applyProjectedBlockDiff(
-      sameOptions ? previous.blocks : undefined,
-      sameOptions ? response.from : 0,
-      response.blocks,
-    );
-    const nextState: ClientProjectionState = {
-      key: response.key,
-      optionsKey: response.optionsKey,
-      text: resolver.payload.text,
-      blocks,
-    };
-    projectionStates.set(response.key, nextState);
-    resolver.resolve({ status: "ok", value: nextState });
-    flushProjectLane(response.key, lane);
-    return;
-  }
-
-  if (response.type === "highlight-html") {
-    const lane = highlightLanes.get(response.key);
-    if (!lane || lane.inFlight?.id !== response.id) return;
-    const resolver = lane.inFlight;
-    lane.inFlight = null;
-    highlightStates.delete(response.key);
-    resolver.resolve({ status: "ok", value: { kind: "html", html: response.html } });
-    flushHighlightLane(response.key, lane);
-    return;
-  }
-
-  if (response.type === "highlight-incremental") {
-    const lane = highlightLanes.get(response.key);
-    if (!lane || lane.inFlight?.id !== response.id) return;
-    const resolver = lane.inFlight;
-    lane.inFlight = null;
-
-    const previous = response.reset ? undefined : highlightStates.get(response.key);
-    // Keep prior completed line objects untouched so memoized HighlightedLine rows skip reconciliation.
-    const completedLines: HighlightedLines = previous
-      ? [...previous.completedLines, ...response.stableLines]
-      : [...response.stableLines];
-    highlightStates.set(response.key, {
-      rootStyle: response.rootStyle,
-      completedLines,
-    });
-    const root = buildHighlightedDocument(response.rootStyle, [
-      ...completedLines,
-      ...response.unstableLines,
-    ]);
-    resolver.resolve({ status: "ok", value: { kind: "root", root } });
-    flushHighlightLane(response.key, lane);
-    return;
-  }
-
-  if (response.type === "error") {
-    if (response.target === "project") {
-      const lane = projectLanes.get(response.key);
-      if (!lane || lane.inFlight?.id !== response.id) return;
-      const resolver = lane.inFlight;
-      lane.inFlight = null;
-      projectionStates.delete(response.key);
-      resolver.resolve(UNAVAILABLE);
-      flushProjectLane(response.key, lane);
-      return;
+function failActiveClient(
+  state: ActiveWorkerClientState,
+  reason: WorkerUnavailableReason,
+): { readonly state: WorkerClientState; readonly effects: ReadonlyArray<WorkerClientEffect> } {
+  const effects: WorkerClientEffect[] = [
+    { type: "clear_all_timeouts" },
+    { type: "terminate_worker" },
+  ];
+  for (const lane of state.projectLanes.values()) {
+    effects.push({ type: "settle", run: () => lane.resolve(UNAVAILABLE) });
+    if (lane.phase === "in_flight_with_queued") {
+      effects.push({ type: "settle", run: () => lane.queuedResolve(UNAVAILABLE) });
     }
-    const lane = highlightLanes.get(response.key);
-    if (!lane || lane.inFlight?.id !== response.id) return;
-    const resolver = lane.inFlight;
-    lane.inFlight = null;
-    highlightStates.delete(response.key);
-    resolver.resolve(UNAVAILABLE);
-    flushHighlightLane(response.key, lane);
+  }
+  for (const lane of state.highlightLanes.values()) {
+    effects.push({ type: "settle", run: () => lane.resolve(UNAVAILABLE) });
+    if (lane.phase === "in_flight_with_queued") {
+      effects.push({ type: "settle", run: () => lane.queuedResolve(UNAVAILABLE) });
+    }
+  }
+  return { state: { phase: "unavailable", reason }, effects };
+}
+
+function activateClient(
+  state: Extract<WorkerClientState, { readonly phase: "idle" }>,
+): ActiveWorkerClientState {
+  return {
+    phase: "active",
+    nextAttemptId: state.nextAttemptId,
+    projectLanes: new Map(),
+    highlightLanes: new Map(),
+    projectionStates: new Map(),
+    highlightStates: new Map(),
+  };
+}
+
+function transitionWorkerClient(
+  state: WorkerClientState,
+  event: WorkerClientEvent,
+): { readonly state: WorkerClientState; readonly effects: ReadonlyArray<WorkerClientEffect> } {
+  switch (event.type) {
+    case "worker_failed": {
+      if (state.phase === "unavailable") return { state, effects: [] };
+      if (state.phase === "idle") {
+        return {
+          state: { phase: "unavailable", reason: event.reason },
+          effects: [{ type: "clear_all_timeouts" }, { type: "terminate_worker" }],
+        };
+      }
+      return failActiveClient(state, event.reason);
+    }
+
+    case "request_timeout": {
+      if (state.phase !== "active") return { state, effects: [] };
+      const lane =
+        event.lane === "project"
+          ? state.projectLanes.get(event.key)
+          : state.highlightLanes.get(event.key);
+      if (!lane || lane.attemptId !== event.attemptId) {
+        return { state, effects: [] };
+      }
+      return failActiveClient(state, "timed_out");
+    }
+
+    case "enqueue_project": {
+      if (state.phase === "unavailable") {
+        return { state, effects: [{ type: "settle", run: () => event.resolve(UNAVAILABLE) }] };
+      }
+      const effects: WorkerClientEffect[] = [];
+      let active = state.phase === "idle" ? activateClient(state) : state;
+      if (state.phase === "idle") {
+        effects.push({ type: "ensure_worker" });
+      }
+      const nextProjectLanes = new Map(active.projectLanes);
+      const existing = nextProjectLanes.get(event.key);
+      if (existing) {
+        if (existing.phase === "in_flight_with_queued") {
+          effects.push({ type: "settle", run: () => existing.queuedResolve(SUPERSEDED) });
+        }
+        nextProjectLanes.set(event.key, {
+          phase: "in_flight_with_queued",
+          attemptId: existing.attemptId,
+          payload: existing.payload,
+          resolve: existing.resolve,
+          queuedPayload: event.payload,
+          queuedResolve: event.resolve,
+        });
+        return { state: { ...active, projectLanes: nextProjectLanes }, effects };
+      }
+      const attemptId = active.nextAttemptId + 1;
+      nextProjectLanes.set(event.key, {
+        phase: "in_flight",
+        attemptId,
+        payload: event.payload,
+        resolve: event.resolve,
+      });
+      effects.push(
+        { type: "post_message", message: buildProjectRequest(event.key, event.payload, attemptId) },
+        { type: "arm_timeout", lane: "project", key: event.key, attemptId },
+      );
+      active = { ...active, nextAttemptId: attemptId, projectLanes: nextProjectLanes };
+      return { state: active, effects };
+    }
+
+    case "enqueue_highlight": {
+      if (state.phase === "unavailable") {
+        return { state, effects: [{ type: "settle", run: () => event.resolve(UNAVAILABLE) }] };
+      }
+      const effects: WorkerClientEffect[] = [];
+      let active = state.phase === "idle" ? activateClient(state) : state;
+      if (state.phase === "idle") {
+        effects.push({ type: "ensure_worker" });
+      }
+      const nextHighlightLanes = new Map(active.highlightLanes);
+      const existing = nextHighlightLanes.get(event.key);
+      if (existing) {
+        if (existing.phase === "in_flight_with_queued") {
+          effects.push({ type: "settle", run: () => existing.queuedResolve(SUPERSEDED) });
+        }
+        nextHighlightLanes.set(event.key, {
+          phase: "in_flight_with_queued",
+          attemptId: existing.attemptId,
+          payload: existing.payload,
+          resolve: existing.resolve,
+          queuedPayload: event.payload,
+          queuedResolve: event.resolve,
+        });
+        return { state: { ...active, highlightLanes: nextHighlightLanes }, effects };
+      }
+      const attemptId = active.nextAttemptId + 1;
+      nextHighlightLanes.set(event.key, {
+        phase: "in_flight",
+        attemptId,
+        payload: event.payload,
+        resolve: event.resolve,
+      });
+      effects.push(
+        {
+          type: "post_message",
+          message: buildHighlightRequest(event.key, event.payload, attemptId),
+        },
+        { type: "arm_timeout", lane: "highlight", key: event.key, attemptId },
+      );
+      active = { ...active, nextAttemptId: attemptId, highlightLanes: nextHighlightLanes };
+      return { state: active, effects };
+    }
+
+    case "dispose": {
+      if (state.phase !== "active") return { state, effects: [] };
+      const effects: WorkerClientEffect[] = [];
+      if (event.lane === "project") {
+        const nextProjectLanes = new Map(state.projectLanes);
+        const lane = nextProjectLanes.get(event.key);
+        if (lane) {
+          effects.push({ type: "clear_timeout", lane: "project", key: event.key });
+          effects.push({ type: "settle", run: () => lane.resolve(SUPERSEDED) });
+          if (lane.phase === "in_flight_with_queued") {
+            effects.push({ type: "settle", run: () => lane.queuedResolve(SUPERSEDED) });
+          }
+          nextProjectLanes.delete(event.key);
+        }
+        const nextProjectionStates = new Map(state.projectionStates);
+        nextProjectionStates.delete(event.key);
+        effects.push({
+          type: "post_message",
+          message: { type: "dispose", target: "project", key: event.key },
+        });
+        return {
+          state: {
+            ...state,
+            projectLanes: nextProjectLanes,
+            projectionStates: nextProjectionStates,
+          },
+          effects,
+        };
+      }
+
+      const nextHighlightLanes = new Map(state.highlightLanes);
+      const lane = nextHighlightLanes.get(event.key);
+      if (lane) {
+        effects.push({ type: "clear_timeout", lane: "highlight", key: event.key });
+        effects.push({ type: "settle", run: () => lane.resolve(SUPERSEDED) });
+        if (lane.phase === "in_flight_with_queued") {
+          effects.push({ type: "settle", run: () => lane.queuedResolve(SUPERSEDED) });
+        }
+        nextHighlightLanes.delete(event.key);
+      }
+      const nextHighlightStates = new Map(state.highlightStates);
+      nextHighlightStates.delete(event.key);
+      effects.push({
+        type: "post_message",
+        message: { type: "dispose", target: "highlight", key: event.key },
+      });
+      return {
+        state: {
+          ...state,
+          highlightLanes: nextHighlightLanes,
+          highlightStates: nextHighlightStates,
+        },
+        effects,
+      };
+    }
+
+    case "worker_message": {
+      if (state.phase !== "active") return { state, effects: [] };
+      const response = event.response;
+      if (
+        response.type === "project" ||
+        (response.type === "error" && response.target === "project")
+      ) {
+        const lane = state.projectLanes.get(response.key);
+        if (!lane || lane.attemptId !== response.id) return { state, effects: [] };
+
+        const effects: WorkerClientEffect[] = [
+          { type: "clear_timeout", lane: "project", key: response.key },
+        ];
+        const nextProjectLanes = new Map(state.projectLanes);
+        const nextProjectionStates = new Map(state.projectionStates);
+        let nextAttemptId = state.nextAttemptId;
+
+        if (response.type === "project") {
+          const previous = nextProjectionStates.get(response.key);
+          const sameOptions =
+            previous?.optionsKey === response.optionsKey &&
+            previous.splitBlocks === lane.payload.splitBlocks;
+          const blocks = applyProjectedBlockDiff(
+            sameOptions ? previous.blocks : undefined,
+            sameOptions ? response.from : 0,
+            response.blocks,
+          );
+          const nextProjection: WorkerProjectionResult = {
+            key: response.key,
+            optionsKey: response.optionsKey,
+            splitBlocks: lane.payload.splitBlocks,
+            text: lane.payload.text,
+            blocks,
+          };
+          nextProjectionStates.set(response.key, nextProjection);
+          effects.push({
+            type: "settle",
+            run: () => lane.resolve({ status: "ok", value: nextProjection }),
+          });
+        } else {
+          nextProjectionStates.delete(response.key);
+          effects.push({ type: "settle", run: () => lane.resolve(UNAVAILABLE) });
+        }
+
+        if (lane.phase === "in_flight_with_queued") {
+          nextAttemptId += 1;
+          nextProjectLanes.set(response.key, {
+            phase: "in_flight",
+            attemptId: nextAttemptId,
+            payload: lane.queuedPayload,
+            resolve: lane.queuedResolve,
+          });
+          effects.push(
+            {
+              type: "post_message",
+              message: buildProjectRequest(response.key, lane.queuedPayload, nextAttemptId),
+            },
+            { type: "arm_timeout", lane: "project", key: response.key, attemptId: nextAttemptId },
+          );
+        } else {
+          nextProjectLanes.delete(response.key);
+        }
+
+        return {
+          state: {
+            ...state,
+            nextAttemptId,
+            projectLanes: nextProjectLanes,
+            projectionStates: nextProjectionStates,
+          },
+          effects,
+        };
+      }
+
+      const lane = state.highlightLanes.get(response.key);
+      if (!lane || lane.attemptId !== response.id) return { state, effects: [] };
+
+      const effects: WorkerClientEffect[] = [
+        { type: "clear_timeout", lane: "highlight", key: response.key },
+      ];
+      const nextHighlightLanes = new Map(state.highlightLanes);
+      const nextHighlightStates = new Map(state.highlightStates);
+      let nextAttemptId = state.nextAttemptId;
+
+      if (response.type === "highlight-html") {
+        nextHighlightStates.delete(response.key);
+        effects.push({
+          type: "settle",
+          run: () => lane.resolve({ status: "ok", value: { kind: "html", html: response.html } }),
+        });
+      } else if (response.type === "highlight-incremental") {
+        const previous = response.reset ? undefined : nextHighlightStates.get(response.key);
+        if (!response.reset && previous === undefined) {
+          nextHighlightStates.delete(response.key);
+          effects.push(
+            {
+              type: "post_message",
+              message: { type: "dispose", target: "highlight", key: response.key },
+            },
+            { type: "settle", run: () => lane.resolve(UNAVAILABLE) },
+          );
+        } else {
+          // Keep prior completed line objects untouched so memoized HighlightedLine rows skip reconciliation.
+          const completedLines: HighlightedLines = previous
+            ? [...previous.completedLines, ...response.stableLines]
+            : [...response.stableLines];
+          nextHighlightStates.set(response.key, {
+            rootStyle: response.rootStyle,
+            completedLines,
+          });
+          const root = buildHighlightedDocument(response.rootStyle, [
+            ...completedLines,
+            ...response.unstableLines,
+          ]);
+          effects.push({
+            type: "settle",
+            run: () => lane.resolve({ status: "ok", value: { kind: "root", root } }),
+          });
+        }
+      } else {
+        nextHighlightStates.delete(response.key);
+        effects.push({ type: "settle", run: () => lane.resolve(UNAVAILABLE) });
+      }
+
+      if (lane.phase === "in_flight_with_queued") {
+        nextAttemptId += 1;
+        nextHighlightLanes.set(response.key, {
+          phase: "in_flight",
+          attemptId: nextAttemptId,
+          payload: lane.queuedPayload,
+          resolve: lane.queuedResolve,
+        });
+        effects.push(
+          {
+            type: "post_message",
+            message: buildHighlightRequest(response.key, lane.queuedPayload, nextAttemptId),
+          },
+          { type: "arm_timeout", lane: "highlight", key: response.key, attemptId: nextAttemptId },
+        );
+      } else {
+        nextHighlightLanes.delete(response.key);
+      }
+
+      return {
+        state: {
+          ...state,
+          nextAttemptId,
+          highlightLanes: nextHighlightLanes,
+          highlightStates: nextHighlightStates,
+        },
+        effects,
+      };
+    }
   }
 }
 
-function ensureWorker(): Worker | null {
-  if (worker) return worker;
-  if (!isMarkdownWorkerAvailable()) return null;
-  try {
-    worker = new Worker(new URL("./markdown.worker.ts", import.meta.url), {
-      type: "module",
-    });
-  } catch {
-    workerUnavailable = true;
-    return null;
-  }
-  worker.onmessage = handleWorkerMessage;
-  worker.onerror = () => failAllLanes();
-  worker.onmessageerror = () => failAllLanes();
-  return worker;
+let clientState: WorkerClientState =
+  typeof Worker === "function"
+    ? { phase: "idle", nextAttemptId: 0 }
+    : { phase: "unavailable", reason: "unsupported" };
+let workerHandle: Worker | null = null;
+const requestTimers = new Map<string, ReturnType<typeof globalThis.setTimeout>>();
+
+function timerKey(lane: MarkdownWorkerLane, key: string): string {
+  return `${lane}\u0000${key}`;
 }
 
-function postDispose(target: MarkdownWorkerLane, key: string) {
-  if (!worker) return;
-  try {
-    const message: MarkdownWorkerRequest = { type: "dispose", target, key };
-    worker.postMessage(message, []);
-  } catch {
-    failAllLanes();
+function clearTimer(lane: MarkdownWorkerLane, key: string) {
+  const fullKey = timerKey(lane, key);
+  const timer = requestTimers.get(fullKey);
+  if (timer !== undefined) {
+    globalThis.clearTimeout(timer);
+    requestTimers.delete(fullKey);
   }
+}
+
+function clearAllTimers() {
+  for (const timer of requestTimers.values()) {
+    globalThis.clearTimeout(timer);
+  }
+  requestTimers.clear();
+}
+
+function terminateWorkerHandle() {
+  if (workerHandle === null) return;
+  workerHandle.onmessage = null;
+  workerHandle.onerror = null;
+  workerHandle.onmessageerror = null;
+  workerHandle.terminate();
+  workerHandle = null;
+}
+
+function dispatch(event: WorkerClientEvent): void {
+  const next = transitionWorkerClient(clientState, event);
+  clientState = next.state;
+
+  for (const effect of next.effects) {
+    switch (effect.type) {
+      case "ensure_worker": {
+        if (workerHandle !== null) break;
+        if (typeof Worker !== "function") {
+          dispatch({ type: "worker_failed", reason: "unsupported" });
+          return;
+        }
+        try {
+          const created = new Worker(new URL("./markdown.worker.ts", import.meta.url), {
+            type: "module",
+          });
+          created.onmessage = (messageEvent: MessageEvent<MarkdownWorkerResponse>) => {
+            dispatch({ type: "worker_message", response: messageEvent.data });
+          };
+          created.onerror = () => dispatch({ type: "worker_failed", reason: "failed" });
+          created.onmessageerror = () => dispatch({ type: "worker_failed", reason: "failed" });
+          workerHandle = created;
+        } catch {
+          dispatch({ type: "worker_failed", reason: "unsupported" });
+          return;
+        }
+        break;
+      }
+      case "post_message": {
+        if (clientState.phase !== "active" || workerHandle === null) break;
+        try {
+          workerHandle.postMessage(effect.message, []);
+        } catch {
+          dispatch({ type: "worker_failed", reason: "failed" });
+          return;
+        }
+        break;
+      }
+      case "arm_timeout": {
+        if (clientState.phase !== "active") break;
+        clearTimer(effect.lane, effect.key);
+        const key = timerKey(effect.lane, effect.key);
+        requestTimers.set(
+          key,
+          globalThis.setTimeout(() => {
+            requestTimers.delete(key);
+            dispatch({
+              type: "request_timeout",
+              lane: effect.lane,
+              key: effect.key,
+              attemptId: effect.attemptId,
+            });
+          }, WORKER_REQUEST_TIMEOUT_MS),
+        );
+        break;
+      }
+      case "clear_timeout":
+        clearTimer(effect.lane, effect.key);
+        break;
+      case "clear_all_timeouts":
+        clearAllTimers();
+        break;
+      case "terminate_worker":
+        terminateWorkerHandle();
+        break;
+      case "settle":
+        effect.run();
+        break;
+    }
+  }
+}
+
+export function isMarkdownWorkerAvailable(): boolean {
+  return clientState.phase !== "unavailable" && typeof Worker === "function";
 }
 
 /**
@@ -305,9 +646,7 @@ export function projectMarkdownInWorker(input: {
   readonly splitBlocks: boolean;
   readonly options: SerializableWordsHastOptions;
 }): Promise<WorkerOutcome<WorkerProjectionResult>> {
-  const activeWorker = ensureWorker();
-  if (!activeWorker) return Promise.resolve(UNAVAILABLE);
-
+  if (!isMarkdownWorkerAvailable()) return Promise.resolve(UNAVAILABLE);
   const optionsKey = serializeWordsOptionsKey(input.options);
   const payload: ProjectPayload = {
     text: input.text,
@@ -315,38 +654,13 @@ export function projectMarkdownInWorker(input: {
     options: input.options,
     optionsKey,
   };
-
   return new Promise<WorkerOutcome<WorkerProjectionResult>>((resolve) => {
-    let lane = projectLanes.get(input.key);
-    if (!lane) {
-      lane = { inFlight: null, queued: null };
-      projectLanes.set(input.key, lane);
-    }
-    if (lane.inFlight !== null) {
-      // Latest-wins: drop superseded queued frame so a fast stream never builds a backlog.
-      lane.queued?.resolve(SUPERSEDED);
-      lane.queued = { payload, resolve };
-      return;
-    }
-    const id = ++nextRequestId;
-    lane.inFlight = { id, payload, resolve };
-    try {
-      postProject(activeWorker, input.key, payload, id);
-    } catch {
-      failAllLanes();
-    }
+    dispatch({ type: "enqueue_project", key: input.key, payload, resolve });
   });
 }
 
 export function disposeMarkdownProjectionInWorker(key: string): void {
-  const lane = projectLanes.get(key);
-  if (lane) {
-    lane.inFlight?.resolve(SUPERSEDED);
-    lane.queued?.resolve(SUPERSEDED);
-    projectLanes.delete(key);
-  }
-  projectionStates.delete(key);
-  postDispose("project", key);
+  dispatch({ type: "dispose", lane: "project", key });
 }
 
 /**
@@ -361,9 +675,7 @@ export function highlightCodeInWorker(input: {
   readonly customTheme?: WorkerSyntaxTheme | undefined;
   readonly incremental: boolean;
 }): Promise<WorkerOutcome<WorkerHighlightResult>> {
-  const activeWorker = ensureWorker();
-  if (!activeWorker) return Promise.resolve(UNAVAILABLE);
-
+  if (!isMarkdownWorkerAvailable()) return Promise.resolve(UNAVAILABLE);
   const payload: HighlightPayload = {
     code: input.code,
     language: input.language,
@@ -371,35 +683,11 @@ export function highlightCodeInWorker(input: {
     customTheme: input.customTheme,
     incremental: input.incremental,
   };
-
   return new Promise<WorkerOutcome<WorkerHighlightResult>>((resolve) => {
-    let lane = highlightLanes.get(input.key);
-    if (!lane) {
-      lane = { inFlight: null, queued: null };
-      highlightLanes.set(input.key, lane);
-    }
-    if (lane.inFlight !== null) {
-      lane.queued?.resolve(SUPERSEDED);
-      lane.queued = { payload, resolve };
-      return;
-    }
-    const id = ++nextRequestId;
-    lane.inFlight = { id, payload, resolve };
-    try {
-      postHighlight(activeWorker, input.key, payload, id);
-    } catch {
-      failAllLanes();
-    }
+    dispatch({ type: "enqueue_highlight", key: input.key, payload, resolve });
   });
 }
 
 export function disposeHighlightInWorker(key: string): void {
-  const lane = highlightLanes.get(key);
-  if (lane) {
-    lane.inFlight?.resolve(SUPERSEDED);
-    lane.queued?.resolve(SUPERSEDED);
-    highlightLanes.delete(key);
-  }
-  highlightStates.delete(key);
-  postDispose("highlight", key);
+  dispatch({ type: "dispose", lane: "highlight", key });
 }
