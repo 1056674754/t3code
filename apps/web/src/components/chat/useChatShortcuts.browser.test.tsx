@@ -404,3 +404,35 @@ it("runs bare Escape stop only after inner Escape dismissals decline it", async 
   await userEvent.keyboard("{Escape}");
   expect(stops).toEqual(["stop", "stop"]);
 });
+
+function DisabledFindShortcuts() {
+  useChatShortcuts({
+    enabled: false,
+    keybindings: escapeStopKeybindings,
+    scriptKeybindings: [],
+    getShortcutContext: () => shortcutContext,
+    threadFindActive: true,
+    composerRef: { current: null },
+    branchToolbarRef: { current: null },
+    closeThreadFind: () => {},
+    commands: {},
+    fallback: () => undefined,
+  });
+  return null;
+}
+
+it("ignores threadFindActive on a disabled shortcut host when checking bare Escape stop", async () => {
+  const stops: string[] = [];
+  const dismissals: string[] = [];
+  await using screen = await render(
+    <>
+      <DisabledFindShortcuts />
+      <EscapeStopHost stops={stops} dismissals={dismissals} />
+    </>,
+    options,
+  );
+
+  await userEvent.click(screen.getByRole("button", { name: "Action" }));
+  await userEvent.keyboard("{Escape}");
+  expect(stops).toEqual(["stop"]);
+});

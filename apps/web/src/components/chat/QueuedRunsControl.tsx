@@ -1,10 +1,8 @@
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
-  isAtomCommandInterrupted,
-  squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
-import {
+  createQueueMutationStore,
   deriveThreadQueueWorkflowState,
+  isQueueMutationBusy,
   resolveQueuedRunReorderTarget,
 } from "@t3tools/client-runtime/state/thread-workflows";
 import {
@@ -41,7 +39,15 @@ import {
 import * as DateTime from "effect/DateTime";
 import { msg, T, useGT, useMessages, plural, part } from "gt-react";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
-import { useId, useImperativeHandle, useRef, useState, type ReactNode, type Ref } from "react";
+import {
+  useEffect,
+  useId,
+  useImperativeHandle,
+  useState,
+  useSyncExternalStore,
+  type ReactNode,
+  type Ref,
+} from "react";
 
 import { useAssetUrls } from "../../assets/assetUrls";
 import { threadEnvironment } from "../../state/threads";
@@ -74,14 +80,6 @@ export interface EditQueuedRunRequest {
 
 // A longer queue shows its first messages and a button that shows the rest.
 const QUEUE_VISIBLE_ROWS = 3;
-
-type QueueMutationState =
-  | { readonly phase: "idle" }
-  | { readonly phase: "sending"; readonly runId: RunId }
-  | { readonly phase: "reordering"; readonly runId: RunId }
-  | { readonly phase: "removing"; readonly runId: RunId };
-
-const IDLE_QUEUE_MUTATION: QueueMutationState = { phase: "idle" };
 
 export interface QueuedRunsControlHandle {
   steerNext: (repeat: boolean) => boolean;
@@ -138,19 +136,15 @@ export function QueuedRunsControl({
   const reorder = useAtomCommand(threadEnvironment.reorderQueuedRun);
   const [showAll, setShowAll] = useState(false);
   const queueListId = useId();
-  const [mutation, setMutation] = useState<QueueMutationState>(IDLE_QUEUE_MUTATION);
-  const activeMutationRef = useRef<QueueMutationState>(IDLE_QUEUE_MUTATION);
-  const beginMutation = (next: Exclude<QueueMutationState, { readonly phase: "idle" }>) => {
-    if (activeMutationRef.current.phase !== "idle") return false;
-    activeMutationRef.current = next;
-    setMutation(next);
-    return true;
-  };
-  const endMutation = () => {
-    activeMutationRef.current = IDLE_QUEUE_MUTATION;
-    setMutation(IDLE_QUEUE_MUTATION);
-  };
-  const isMutating = mutation.phase !== "idle";
+  const [mutationStore] = useState(createQueueMutationStore);
+  const mutation = useSyncExternalStore(mutationStore.subscribe, mutationStore.getSnapshot);
+  const isMutating = isQueueMutationBusy(mutation);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- invalidates in-flight queue mutation attempts on unmount
+  useEffect(() => () => mutationStore.reset(), [mutationStore]);
+  const formatFailureDescription = (error: unknown) =>
+    error instanceof Error
+      ? (thrownErrorMessage(error, m) ?? error.message)
+      : m(msg("An error occurred."));
   // Run-only acknowledgements can resurrect pending rows after cancellation or startup.
   const acknowledgedMessageIds = new Set((projection?.messages ?? []).map((message) => message.id));
   const queuedImageAttachmentResources = queuedImageResources(projection);
@@ -222,26 +216,25 @@ export function QueuedRunsControl({
     );
     if (!canSendRun(freshContext)) return;
     if (!workflow?.canSendNow && activeRun === null) return;
-    if (!beginMutation({ phase: "sending", runId: queuedRunId })) return;
-    const result = workflow?.canSendNow
-      ? await resume({
-          environmentId: props.environmentId,
-          input: { threadId: props.threadId, runId: queuedRunId },
-        })
-      : await promote({
-          environmentId: props.environmentId,
-          input: { threadId: props.threadId, queuedRunId, targetRunId: activeRun!.id },
-        });
-    endMutation();
-    if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
-      const error = squashAtomCommandFailure(result);
+    const outcome = await mutationStore.run(
+      { action: "send", runId: queuedRunId },
+      () =>
+        workflow?.canSendNow
+          ? resume({
+              environmentId: props.environmentId,
+              input: { threadId: props.threadId, runId: queuedRunId },
+            })
+          : promote({
+              environmentId: props.environmentId,
+              input: { threadId: props.threadId, queuedRunId, targetRunId: activeRun!.id },
+            }),
+      formatFailureDescription,
+    );
+    if (outcome.status === "failed") {
       toastManager.add({
         type: "error",
         title: m(msg("Could not send queued message")),
-        description:
-          error instanceof Error
-            ? (thrownErrorMessage(error, m) ?? error.message)
-            : m(msg("An error occurred.")),
+        description: outcome.reason,
       });
     }
   };
@@ -258,7 +251,7 @@ export function QueuedRunsControl({
       ) {
         return true;
       }
-      if (!repeat && activeMutationRef.current.phase === "idle") {
+      if (!repeat && !isQueueMutationBusy(mutationStore.getSnapshot())) {
         void sendQueuedMessage(next.run.id);
       }
       return true;
@@ -271,7 +264,7 @@ export function QueuedRunsControl({
         latest.context?.guest !== undefined ||
         props.editingRunId !== null ||
         props.editBlockedReason !== null ||
-        activeMutationRef.current.phase !== "idle"
+        isQueueMutationBusy(mutationStore.getSnapshot())
       ) {
         return false;
       }
@@ -295,36 +288,44 @@ export function QueuedRunsControl({
   const visibleItems = collapsible && !showAll ? items.slice(0, QUEUE_VISIBLE_ROWS - 1) : items;
 
   const remove = async (runId: RunId) => {
-    if (!beginMutation({ phase: "removing", runId })) return;
-    await cancel({
-      environmentId: props.environmentId,
-      input: { threadId: props.threadId, runId },
-    });
-    endMutation();
+    await mutationStore.run(
+      { action: "remove", runId },
+      () =>
+        cancel({
+          environmentId: props.environmentId,
+          input: { threadId: props.threadId, runId },
+        }),
+      formatFailureDescription,
+    );
   };
 
   const move = async (runId: RunId, direction: "up" | "down") => {
     const beforeRunId = resolveQueuedRunReorderTarget(queuedRunIds, runId, direction);
     if (beforeRunId === undefined) return;
-    if (!beginMutation({ phase: "reordering", runId })) return;
     const reorderIndex = queuedRunIds.indexOf(runId);
-    if (direction === "down" && collapsible && !showAll && reorderIndex >= QUEUE_VISIBLE_ROWS - 2) {
-      setShowAll(true);
-    }
-    const result = await reorder({
-      environmentId: props.environmentId,
-      input: { threadId: props.threadId, runId, beforeRunId },
-    });
-    endMutation();
-    if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
-      const error = squashAtomCommandFailure(result);
+    const outcome = await mutationStore.run(
+      { action: "reorder", runId },
+      () => {
+        if (
+          direction === "down" &&
+          collapsible &&
+          !showAll &&
+          reorderIndex >= QUEUE_VISIBLE_ROWS - 2
+        ) {
+          setShowAll(true);
+        }
+        return reorder({
+          environmentId: props.environmentId,
+          input: { threadId: props.threadId, runId, beforeRunId },
+        });
+      },
+      formatFailureDescription,
+    );
+    if (outcome.status === "failed") {
       toastManager.add({
         type: "error",
         title: m(msg("Could not reorder queued message")),
-        description:
-          error instanceof Error
-            ? (thrownErrorMessage(error, m) ?? error.message)
-            : m(msg("An error occurred.")),
+        description: outcome.reason,
       });
     }
   };

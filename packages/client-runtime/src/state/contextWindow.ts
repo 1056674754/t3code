@@ -15,6 +15,8 @@ import {
   isClaudeResumeCompactionQuestion,
 } from "@t3tools/shared/claudeCompaction";
 import * as DateTime from "effect/DateTime";
+import { mFallback, msg } from "gt-i18n";
+import type { M } from "gt-i18n";
 
 import { resolvePendingHandoff } from "../handoff.ts";
 import type { ThreadStructure, ThreadStructureTurnItem } from "./models.ts";
@@ -94,6 +96,35 @@ export function resolveContextWindowSeverity(usedPercentage: number | null): Con
 export function contextWindowSharePercent(tokens: number, maxTokens: number | null): number | null {
   if (maxTokens === null || maxTokens <= 0) return null;
   return Math.round(Math.max(0, Math.min(100, (tokens / maxTokens) * 100)));
+}
+
+/** Formats cache read/write token counts that are subsets of `inputTokens` as one sub-detail line. */
+export function formatContextWindowInputCacheDetail(
+  input: {
+    readonly cachedInputTokens: number | null;
+    readonly cacheWriteTokens?: number | null;
+    readonly locale: string | undefined;
+  },
+  resolve: M = mFallback,
+): string | null {
+  const cached =
+    input.cachedInputTokens !== null && input.cachedInputTokens > 0
+      ? input.cachedInputTokens.toLocaleString(input.locale)
+      : null;
+  const written =
+    input.cacheWriteTokens != null && input.cacheWriteTokens > 0
+      ? input.cacheWriteTokens.toLocaleString(input.locale)
+      : null;
+  if (cached !== null && written !== null) {
+    return resolve(msg`incl. ${{ cached }} cached, ${{ written }} cache write`);
+  }
+  if (cached !== null) {
+    return resolve(msg`incl. ${{ tokens: cached }} cached`);
+  }
+  if (written !== null) {
+    return resolve(msg`incl. ${{ tokens: written }} cache write`);
+  }
+  return null;
 }
 
 /**

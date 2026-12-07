@@ -141,7 +141,9 @@ export function useChatShortcuts(input: ChatShortcutsInput) {
   const handleShortcut = useEffectEvent((event: KeyboardEvent) => {
     if (
       isBareEscape(event) &&
-      (input.threadFindActive || isCommandPaletteOpen() || hasOpenEscapeDismissibleLayer())
+      ((input.enabled && input.threadFindActive) ||
+        isCommandPaletteOpen() ||
+        hasOpenEscapeDismissibleLayer())
     ) {
       blockedEscapeEvents.add(event);
     }
@@ -231,6 +233,7 @@ export function useChatShortcuts(input: ChatShortcutsInput) {
   const dismissFind = useEffectEvent((event: KeyboardEvent) => {
     if (
       event.key !== "Escape" ||
+      (!embedded && !input.enabled) ||
       !input.threadFindActive ||
       event.defaultPrevented ||
       event.isComposing ||

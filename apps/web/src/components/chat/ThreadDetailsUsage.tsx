@@ -26,6 +26,7 @@ import { useEnvironmentScope } from "../../state/session";
 import {
   contextWindowSharePercent,
   deriveContextWindowBreakdown,
+  formatContextWindowInputCacheDetail,
   type ContextWindowBreakdown,
   type ContextWindowSnapshot,
 } from "@t3tools/client-runtime/state/context-window";
@@ -292,10 +293,16 @@ export function ThreadDetailsContext({
               label={gt`Input tokens`}
               tokens={resolvedBreakdown.inputTokens}
               percent={contextWindowSharePercent(resolvedBreakdown.inputTokens, maxTokens)}
+              detail={formatContextWindowInputCacheDetail(
+                {
+                  cachedInputTokens: resolvedBreakdown.cachedInputTokens,
+                  locale: formattingLocale,
+                },
+                m,
+              )}
               locale={formattingLocale}
             />
-          ) : null}
-          {resolvedBreakdown.cachedInputTokens !== null ? (
+          ) : resolvedBreakdown.cachedInputTokens !== null ? (
             <ContextBreakdownRow
               label={gt`Cached input`}
               tokens={resolvedBreakdown.cachedInputTokens}
@@ -337,25 +344,36 @@ export function ThreadDetailsContext({
               label={gt`Input tokens`}
               tokens={latestTurnTotals.inputTokens}
               percent={null}
+              detail={formatContextWindowInputCacheDetail(
+                {
+                  cachedInputTokens: latestTurnTotals.cachedInputTokens,
+                  cacheWriteTokens: latestTurnTotals.cacheWriteTokens,
+                  locale: formattingLocale,
+                },
+                m,
+              )}
               locale={formattingLocale}
             />
-          ) : null}
-          {latestTurnTotals.cachedInputTokens !== null ? (
-            <ContextBreakdownRow
-              label={gt`Cached input`}
-              tokens={latestTurnTotals.cachedInputTokens}
-              percent={null}
-              locale={formattingLocale}
-            />
-          ) : null}
-          {latestTurnTotals.cacheWriteTokens !== null ? (
-            <ContextBreakdownRow
-              label={gt`Cache write`}
-              tokens={latestTurnTotals.cacheWriteTokens}
-              percent={null}
-              locale={formattingLocale}
-            />
-          ) : null}
+          ) : (
+            <>
+              {latestTurnTotals.cachedInputTokens !== null ? (
+                <ContextBreakdownRow
+                  label={gt`Cached input`}
+                  tokens={latestTurnTotals.cachedInputTokens}
+                  percent={null}
+                  locale={formattingLocale}
+                />
+              ) : null}
+              {latestTurnTotals.cacheWriteTokens !== null ? (
+                <ContextBreakdownRow
+                  label={gt`Cache write`}
+                  tokens={latestTurnTotals.cacheWriteTokens}
+                  percent={null}
+                  locale={formattingLocale}
+                />
+              ) : null}
+            </>
+          )}
           {latestTurnTotals.outputTokens !== null ? (
             <ContextBreakdownRow
               label={gt`Output tokens`}
@@ -537,20 +555,7 @@ function PoolRow({ window, now }: { readonly window: LimitPoolWindow; readonly n
   );
 }
 
-/** One label, hairline, and value row; the whole row opens the details tooltip. With `opensUsage` it links to the usage page, or with `popover` it opens details on click. */
-export function UsageRow({
-  label,
-  fill,
-  tone,
-  tick = null,
-  value,
-  ariaValue = value,
-  description = [],
-  tooltip,
-  popover,
-  muted = false,
-  opensUsage = false,
-}: {
+interface UsageRowProps {
   readonly label: string;
   /** Bar fill from 0 to 100. Null hides the bar. */
   readonly fill: number | null;
@@ -565,11 +570,51 @@ export function UsageRow({
   readonly popover?: ReactNode;
   readonly muted?: boolean;
   readonly opensUsage?: boolean;
+}
+
+/** One label, hairline, and value row; the whole row opens the details tooltip. With `opensUsage` it links to the usage page, or with `popover` it opens details on click. */
+export function UsageRow({ popover, ...props }: UsageRowProps) {
+  if (popover !== undefined) {
+    return <UsageRowWithPopover {...props} popover={popover} />;
+  }
+  return <UsageRowTrigger {...props} hasPopover={false} isPopoverOpen={false} />;
+}
+
+function UsageRowWithPopover({
+  popover,
+  ...props
+}: Omit<UsageRowProps, "popover"> & { readonly popover: ReactNode }) {
+  const [popoverOpen, setPopoverOpen] = useState(false);
+  return (
+    <Popover open={popoverOpen} onOpenChange={setPopoverOpen}>
+      <UsageRowTrigger {...props} hasPopover isPopoverOpen={popoverOpen} />
+      <PopoverPopup side="left" sideOffset={16} width="sm" padding="compact">
+        {popover}
+      </PopoverPopup>
+    </Popover>
+  );
+}
+
+function UsageRowTrigger({
+  label,
+  fill,
+  tone,
+  tick = null,
+  value,
+  ariaValue = value,
+  description = [],
+  tooltip,
+  muted = false,
+  opensUsage = false,
+  hasPopover,
+  isPopoverOpen,
+}: Omit<UsageRowProps, "popover"> & {
+  readonly hasPopover: boolean;
+  readonly isPopoverOpen: boolean;
 }) {
   const gt = useGT();
   const descriptionId = useId();
-  const [popoverOpen, setPopoverOpen] = useState(false);
-  const interactive = opensUsage || popover !== undefined;
+  const interactive = opensUsage || hasPopover;
   const rowProps = {
     "aria-label": gt`${{ label }}: ${{ value: ariaValue }}`,
     "aria-describedby": description.length > 0 ? descriptionId : undefined,
@@ -580,11 +625,11 @@ export function UsageRow({
         : "cursor-default",
     ),
   };
-  const rowTrigger = (
-    <Tooltip disabled={popoverOpen}>
+  return (
+    <Tooltip disabled={isPopoverOpen}>
       <TooltipTrigger
         render={
-          popover !== undefined ? (
+          hasPopover ? (
             <PopoverTrigger render={<button type="button" {...rowProps} />} />
           ) : opensUsage ? (
             <Link to="/usage" {...rowProps} />
@@ -637,12 +682,12 @@ export function UsageRow({
           )}
         >
           <span>{value}</span>
-          {popover !== undefined ? (
+          {hasPopover ? (
             <ChevronDownIcon
               aria-hidden="true"
               className={cn(
                 "size-3 shrink-0 text-muted-foreground/70 transition-transform duration-150 motion-reduce:transition-none group-hover:text-foreground/80",
-                popoverOpen && "rotate-180",
+                isPopoverOpen && "rotate-180",
               )}
             />
           ) : null}
@@ -661,14 +706,5 @@ export function UsageRow({
         </div>
       </TooltipPopup>
     </Tooltip>
-  );
-  if (popover === undefined) return rowTrigger;
-  return (
-    <Popover open={popoverOpen} onOpenChange={setPopoverOpen}>
-      {rowTrigger}
-      <PopoverPopup side="left" sideOffset={16} width="sm" padding="compact">
-        {popover}
-      </PopoverPopup>
-    </Popover>
   );
 }

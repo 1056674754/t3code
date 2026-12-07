@@ -20,6 +20,7 @@ import {
   deriveContextWindowBreakdown,
   deriveLatestContextWindowSnapshot,
   deriveThreadContextWindowBreakdown,
+  formatContextWindowInputCacheDetail,
   resolveContextWindowSeverity,
 } from "./contextWindow.ts";
 import type { ThreadStructure } from "./models.ts";
@@ -266,7 +267,40 @@ describe("deriveContextWindowBreakdown", () => {
       reasoningTokens: 1_500,
     });
     expect(contextWindowSharePercent(breakdown.inputTokens!, breakdown.maxTokens)).toBe(25);
+    expect(contextWindowSharePercent(breakdown.outputTokens!, breakdown.maxTokens)).toBe(1);
     expect(contextWindowSharePercent(breakdown.remainingTokens!, breakdown.maxTokens)).toBe(74);
+    expect(
+      contextWindowSharePercent(breakdown.inputTokens!, breakdown.maxTokens)! +
+        contextWindowSharePercent(breakdown.outputTokens!, breakdown.maxTokens)! +
+        contextWindowSharePercent(breakdown.remainingTokens!, breakdown.maxTokens)!,
+    ).toBe(100);
+    expect(
+      formatContextWindowInputCacheDetail({
+        cachedInputTokens: breakdown.cachedInputTokens,
+        locale: "en-US",
+      }),
+    ).toBe("incl. 40,000 cached");
+    expect(
+      formatContextWindowInputCacheDetail({
+        cachedInputTokens: breakdown.latestTurnTotals!.cachedInputTokens,
+        cacheWriteTokens: breakdown.latestTurnTotals!.cacheWriteTokens,
+        locale: "en-US",
+      }),
+    ).toBe("incl. 180,000 cached, 35,000 cache write");
+    expect(
+      formatContextWindowInputCacheDetail({
+        cachedInputTokens: null,
+        cacheWriteTokens: 35_000,
+        locale: "en-US",
+      }),
+    ).toBe("incl. 35,000 cache write");
+    expect(
+      formatContextWindowInputCacheDetail({
+        cachedInputTokens: 0,
+        cacheWriteTokens: 0,
+        locale: "en-US",
+      }),
+    ).toBeNull();
   });
 
   it("does not leak Turn N-1 cumulative totals while Turn N is streaming", () => {

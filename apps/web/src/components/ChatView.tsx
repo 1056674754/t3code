@@ -3528,6 +3528,7 @@ export default function ChatView(props: ChatViewProps) {
     isServerThread && activeThread ? (
       <>
         <QueuedRunsControl
+          key={`${activeThread.environmentId}:${activeThread.id}`}
           ref={queuedRunsControlRef}
           steerShortcut={steerShortcut}
           editShortcutLabel={shortcutLabelForCommand(keybindings, "thread.editQueuedMessage", {

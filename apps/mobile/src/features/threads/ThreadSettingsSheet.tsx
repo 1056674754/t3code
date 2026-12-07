@@ -1,6 +1,7 @@
 import {
   contextWindowSharePercent,
   deriveThreadContextWindowBreakdown,
+  formatContextWindowInputCacheDetail,
   type ContextWindowBreakdown,
 } from "@t3tools/client-runtime/state/context-window";
 import {
@@ -1039,6 +1040,7 @@ function ThreadSettingsContextSection({
   readonly breakdown: ContextWindowBreakdown;
 }) {
   const gt = useGT();
+  const m = useMessages();
   const formattingLocale = useFormattingLocale();
   const [expanded, setExpanded] = useState(false);
   const maxTokens = breakdown.maxTokens;
@@ -1125,10 +1127,16 @@ function ThreadSettingsContextSection({
                     label={gt`Input tokens`}
                     tokens={breakdown.inputTokens}
                     percent={contextWindowSharePercent(breakdown.inputTokens, maxTokens)}
+                    detail={formatContextWindowInputCacheDetail(
+                      {
+                        cachedInputTokens: breakdown.cachedInputTokens,
+                        locale: formattingLocale,
+                      },
+                      m,
+                    )}
                     locale={formattingLocale}
                   />
-                ) : null}
-                {breakdown.cachedInputTokens !== null ? (
+                ) : breakdown.cachedInputTokens !== null ? (
                   <ContextBreakdownLine
                     label={gt`Cached input`}
                     tokens={breakdown.cachedInputTokens}
@@ -1172,25 +1180,36 @@ function ThreadSettingsContextSection({
                     label={gt`Input tokens`}
                     tokens={latestTurnTotals.inputTokens}
                     percent={null}
+                    detail={formatContextWindowInputCacheDetail(
+                      {
+                        cachedInputTokens: latestTurnTotals.cachedInputTokens,
+                        cacheWriteTokens: latestTurnTotals.cacheWriteTokens,
+                        locale: formattingLocale,
+                      },
+                      m,
+                    )}
                     locale={formattingLocale}
                   />
-                ) : null}
-                {latestTurnTotals.cachedInputTokens !== null ? (
-                  <ContextBreakdownLine
-                    label={gt`Cached input`}
-                    tokens={latestTurnTotals.cachedInputTokens}
-                    percent={null}
-                    locale={formattingLocale}
-                  />
-                ) : null}
-                {latestTurnTotals.cacheWriteTokens !== null ? (
-                  <ContextBreakdownLine
-                    label={gt`Cache write`}
-                    tokens={latestTurnTotals.cacheWriteTokens}
-                    percent={null}
-                    locale={formattingLocale}
-                  />
-                ) : null}
+                ) : (
+                  <>
+                    {latestTurnTotals.cachedInputTokens !== null ? (
+                      <ContextBreakdownLine
+                        label={gt`Cached input`}
+                        tokens={latestTurnTotals.cachedInputTokens}
+                        percent={null}
+                        locale={formattingLocale}
+                      />
+                    ) : null}
+                    {latestTurnTotals.cacheWriteTokens !== null ? (
+                      <ContextBreakdownLine
+                        label={gt`Cache write`}
+                        tokens={latestTurnTotals.cacheWriteTokens}
+                        percent={null}
+                        locale={formattingLocale}
+                      />
+                    ) : null}
+                  </>
+                )}
                 {latestTurnTotals.outputTokens !== null ? (
                   <ContextBreakdownLine
                     label={gt`Output tokens`}
@@ -1207,13 +1226,13 @@ function ThreadSettingsContextSection({
                 ) : null}
               </View>
             ) : null}
-            {breakdown.autoCompactThreshold !== null && breakdown.autoCompactThreshold > 0 ? (
-              <View className="mt-1 border-t border-border-subtle pt-1.5">
-                <Text className="text-2xs text-foreground-muted">
-                  {gt`Auto-compacts near ${{ tokens: formatTokens(breakdown.autoCompactThreshold, formattingLocale) }} tokens`}
-                </Text>
-              </View>
-            ) : null}
+          </View>
+        ) : null}
+        {breakdown.autoCompactThreshold !== null && breakdown.autoCompactThreshold > 0 ? (
+          <View className="border-t border-border-subtle px-4 py-2">
+            <Text className="text-2xs text-foreground-muted">
+              {gt`Auto-compacts near ${{ tokens: formatTokens(breakdown.autoCompactThreshold, formattingLocale) }} tokens`}
+            </Text>
           </View>
         ) : null}
       </View>

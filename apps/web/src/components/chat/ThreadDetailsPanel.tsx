@@ -317,6 +317,7 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
           context:
             visible.context && props.usage.contextWindow ? (
               <ThreadDetailsContext
+                key={`${props.environmentId}:${props.threadId}`}
                 usage={props.usage.contextWindow}
                 breakdown={props.usage.contextBreakdown ?? null}
               />

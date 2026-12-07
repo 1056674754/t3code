@@ -1,7 +1,13 @@
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import { collectComposerModelMentions } from "@t3tools/client-runtime/composer-model-mentions";
+import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { queuedRunEditBlockedReason } from "@t3tools/client-runtime/queued-run-edit";
-import { resolveQueuedRunReorderTarget } from "@t3tools/client-runtime/state/thread-workflows";
+import {
+  createQueueMutationStore,
+  isQueueMutationBusy,
+  queueMutationFailure,
+  resolveQueuedRunReorderTarget,
+} from "@t3tools/client-runtime/state/thread-workflows";
 import { resolveUserMessagePresentation } from "@t3tools/client-runtime/user-message";
 import type { EnvironmentId, RunId, ThreadId } from "@t3tools/contracts";
 import { assistantCitationsToPlainText } from "@t3tools/shared/assistantCitations";
@@ -17,10 +23,9 @@ import {
 } from "@t3tools/shared/composerInlineTokens";
 import { markdownMathRanges } from "@t3tools/shared/markdownMath";
 import { T3UIKit } from "app-t3uikit";
-import * as Cause from "effect/Cause";
 import { Atom } from "effect/reactivity";
 import { msg, plural, part } from "gt-i18n";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { renderRoot, Text, View, ViewController } from "nitro-ui-renderer";
 
 import { m as mNow, useMessages } from "../../i18n/messages.ts";
@@ -45,14 +50,6 @@ import { useMissingWorkspace } from "./useThreadWorkspace.ts";
 
 type QueueTarget = { readonly environmentId: EnvironmentId; readonly threadId: ThreadId };
 type QueueAction = "steer" | "edit" | "moveUp" | "moveDown" | "remove";
-type QueueMutationState =
-  | { readonly phase: "idle" }
-  | { readonly phase: "resuming-queue" }
-  | { readonly phase: "sending"; readonly runId: RunId }
-  | { readonly phase: "reordering"; readonly runId: RunId }
-  | { readonly phase: "removing"; readonly runId: RunId };
-
-const IDLE_QUEUE_MUTATION: QueueMutationState = { phase: "idle" };
 
 const targetAtom = Atom.make<QueueTarget | null>(null).pipe(Atom.keepAlive);
 
@@ -69,7 +66,9 @@ function queuedDisplayText(text: string): string {
 
 function QueueContent() {
   const target = useAtomValue(targetAtom);
-  return target === null ? null : <ThreadQueue target={target} />;
+  return target === null ? null : (
+    <ThreadQueue key={`${target.environmentId}:${target.threadId}`} target={target} />
+  );
 }
 
 /** apps/mobile's ThreadQueueSheet: the thread's queued messages, to send now, edit or remove. */
@@ -82,23 +81,13 @@ function ThreadQueue(props: { readonly target: QueueTarget }) {
   const shell = useAtomValue(environmentThreadShells.threadShellAtom(target));
   const workspaceMissing = useMissingWorkspace(shell) !== null;
   const editing = useQueuedRunEdit(target);
-  const [mutation, setMutation] = useState<QueueMutationState>(IDLE_QUEUE_MUTATION);
-  const activeMutationRef = useRef<QueueMutationState>(IDLE_QUEUE_MUTATION);
-  const [failure, setFailure] = useState<{
-    readonly kind: "send" | "reorder";
-    readonly reason: string;
-  } | null>(null);
-  const beginMutation = (next: Exclude<QueueMutationState, { readonly phase: "idle" }>) => {
-    if (activeMutationRef.current.phase !== "idle") return false;
-    activeMutationRef.current = next;
-    setMutation(next);
-    return true;
-  };
-  const endMutation = () => {
-    activeMutationRef.current = IDLE_QUEUE_MUTATION;
-    setMutation(IDLE_QUEUE_MUTATION);
-  };
-  const isMutating = mutation.phase !== "idle";
+  const [mutationStore] = useState(createQueueMutationStore);
+  const mutation = useSyncExternalStore(mutationStore.subscribe, mutationStore.getSnapshot);
+  const isMutating = isQueueMutationBusy(mutation);
+  const failure = queueMutationFailure(mutation);
+  useEffect(() => () => mutationStore.reset(), [mutationStore]);
+  const formatFailure = (error: unknown) =>
+    errorDisplayMessage(error, mNow) ?? mNow(msg("Try again."));
   const queuedRuns = workflow?.queuedRuns ?? [];
   const queuedRunIds = queuedRuns.map(({ run }) => run.id);
   const editBlockedReason = queuedRunEditBlockedReason(
@@ -115,7 +104,7 @@ function ThreadQueue(props: { readonly target: QueueTarget }) {
   }, [queuedRuns.length]);
 
   const act = async (runId: RunId, action: QueueAction) => {
-    if (activeMutationRef.current.phase !== "idle") return;
+    if (isQueueMutationBusy(mutationStore.getSnapshot())) return;
     const entry = queuedRuns.find(({ run }) => run.id === runId);
     if (entry === undefined) return;
     if (action === "edit") {
@@ -152,36 +141,27 @@ function ThreadQueue(props: { readonly target: QueueTarget }) {
         action === "moveUp" ? "up" : "down",
       );
       if (beforeRunId === undefined) return;
-      if (!beginMutation({ phase: "reordering", runId })) return;
-      setFailure(null);
-      const result = await reorderQueuedRun(target, runId, beforeRunId);
-      endMutation();
-      if (result._tag === "Failure") {
-        setFailure({
-          kind: "reorder",
-          reason: Cause.pretty(result.cause).split("\n")[0] ?? mNow(msg("Try again.")),
-        });
-      }
+      await mutationStore.run(
+        { action: "reorder", runId },
+        () => reorderQueuedRun(target, runId, beforeRunId),
+        formatFailure,
+      );
       return;
     }
     if (action === "remove") {
-      if (!beginMutation({ phase: "removing", runId })) return;
-      setFailure(null);
-      await removeQueuedRun(target, runId);
-      endMutation();
+      await mutationStore.run(
+        { action: "remove", runId },
+        () => removeQueuedRun(target, runId),
+        formatFailure,
+      );
       return;
     }
     if (action !== "steer" || workspaceMissing) return;
-    if (!beginMutation({ phase: "sending", runId })) return;
-    setFailure(null);
-    const result = await sendQueuedRunNow(target, runId);
-    endMutation();
-    if (result?._tag === "Failure") {
-      setFailure({
-        kind: "send",
-        reason: Cause.pretty(result.cause).split("\n")[0] ?? mNow(msg("Try again.")),
-      });
-    }
+    await mutationStore.run(
+      { action: "send", runId },
+      () => sendQueuedRunNow(target, runId),
+      formatFailure,
+    );
   };
 
   return (
@@ -196,26 +176,24 @@ function ThreadQueue(props: { readonly target: QueueTarget }) {
             disabled={workspaceMissing || isMutating}
             onPress={() => {
               if (workspaceMissing) return;
-              if (!beginMutation({ phase: "resuming-queue" })) return;
-              setFailure(null);
-              void resumeQueue(target).then((result) => {
-                endMutation();
-                if (result._tag === "Failure") {
-                  setFailure({
-                    kind: "send",
-                    reason: Cause.pretty(result.cause).split("\n")[0] ?? mNow(msg("Try again.")),
-                  });
-                }
-              });
+              void mutationStore.run(
+                { action: "resume-queue" },
+                () => resumeQueue(target),
+                formatFailure,
+              );
             }}
           />
         </View>
       ) : null}
       {failure === null ? null : (
         <Text key="failure" fontSize={14} color={theme.danger} layout={{ paddingTop: 12 }}>
-          {failure.kind === "reorder"
+          {failure.target.action === "reorder"
             ? m(msg`Could not reorder queued message. ${{ reason: failure.reason }}`)
-            : m(msg`Could not send queued message. ${{ reason: failure.reason }}`)}
+            : failure.target.action === "remove"
+              ? m(msg`Could not remove queued message. ${{ reason: failure.reason }}`)
+              : failure.target.action === "resume-queue"
+                ? m(msg`Could not resume queue. ${{ reason: failure.reason }}`)
+                : m(msg`Could not send queued message. ${{ reason: failure.reason }}`)}
         </Text>
       )}
       {editBlockedReason !== null && queuedRuns.length > 0 ? (

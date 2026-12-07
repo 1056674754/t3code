@@ -7,17 +7,17 @@ import {
 } from "@t3tools/client-runtime/queued-run-edit";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
-  isAtomCommandInterrupted,
-  squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
-import { resolveQueuedRunReorderTarget } from "@t3tools/client-runtime/state/thread-workflows";
+  createQueueMutationStore,
+  isQueueMutationBusy,
+  resolveQueuedRunReorderTarget,
+} from "@t3tools/client-runtime/state/thread-workflows";
 import { resolveUserMessagePresentation } from "@t3tools/client-runtime/user-message";
 import type { ChatAttachment, EnvironmentId, RunId, ThreadId } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
 import { Image } from "expo-image";
 import * as Haptics from "expo-haptics";
 import { msg, T, useGT, useMessages } from "gt-react-native";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Pressable, ScrollView, View } from "react-native";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
 import ReanimatedSwipeable, {
@@ -60,14 +60,6 @@ const EMPTY_QUEUED_COUNT_ATOM = Atom.make(0).pipe(
 
 type QueueTarget = { readonly environmentId: EnvironmentId; readonly threadId: ThreadId };
 type QueueAction = "steer" | "edit" | "moveUp" | "moveDown" | "remove";
-type QueueMutationState =
-  | { readonly phase: "idle" }
-  | { readonly phase: "resuming-queue" }
-  | { readonly phase: "sending"; readonly runId: RunId }
-  | { readonly phase: "reordering"; readonly runId: RunId }
-  | { readonly phase: "removing"; readonly runId: RunId };
-
-const IDLE_QUEUE_MUTATION: QueueMutationState = { phase: "idle" };
 
 function useThreadQueueWorkflow(target: QueueTarget) {
   return useAtomValue(environmentThreadDetails.queueWorkflowAtom(target));
@@ -139,8 +131,14 @@ function QueuedRunSender(props: {
 }
 
 export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
-  const theme = useUniwindTheme();
   const target = route.params;
+  return (
+    <ThreadQueueSheetContent key={`${target.environmentId}:${target.threadId}`} target={target} />
+  );
+}
+
+function ThreadQueueSheetContent({ target }: { readonly target: QueueTarget }) {
+  const theme = useUniwindTheme();
   const navigation = useNavigation();
   const insets = useSafeAreaInsets();
   const gt = useGT();
@@ -164,20 +162,14 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
     label: "resume queue",
     reportFailure: false,
   });
-  const [mutation, setMutation] = useState<QueueMutationState>(IDLE_QUEUE_MUTATION);
-  const activeMutationRef = useRef<QueueMutationState>(IDLE_QUEUE_MUTATION);
+  const [mutationStore] = useState(createQueueMutationStore);
+  const mutation = useSyncExternalStore(mutationStore.subscribe, mutationStore.getSnapshot);
+  const isMutating = isQueueMutationBusy(mutation);
   const [previewFile, setPreviewFile] = useState<FilePreviewSource | null>(null);
-  const beginMutation = (next: Exclude<QueueMutationState, { readonly phase: "idle" }>) => {
-    if (activeMutationRef.current.phase !== "idle") return false;
-    activeMutationRef.current = next;
-    setMutation(next);
-    return true;
-  };
-  const endMutation = () => {
-    activeMutationRef.current = IDLE_QUEUE_MUTATION;
-    setMutation(IDLE_QUEUE_MUTATION);
-  };
-  const isMutating = mutation.phase !== "idle";
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- invalidates in-flight queue mutation attempts on unmount
+  useEffect(() => () => mutationStore.reset(), [mutationStore]);
+  const formatFailureDescription = (error: unknown) =>
+    errorDisplayMessage(error, m) ?? m(msg("Try again."));
   const queuedRuns = workflow?.queuedRuns ?? [];
   const queuedRunIds = queuedRuns.map(({ run }) => run.id);
 
@@ -192,7 +184,7 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
   }, [navigation, queuedRuns.length]);
 
   const act = async (runId: RunId, action: QueueAction) => {
-    if (activeMutationRef.current.phase !== "idle") return;
+    if (isQueueMutationBusy(mutationStore.getSnapshot())) return;
     const index = queuedRuns.findIndex(({ run }) => run.id === runId);
     if (index < 0) return;
     if (action === "edit") {
@@ -232,24 +224,28 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
         action === "moveUp" ? "up" : "down",
       );
       if (beforeRunId === undefined) return;
-      if (!beginMutation({ phase: "reordering", runId })) return;
-      void Haptics.selectionAsync();
-      const result = await reorder(buildReorderQueuedRunCommand({ ...target, runId, beforeRunId }));
-      endMutation();
-      if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
-        const error = squashAtomCommandFailure(result);
-        Dialog.alert(
-          m(msg("Could not reorder queued message")),
-          errorDisplayMessage(error, m) ?? m(msg("Try again.")),
-        );
+      const outcome = await mutationStore.run(
+        { action: "reorder", runId },
+        () => {
+          void Haptics.selectionAsync();
+          return reorder(buildReorderQueuedRunCommand({ ...target, runId, beforeRunId }));
+        },
+        formatFailureDescription,
+      );
+      if (outcome.status === "failed") {
+        Dialog.alert(m(msg("Could not reorder queued message")), outcome.reason);
       }
       return;
     }
     if (action === "remove") {
-      if (!beginMutation({ phase: "removing", runId })) return;
-      void Haptics.selectionAsync();
-      await cancel(buildCancelQueuedRunCommand({ ...target, runId }));
-      endMutation();
+      await mutationStore.run(
+        { action: "remove", runId },
+        () => {
+          void Haptics.selectionAsync();
+          return cancel(buildCancelQueuedRunCommand({ ...target, runId }));
+        },
+        formatFailureDescription,
+      );
       return;
     }
     if (action !== "steer" || workspaceMissing) return;
@@ -259,25 +255,25 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
         ? workflow.activeRun.id
         : null;
     if (!canSendNow && targetActiveRunId === null) return;
-    if (!beginMutation({ phase: "sending", runId })) return;
-    void Haptics.selectionAsync();
-    const result = canSendNow
-      ? await resume({ ...target, input: { threadId: target.threadId, runId } })
-      : await promote({
-          ...target,
-          input: {
-            threadId: target.threadId,
-            queuedRunId: runId,
-            targetRunId: targetActiveRunId!,
-          },
-        });
-    endMutation();
-    if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
-      const error = squashAtomCommandFailure(result);
-      Dialog.alert(
-        m(msg("Could not send queued message")),
-        errorDisplayMessage(error, m) ?? m(msg("Try again.")),
-      );
+    const outcome = await mutationStore.run(
+      { action: "send", runId },
+      () => {
+        void Haptics.selectionAsync();
+        return canSendNow
+          ? resume({ ...target, input: { threadId: target.threadId, runId } })
+          : promote({
+              ...target,
+              input: {
+                threadId: target.threadId,
+                queuedRunId: runId,
+                targetRunId: targetActiveRunId!,
+              },
+            });
+      },
+      formatFailureDescription,
+    );
+    if (outcome.status === "failed") {
+      Dialog.alert(m(msg("Could not send queued message")), outcome.reason);
     }
   };
 
@@ -300,19 +296,18 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
             disabled={workspaceMissing || isMutating}
             onPress={async () => {
               if (workspaceMissing) return;
-              if (!beginMutation({ phase: "resuming-queue" })) return;
-              const result = await resumeHeldQueue({
-                ...target,
-                input: { threadId: target.threadId },
-              });
-              endMutation();
+              const outcome = await mutationStore.run(
+                { action: "resume-queue" },
+                () =>
+                  resumeHeldQueue({
+                    ...target,
+                    input: { threadId: target.threadId },
+                  }),
+                formatFailureDescription,
+              );
               // A usage limit holds the queue until the composer's Resume thread continues the run.
-              if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
-                const error = squashAtomCommandFailure(result);
-                Dialog.alert(
-                  gt`Could not resume queue`,
-                  errorDisplayMessage(error, m) ?? gt`Try again.`,
-                );
+              if (outcome.status === "failed") {
+                Dialog.alert(gt`Could not resume queue`, outcome.reason);
               }
             }}
           />
