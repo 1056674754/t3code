@@ -292,7 +292,7 @@ it.effect.each([
         const snapshot = yield* server
           .callTool({
             name: "preview_snapshot",
-            arguments: { ...input, tabId: alternateTabId },
+            arguments: { ...input, tabId: alternateTabId, full: true },
           })
           .pipe(
             Effect.provideService(McpInvocationContext.McpInvocationContext, invocation),
@@ -337,7 +337,11 @@ it.effect.each([
           Effect.provideService(McpSchema.McpServerClient, client),
         );
       expect(nextDefault.content.map((content) => content.type)).toEqual(["text", "text", "text"]);
-      expect(nextDefault.structuredContent).toMatchObject({ title: "Snapshot 7", screenshot });
+      expect(nextDefault.structuredContent).toMatchObject({
+        url: page.url,
+        screenshot,
+        diff: expect.stringContaining('+title: "Snapshot 7"'),
+      });
       expect(nextDefault.structuredContent).not.toHaveProperty("accessibilityTree");
       expect(requests).toBe(7);
     }),

@@ -55,6 +55,7 @@ import {
   toolOutcome,
 } from "../telemetry/ProviderDimensions.ts";
 import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
+import { computeCompactUnifiedDiff, snapshotToDiffLines } from "./previewSnapshotDiff.ts";
 import * as McpClientInput from "./McpClientInput.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as McpToolAccess from "./McpToolAccess.ts";
@@ -750,6 +751,9 @@ const previewSnapshotFailure = Effect.fn("previewSnapshotFailure")(function <E>(
   }).pipe(Effect.as(result));
 });
 
+const MAX_SNAPSHOT_DIFF_CACHE_ENTRIES = 256;
+const SNAPSHOT_UNCHANGED_TEXT = "No changes since last snapshot.";
+
 const registerPreviewSnapshot = Effect.fn("McpHttpServer.registerPreviewSnapshot")(function* () {
   const server = yield* McpServer.McpServer;
   const broker = yield* PreviewAutomationBroker.PreviewAutomationBroker;
@@ -759,6 +763,21 @@ const registerPreviewSnapshot = Effect.fn("McpHttpServer.registerPreviewSnapshot
   >();
   const built = yield* decodeAsAdvertised(PreviewSnapshotToolkit);
   const tool = PreviewSnapshotTool;
+  const lastSnapshots = new Map<
+    string,
+    { readonly url: string; readonly text: string; readonly lines: ReadonlyArray<string> }
+  >();
+  const rememberSnapshot = (
+    key: string,
+    entry: { readonly url: string; readonly text: string; readonly lines: ReadonlyArray<string> },
+  ) => {
+    lastSnapshots.delete(key);
+    lastSnapshots.set(key, entry);
+    for (const oldest of lastSnapshots.keys()) {
+      if (lastSnapshots.size <= MAX_SNAPSHOT_DIFF_CACHE_ENTRIES) break;
+      lastSnapshots.delete(oldest);
+    }
+  };
   yield* server.addTool({
     tool: new McpSchema.Tool({
       name: tool.name,
@@ -845,6 +864,73 @@ const registerPreviewSnapshot = Effect.fn("McpHttpServer.registerPreviewSnapshot
                 ...(screenshotPath === undefined ? {} : { screenshotPath }),
               };
               const bounded = boundSnapshotMetadata(metadata);
+              const cacheKey = `${invocation.thread?.threadId ?? invocation.requestNamespace}:${typeof payload?.tabId === "string" ? payload.tabId : "default"}`;
+              const previous = lastSnapshots.get(cacheKey);
+              const currentLines = snapshotToDiffLines(bounded.value);
+              rememberSnapshot(cacheKey, {
+                url: snapshot.url,
+                text: bounded.text,
+                lines: currentLines,
+              });
+              const wantFull = payload?.full === true;
+              const identityText = encodeJsonText({
+                url: cutText(snapshot.url, MAX_SNAPSHOT_IDENTIFIER_CHARS),
+              });
+              const omittedContent =
+                bounded.omitted.length === 0
+                  ? []
+                  : [
+                      {
+                        type: "text" as const,
+                        text: `Snapshot text was bounded. Omitted: ${bounded.omitted.join("; ")}.`,
+                      },
+                    ];
+              const imageContent =
+                includeImage && png
+                  ? [{ type: "image" as const, data: png, mimeType: "image/png" as const }]
+                  : [];
+
+              if (!wantFull && previous !== undefined && previous.url === snapshot.url) {
+                if (previous.text === bounded.text) {
+                  return new McpSchema.CallToolResult({
+                    isError: false,
+                    structuredContent: {
+                      url: cutText(snapshot.url, MAX_SNAPSHOT_IDENTIFIER_CHARS),
+                      screenshot: metadata.screenshot,
+                      ...(screenshotPath === undefined ? {} : { screenshotPath }),
+                      unchanged: true,
+                      diff: SNAPSHOT_UNCHANGED_TEXT,
+                      ...(bounded.omitted.length === 0 ? {} : { omitted: bounded.omitted }),
+                    },
+                    content: [
+                      { type: "text", text: identityText },
+                      { type: "text", text: SNAPSHOT_UNCHANGED_TEXT },
+                      ...omittedContent,
+                      ...imageContent,
+                    ],
+                  });
+                }
+                const diff = computeCompactUnifiedDiff(previous.lines, currentLines);
+                if (diff !== null && utf8Length(diff) < utf8Length(bounded.text)) {
+                  return new McpSchema.CallToolResult({
+                    isError: false,
+                    structuredContent: {
+                      url: cutText(snapshot.url, MAX_SNAPSHOT_IDENTIFIER_CHARS),
+                      screenshot: metadata.screenshot,
+                      ...(screenshotPath === undefined ? {} : { screenshotPath }),
+                      diff,
+                      ...(bounded.omitted.length === 0 ? {} : { omitted: bounded.omitted }),
+                    },
+                    content: [
+                      { type: "text", text: identityText },
+                      { type: "text", text: diff },
+                      ...omittedContent,
+                      ...imageContent,
+                    ],
+                  });
+                }
+              }
+
               return new McpSchema.CallToolResult({
                 isError: false,
                 structuredContent:
@@ -854,22 +940,11 @@ const registerPreviewSnapshot = Effect.fn("McpHttpServer.registerPreviewSnapshot
                 content: [
                   {
                     type: "text",
-                    text: encodeJsonText({
-                      url: cutText(snapshot.url, MAX_SNAPSHOT_IDENTIFIER_CHARS),
-                    }),
+                    text: identityText,
                   },
                   { type: "text", text: bounded.text },
-                  ...(bounded.omitted.length === 0
-                    ? []
-                    : [
-                        {
-                          type: "text" as const,
-                          text: `Snapshot text was bounded. Omitted: ${bounded.omitted.join("; ")}.`,
-                        },
-                      ]),
-                  ...(includeImage && png
-                    ? [{ type: "image" as const, data: png, mimeType: "image/png" as const }]
-                    : []),
+                  ...omittedContent,
+                  ...imageContent,
                 ],
               });
             }),

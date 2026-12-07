@@ -144,6 +144,7 @@ import {
 } from "./sessionConfig.ts";
 import * as AcpSessionRuntime from "./AcpSessionRuntime.ts";
 import {
+  shouldIncludeDeviceInstructions,
   t3AcpPromptWithInstructions,
   type T3AcpInstructionState,
 } from "@t3tools/provider-core/server/orchestrationInstructions";
@@ -11020,7 +11021,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           const instructionState = {
             interactionMode: turnInput.runtimePolicy.interactionMode,
             hasT3Mcp: mcpSession !== undefined,
-            hasDeviceTools: mcpSession?.capabilities?.has("device") === true,
+            hasDeviceTools: shouldIncludeDeviceInstructions({
+              hasDeviceCapability: mcpSession?.capabilities?.has("device") === true,
+              isSubagent: turnInput.appThread.lineage.relationshipToParent === "subagent",
+              taskText: turnInput.message.text,
+              title: turnInput.appThread.title,
+            }),
             ...(toolExposure === undefined ? {} : { toolExposure }),
           } satisfies T3AcpInstructionState;
           const userText =

@@ -737,6 +737,7 @@ describe("ClaudeAdapterV2 T3 tool instructions", () => {
   const options = (input: {
     readonly mcp: boolean;
     readonly deviceToolsAvailable: boolean;
+    readonly includeSubagentDeviceInstructions?: boolean;
     readonly agentFeedback?: "off" | "on-request" | "auto";
   }) =>
     ClaudeAdapterV2.makeClaudeQueryOptions({
@@ -751,6 +752,9 @@ describe("ClaudeAdapterV2 T3 tool instructions", () => {
         ? { mcpServers: { "t3-code": { type: "http" as const, url: "http://127.0.0.1/mcp" } } }
         : {}),
       deviceToolsAvailable: input.deviceToolsAvailable,
+      ...(input.includeSubagentDeviceInstructions === undefined
+        ? {}
+        : { includeSubagentDeviceInstructions: input.includeSubagentDeviceInstructions }),
       agentFeedback: input.agentFeedback ?? "off",
       environment: {},
     });
@@ -763,8 +767,7 @@ describe("ClaudeAdapterV2 T3 tool instructions", () => {
     assert.include(text, "Use `delegate_task`");
   });
 
-  it("gives native subagents the device block only in a session with device access", async () => {
-    // Subagents start from their task prompt, not the parent's system prompt.
+  it("omits the device block from native subagents unless explicitly enabled", async () => {
     const subagentContext = (input: Parameters<typeof options>[0]) =>
       Promise.all(
         (options(input).hooks?.SubagentStart ?? []).flatMap((matcher) =>
@@ -784,14 +787,22 @@ describe("ClaudeAdapterV2 T3 tool instructions", () => {
           ),
         ),
       );
-    assert.deepEqual(await subagentContext({ mcp: true, deviceToolsAvailable: true }), [
-      {
-        hookSpecificOutput: {
-          hookEventName: "SubagentStart",
-          additionalContext: T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH,
+    assert.deepEqual(await subagentContext({ mcp: true, deviceToolsAvailable: true }), []);
+    assert.deepEqual(
+      await subagentContext({
+        mcp: true,
+        deviceToolsAvailable: true,
+        includeSubagentDeviceInstructions: true,
+      }),
+      [
+        {
+          hookSpecificOutput: {
+            hookEventName: "SubagentStart",
+            additionalContext: T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH,
+          },
         },
-      },
-    ]);
+      ],
+    );
     assert.deepEqual(await subagentContext({ mcp: true, deviceToolsAvailable: false }), []);
     assert.deepEqual(await subagentContext({ mcp: false, deviceToolsAvailable: true }), []);
     // A custom subagent can lack T3 tools even when this session has them.
@@ -800,6 +811,7 @@ describe("ClaudeAdapterV2 T3 tool instructions", () => {
         await subagentContext({
           mcp: true,
           deviceToolsAvailable: true,
+          includeSubagentDeviceInstructions: true,
           agentFeedback: "auto",
         }),
       ),
