@@ -22,6 +22,8 @@ import {
   TurnItemId,
 } from "./baseSchemas.ts";
 import {
+  ScheduledTaskGateOutcome,
+  ScheduledTaskGateTimeoutSeconds,
   ScheduledTaskRunStatus,
   ScheduledTaskSchedule,
   ScheduledTaskUpsertSchedule,
@@ -41,6 +43,7 @@ import {
   OrchestrationV2CreationSource,
   OrchestrationV2DelegatedFrom,
   OrchestrationV2RunStatus,
+  OrchestrationV2ThreadLaunchWorkspaceStrategy,
   OrchestrationV2TurnItemStatus,
 } from "./orchestrationV2.ts";
 import { ProviderOptionSelection, ProviderOptionSelectionValue } from "./model.ts";
@@ -841,6 +844,19 @@ export const OrchestratorMcpScheduleTaskInput = Schema.Struct({
         "Runs share one thread but each starts a fresh session. Unbound: the first run makes the thread.",
     }),
   ),
+  gateScript: Schema.optional(
+    Schema.NullOr(TrimmedNonEmptyString).annotate({
+      description:
+        "Shell check run before waking any model; exit 0 with empty output skips (0 tokens). JSON state persists in T3_GATE_STATE_FILE. Null clears.",
+    }),
+  ),
+  gateTimeoutSeconds: Schema.optional(
+    Schema.NullOr(ScheduledTaskGateTimeoutSeconds).annotate({
+      description: "Gate timeout in seconds (5-300, default 30).",
+    }),
+  ),
+  modelSelection: Schema.optional(ModelSelection),
+  workspaceStrategy: Schema.optional(OrchestrationV2ThreadLaunchWorkspaceStrategy),
   clientRequestId: Schema.optional(OrchestratorMcpClientRequestId),
 });
 export type OrchestratorMcpScheduleTaskInput = typeof OrchestratorMcpScheduleTaskInput.Type;
@@ -866,6 +882,10 @@ export const OrchestratorMcpScheduledTask = Schema.Struct({
   schedule: ScheduledTaskSchedule,
   nextRunAt: Schema.NullOr(IsoDateTime),
   lastRunStatus: ScheduledTaskRunStatus,
+  gateScript: Schema.optional(Schema.NullOr(Schema.String)),
+  gateTimeoutSeconds: Schema.optional(Schema.NullOr(Schema.Int)),
+  lastGateOutcome: Schema.optional(Schema.NullOr(ScheduledTaskGateOutcome)),
+  gateSkippedCount: Schema.optional(Schema.Int),
   webhookUrl: Schema.optional(Schema.String).annotate({
     description:
       "Webhook bearer URL, returned only on task creation to callers allowed to run it. Lists and updates omit it; the user can copy it from Settings. Creation may omit it without T3 Connect remote access or run permission.",
@@ -907,6 +927,10 @@ export const OrchestratorMcpUpdateScheduledTaskInput = Schema.Struct({
   enabled: Schema.optional(Schema.Boolean),
   bindToCurrentThread: Schema.optional(Schema.Boolean),
   freshSession: Schema.optional(Schema.Boolean),
+  gateScript: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
+  gateTimeoutSeconds: Schema.optional(Schema.NullOr(ScheduledTaskGateTimeoutSeconds)),
+  modelSelection: Schema.optional(ModelSelection),
+  workspaceStrategy: Schema.optional(OrchestrationV2ThreadLaunchWorkspaceStrategy),
 });
 export type OrchestratorMcpUpdateScheduledTaskInput =
   typeof OrchestratorMcpUpdateScheduledTaskInput.Type;

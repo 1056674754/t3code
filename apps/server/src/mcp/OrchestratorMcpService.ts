@@ -326,6 +326,12 @@ function scheduledTaskSummary(task: ScheduledTask, mayRun: boolean): Orchestrato
     schedule: task.schedule,
     nextRunAt: task.nextRunAt,
     lastRunStatus: task.lastRunStatus,
+    ...(task.gateScript == null ? {} : { gateScript: task.gateScript }),
+    ...(task.gateTimeoutSeconds == null ? {} : { gateTimeoutSeconds: task.gateTimeoutSeconds }),
+    ...(task.lastGateOutcome == null ? {} : { lastGateOutcome: task.lastGateOutcome }),
+    ...(task.gateSkippedCount == null || task.gateSkippedCount === 0
+      ? {}
+      : { gateSkippedCount: task.gateSkippedCount }),
     ...(task.webhook?.url == null || !mayRun || task.blockedByPolicy !== undefined
       ? {}
       : { webhookUrl: task.webhook.url }),
@@ -2608,7 +2614,9 @@ const make = Effect.gen(function* () {
         );
       }
       const modelSelection =
-        parent?.thread.modelSelection ?? (yield* projectDefaultModelSelection(project));
+        input.modelSelection ??
+        parent?.thread.modelSelection ??
+        (yield* projectDefaultModelSelection(project));
       const derivedTitle = promptTitle(input.prompt);
       const title =
         firstLineTitle(input.title) ?? (derivedTitle.length > 0 ? derivedTitle : "Scheduled task");
@@ -2634,10 +2642,16 @@ const make = Effect.gen(function* () {
           : bindToCurrentThread
             ? "continue"
             : "new_thread",
-        workspaceStrategy: yield* scheduledTaskWorkspaceStrategy(bindToCurrentThread, projectId),
+        workspaceStrategy:
+          input.workspaceStrategy ??
+          (yield* scheduledTaskWorkspaceStrategy(bindToCurrentThread, projectId)),
         modelSelection,
         runtimeMode: limits.runtimeMode,
         interactionMode: limits.interactionMode,
+        ...(input.gateScript === undefined ? {} : { gateScript: input.gateScript }),
+        ...(input.gateTimeoutSeconds === undefined
+          ? {}
+          : { gateTimeoutSeconds: input.gateTimeoutSeconds }),
         createdBy: "agent",
         creationSource: "mcp",
         ...(commandId === undefined ? {} : { commandId }),
@@ -2723,9 +2737,10 @@ const make = Effect.gen(function* () {
               : null;
         // Reset the workspace only when the binding flips, so unbinding cannot leave runs in the shared checkout.
         const workspaceStrategy =
-          (threadId === null) === (existing.threadId === null)
+          input.workspaceStrategy ??
+          ((threadId === null) === (existing.threadId === null)
             ? existing.workspaceStrategy
-            : yield* scheduledTaskWorkspaceStrategy(threadId !== null, existing.projectId);
+            : yield* scheduledTaskWorkspaceStrategy(threadId !== null, existing.projectId));
         const upsertInput: ScheduledTaskUpsertInput = {
           id: existing.id,
           requireExisting: true,
@@ -2748,9 +2763,13 @@ const make = Effect.gen(function* () {
                   ? "new_thread"
                   : "continue",
           workspaceStrategy,
-          modelSelection: existing.modelSelection,
+          modelSelection: input.modelSelection ?? existing.modelSelection,
           runtimeMode: existing.runtimeMode,
           interactionMode: existing.interactionMode,
+          ...(input.gateScript === undefined ? {} : { gateScript: input.gateScript }),
+          ...(input.gateTimeoutSeconds === undefined
+            ? {}
+            : { gateTimeoutSeconds: input.gateTimeoutSeconds }),
           createdBy: existing.createdBy,
           creationSource: existing.creationSource,
         };

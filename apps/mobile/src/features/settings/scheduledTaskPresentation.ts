@@ -1,3 +1,4 @@
+import type { ScheduledTask } from "@t3tools/contracts";
 import { msg, plural, part, select } from "gt-react-native";
 
 import { m, type MessageResolver } from "../../i18n/messages";
@@ -170,4 +171,16 @@ export function formatNextScheduledTaskRun(
     ...(next.getFullYear() !== current.getFullYear() ? { year: "numeric" as const } : {}),
   });
   return resolve(msg`Next run ${{ date }} at ${{ time }}`);
+}
+
+export function formatScheduledTaskGateStatus(
+  task: Pick<ScheduledTask, "gateScript" | "lastGateOutcome" | "gateSkippedCount">,
+  resolve: MessageResolver = m,
+): string | null {
+  if (!task.gateScript) return null;
+  if (task.lastGateOutcome === "failed") return resolve(msg("Gate failed"));
+  const skipped = task.gateSkippedCount ?? 0;
+  if (skipped > 0) return resolve(msg`Skipped ${{ count: skipped }}× (0 tokens)`);
+  if (task.lastGateOutcome === "triggered") return resolve(msg("Gate triggered"));
+  return resolve(msg("Gate active"));
 }

@@ -16,8 +16,11 @@ import type {
   ScheduledTaskUpsertInput,
 } from "@t3tools/contracts";
 import {
+  DEFAULT_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS,
+  MAX_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS,
   MAX_WEBHOOK_DELIVERY_AGE_MINUTES,
   MAX_WEBHOOK_FILTERS,
+  MIN_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS,
   resolveEnvironmentMachineKind,
   scheduledTaskThreadMode,
   trimAsciiWhitespace,
@@ -99,6 +102,7 @@ import {
 } from "./scheduled-task-editor-state";
 import {
   formatNextScheduledTaskRun,
+  formatScheduledTaskGateStatus,
   formatScheduledTaskInterval,
 } from "./scheduledTaskPresentation";
 
@@ -210,6 +214,8 @@ function FormField(props: {
   readonly disabled?: boolean;
   readonly placeholder?: string;
   readonly borderTop?: boolean;
+  readonly multiline?: boolean;
+  readonly helper?: string;
 }) {
   return (
     <View
@@ -223,12 +229,20 @@ function FormField(props: {
         value={props.value}
         readOnly={props.disabled}
         onChangeText={props.onChange}
-        textAlignVertical="center"
+        multiline={props.multiline}
+        autoCapitalize={props.multiline ? "none" : undefined}
+        autoCorrect={props.multiline ? false : undefined}
+        textAlignVertical={props.multiline ? "top" : "center"}
         keyboardType={props.keyboardType}
         placeholder={props.placeholder}
         placeholderTextColorClassName="accent-foreground-muted"
-        className="min-h-8 font-sans text-base text-foreground"
+        className={
+          props.multiline
+            ? "min-h-16 font-mono text-sm text-foreground"
+            : "min-h-8 font-sans text-base text-foreground"
+        }
       />
+      {props.helper ? <Text className="text-xs text-foreground-muted">{props.helper}</Text> : null}
     </View>
   );
 }
@@ -688,6 +702,8 @@ function SettingsScheduledTaskEditorScreen({ title }: { readonly title: string }
                         prompt: current.draft.prompt,
                         schedule: current.draft.schedule,
                         enabled: current.draft.enabled,
+                        gateScript: current.draft.gateScript,
+                        gateTimeoutSeconds: current.draft.gateTimeoutSeconds,
                       },
                     },
               );
@@ -853,6 +869,20 @@ function TaskForm({
       );
       return;
     }
+    const gateTimeoutRaw = draft.gateTimeoutSeconds.trim();
+    const gateTimeoutSeconds = gateTimeoutRaw ? Number(gateTimeoutRaw) : null;
+    if (
+      gateTimeoutSeconds !== null &&
+      (!Number.isInteger(gateTimeoutSeconds) ||
+        gateTimeoutSeconds < MIN_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS ||
+        gateTimeoutSeconds > MAX_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS)
+    ) {
+      Dialog.alert(
+        gt`Invalid gate timeout`,
+        gt`Enter whole seconds from ${{ min: MIN_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS }} to ${{ max: MAX_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS }}, or leave it blank.`,
+      );
+      return;
+    }
     if (
       !draft.title.trim() ||
       !draft.prompt.trim() ||
@@ -896,6 +926,8 @@ function TaskForm({
       runtimeMode:
         clampManagedRuntimeMode(config?.managedPolicy, draft.runtimeMode) ?? draft.runtimeMode,
       interactionMode: draft.task?.interactionMode ?? "default",
+      gateScript: draft.gateScript.trim() || null,
+      gateTimeoutSeconds,
       creationSource: draft.task?.creationSource ?? "mobile",
     };
     submissionPending.current = true;
@@ -968,6 +1000,30 @@ function TaskForm({
             onChange={(title) => setDraft((current) => ({ ...current, title }))}
           />
           {promptField}
+          <FormField
+            label={gt`Zero-token gate script (optional)`}
+            disabled={saving}
+            multiline
+            borderTop
+            value={draft.gateScript}
+            // oxlint-disable-next-line t3code/no-untranslated-copy -- example shell command
+            placeholder={`gh run list --limit 1 --json conclusion -q '.[0].conclusion | select(. != "success")'`}
+            helper={gt`Exit 0 with empty output skips the run (0 tokens). JSON written to T3_GATE_STATE_FILE persists across ticks.`}
+            onChange={(gateScript) => setDraft((current) => ({ ...current, gateScript }))}
+          />
+          {draft.gateScript.trim() ? (
+            <FormField
+              label={gt`Gate timeout (seconds, ${{ min: MIN_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS }}–${{ max: MAX_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS }})`}
+              disabled={saving}
+              keyboardType="number-pad"
+              borderTop
+              value={draft.gateTimeoutSeconds}
+              placeholder={String(DEFAULT_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS)}
+              onChange={(gateTimeoutSeconds) =>
+                setDraft((current) => ({ ...current, gateTimeoutSeconds }))
+              }
+            />
+          ) : null}
         </SettingsSection>
 
         <SettingsSection title={gt({ context: "section heading: project and model" })`Context`}>
@@ -1649,107 +1705,132 @@ function EnvironmentTasks({
           {projectIds === null ? gt`No scheduled tasks yet.` : gt`No tasks in this project.`}
         </Text>
       ) : (
-        visibleTasks?.map((task, index) => (
-          <View
-            key={task.id}
-            className={
-              index === 0
-                ? "flex-row items-start gap-1 px-4 py-3"
-                : "flex-row items-start gap-1 border-t border-border-subtle px-4 py-3"
-            }
-          >
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={gt`Edit ${{ title: task.title }}`}
-              onPress={() => {
-                onEdit(task);
-              }}
-              className="min-w-0 flex-1 gap-1 active:opacity-70"
-            >
-              <Text textRole="body" className="text-foreground" numberOfLines={1}>
-                {task.title}
-              </Text>
-              <Text className="text-sm text-foreground-muted" numberOfLines={2}>
-                {!task.enabled
-                  ? gt`${{ schedule: describeSchedule(task, tasks.data?.timeZone, m, locale) }} · Paused`
-                  : task.nextRunAt
-                    ? gt`${{ schedule: describeSchedule(task, tasks.data?.timeZone, m, locale) }} · ${{ nextRun: formatNextScheduledTaskRun(task.nextRunAt, now, m) }}`
-                    : describeSchedule(task, tasks.data?.timeZone, m, locale)}
-              </Text>
-              {task.blockedByPolicy ? (
-                <Text className="text-sm text-foreground-muted" numberOfLines={2}>
-                  {task.blockedByPolicy}
-                </Text>
-              ) : null}
-              {task.lastRunError ? (
-                <Text className="text-sm text-danger-foreground" numberOfLines={2}>
-                  <T>
-                    Last run failed: <Var>{task.lastRunError}</Var>
-                  </T>
-                </Text>
-              ) : null}
-            </Pressable>
-            <Menu
-              actions={[
-                { id: "edit", title: gt`Edit` },
-                ...(task.threadId !== null && scheduledTaskThreadMode(task) !== "new_thread"
-                  ? [{ id: "thread", title: gt`Open thread` }]
-                  : []),
-                {
-                  id: "toggle",
-                  title: task.enabled ? gt`Pause` : gt`Resume`,
-                  attributes: { disabled: !canOperate },
-                },
-                ...(task.schedule.type === "webhook"
-                  ? []
-                  : [{ id: "run", title: gt`Run now`, attributes: { disabled: !canOperate } }]),
-                {
-                  id: "delete",
-                  title: gt`Delete`,
-                  attributes: { destructive: true, disabled: !canOperate },
-                },
-              ]}
-              onPressAction={({ nativeEvent }) => {
-                const action = nativeEvent.event;
-                if (action === "edit") {
-                  onEdit(task);
-                } else if (action === "thread" && task.threadId !== null) {
-                  selectDetail({
-                    name: "Thread",
-                    params: {
-                      environmentId: String(environmentId),
-                      threadId: String(task.threadId),
-                    },
-                  });
-                } else if (action === "delete") {
-                  Dialog.alert(gt`Delete task?`, task.title, [
-                    { text: gt`Cancel`, style: "cancel" },
-                    {
-                      text: gt`Delete`,
-                      style: "destructive",
-                      onPress: () => void act(task, "delete"),
-                    },
-                  ]);
-                } else if (action === "toggle" || action === "run") {
-                  void act(task, action);
-                }
-              }}
+        visibleTasks?.map((task, index) => {
+          const gateLabel = formatScheduledTaskGateStatus(task, m);
+          return (
+            <View
+              key={task.id}
+              className={
+                index === 0
+                  ? "flex-row items-start gap-1 px-4 py-3"
+                  : "flex-row items-start gap-1 border-t border-border-subtle px-4 py-3"
+              }
             >
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel={gt`Actions for ${{ title: task.title }}`}
-                className="h-11 w-11 items-center justify-center"
+                accessibilityLabel={gt`Edit ${{ title: task.title }}`}
+                onPress={() => {
+                  onEdit(task);
+                }}
+                className="min-w-0 flex-1 gap-1 active:opacity-70"
               >
-                <SymbolView
-                  name="ellipsis"
-                  size={18}
-                  tintColorClassName="accent-icon"
-                  type="monochrome"
-                />
+                <Text textRole="body" className="text-foreground" numberOfLines={1}>
+                  {task.title}
+                </Text>
+                <Text className="text-sm text-foreground-muted" numberOfLines={2}>
+                  {!task.enabled
+                    ? gt`${{ schedule: describeSchedule(task, tasks.data?.timeZone, m, locale) }} · Paused`
+                    : task.nextRunAt
+                      ? gt`${{ schedule: describeSchedule(task, tasks.data?.timeZone, m, locale) }} · ${{ nextRun: formatNextScheduledTaskRun(task.nextRunAt, now, m) }}`
+                      : describeSchedule(task, tasks.data?.timeZone, m, locale)}
+                </Text>
+                {gateLabel ? (
+                  <View className="flex-row">
+                    <View
+                      className={
+                        task.lastGateOutcome === "failed"
+                          ? "rounded-full border border-danger-foreground/30 bg-danger-foreground/10 px-2 py-0.5"
+                          : "rounded-full border border-border-subtle bg-card px-2 py-0.5"
+                      }
+                    >
+                      <Text
+                        className={
+                          task.lastGateOutcome === "failed"
+                            ? "text-xs text-danger-foreground"
+                            : "text-xs text-foreground-muted"
+                        }
+                        numberOfLines={1}
+                      >
+                        {gateLabel}
+                      </Text>
+                    </View>
+                  </View>
+                ) : null}
+                {task.blockedByPolicy ? (
+                  <Text className="text-sm text-foreground-muted" numberOfLines={2}>
+                    {task.blockedByPolicy}
+                  </Text>
+                ) : null}
+                {task.lastRunError ? (
+                  <Text className="text-sm text-danger-foreground" numberOfLines={2}>
+                    <T>
+                      Last run failed: <Var>{task.lastRunError}</Var>
+                    </T>
+                  </Text>
+                ) : null}
               </Pressable>
-            </Menu>
-          </View>
-        ))
+              <Menu
+                actions={[
+                  { id: "edit", title: gt`Edit` },
+                  ...(task.threadId !== null && scheduledTaskThreadMode(task) !== "new_thread"
+                    ? [{ id: "thread", title: gt`Open thread` }]
+                    : []),
+                  {
+                    id: "toggle",
+                    title: task.enabled ? gt`Pause` : gt`Resume`,
+                    attributes: { disabled: !canOperate },
+                  },
+                  ...(task.schedule.type === "webhook"
+                    ? []
+                    : [{ id: "run", title: gt`Run now`, attributes: { disabled: !canOperate } }]),
+                  {
+                    id: "delete",
+                    title: gt`Delete`,
+                    attributes: { destructive: true, disabled: !canOperate },
+                  },
+                ]}
+                onPressAction={({ nativeEvent }) => {
+                  const action = nativeEvent.event;
+                  if (action === "edit") {
+                    onEdit(task);
+                  } else if (action === "thread" && task.threadId !== null) {
+                    selectDetail({
+                      name: "Thread",
+                      params: {
+                        environmentId: String(environmentId),
+                        threadId: String(task.threadId),
+                      },
+                    });
+                  } else if (action === "delete") {
+                    Dialog.alert(gt`Delete task?`, task.title, [
+                      { text: gt`Cancel`, style: "cancel" },
+                      {
+                        text: gt`Delete`,
+                        style: "destructive",
+                        onPress: () => void act(task, "delete"),
+                      },
+                    ]);
+                  } else if (action === "toggle" || action === "run") {
+                    void act(task, action);
+                  }
+                }}
+              >
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={gt`Actions for ${{ title: task.title }}`}
+                  className="h-11 w-11 items-center justify-center"
+                >
+                  <SymbolView
+                    name="ellipsis"
+                    size={18}
+                    tintColorClassName="accent-icon"
+                    type="monochrome"
+                  />
+                </Pressable>
+              </Menu>
+            </View>
+          );
+        })
       )}
     </SettingsSection>
   );

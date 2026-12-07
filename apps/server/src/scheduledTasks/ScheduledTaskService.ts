@@ -39,9 +39,12 @@ import { splitsSurrogatePair } from "@t3tools/shared/assistantCitations";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Exit from "effect/Exit";
 import * as Duration from "effect/Duration";
+import * as FileSystem from "effect/FileSystem";
 import * as Metric from "effect/Metric";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as PubSub from "effect/PubSub";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
@@ -51,6 +54,7 @@ import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
+import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as Metrics from "../observability/Metrics.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
@@ -68,6 +72,7 @@ import {
   isSameSchedule,
   nextScheduledRunAt,
 } from "./Schedule.ts";
+import { formatPromptWithGateOutput, runGateScript } from "./gateScript.ts";
 import {
   redactHeaders,
   redactQuery,
@@ -255,6 +260,12 @@ interface ScheduledTaskRow {
   readonly last_run_status: string;
   readonly last_run_error: string | null;
   readonly run_count: number;
+  readonly gate_script: string | null;
+  readonly gate_timeout_seconds: number | null;
+  readonly gate_state_json: string | null;
+  readonly last_gate_outcome: string | null;
+  readonly last_gate_output_preview: string | null;
+  readonly gate_skipped_count: number;
   readonly webhook_token: string | null;
   readonly webhook_secret: string | null;
 }
@@ -454,6 +465,11 @@ const decodeRow = Effect.fnUntraced(
       lastRunStatus: row.last_run_status,
       lastRunError: row.last_run_error,
       runCount: row.run_count,
+      gateScript: row.gate_script,
+      gateTimeoutSeconds: row.gate_timeout_seconds,
+      lastGateOutcome: row.last_gate_outcome,
+      lastGateOutputPreview: row.last_gate_output_preview,
+      gateSkippedCount: row.gate_skipped_count,
       ...(webhook === undefined ? {} : { webhook }),
     });
   },
@@ -517,6 +533,10 @@ export const layer = Layer.effect(
     const scheduler = yield* Scheduler.Scheduler;
     const readWebhookOrigin = yield* ScheduledTaskWebhookOrigin;
     const managedPolicy = yield* ManagedPolicy.ManagedPolicy;
+    const spawner = yield* Effect.serviceOption(ChildProcessSpawner.ChildProcessSpawner);
+    const fileSystem = yield* Effect.serviceOption(FileSystem.FileSystem);
+    const pathService = yield* Effect.serviceOption(Path.Path);
+    const projectStore = yield* Effect.serviceOption(ProjectStore.ProjectStoreV2);
     // A folder that is not a Git repository, Scratch included, cannot hold a worktree.
     // Checked at fire time too: rows saved before this fallback, or whose folder has
     // since stopped being a repository, still carry a worktree strategy. Selected tracked
@@ -592,6 +612,12 @@ export const layer = Layer.effect(
         last_run_status,
         last_run_error,
         run_count,
+        gate_script,
+        gate_timeout_seconds,
+        gate_state_json,
+        last_gate_outcome,
+        last_gate_output_preview,
+        gate_skipped_count,
         webhook_token,
         webhook_secret
       FROM scheduled_tasks
@@ -634,6 +660,12 @@ export const layer = Layer.effect(
         last_run_status,
         last_run_error,
         run_count,
+        gate_script,
+        gate_timeout_seconds,
+        gate_state_json,
+        last_gate_outcome,
+        last_gate_output_preview,
+        gate_skipped_count,
         webhook_token,
         webhook_secret
       FROM scheduled_tasks
@@ -714,6 +746,11 @@ export const layer = Layer.effect(
           last_run_status,
           last_run_error,
           run_count,
+          gate_script,
+          gate_timeout_seconds,
+          last_gate_outcome,
+          last_gate_output_preview,
+          gate_skipped_count,
           webhook_token,
           webhook_secret
         )
@@ -739,6 +776,11 @@ export const layer = Layer.effect(
           ${task.lastRunStatus},
           ${task.lastRunError},
           ${task.runCount},
+          ${task.gateScript ?? null},
+          ${task.gateTimeoutSeconds ?? null},
+          ${task.lastGateOutcome ?? null},
+          ${task.lastGateOutputPreview ?? null},
+          ${task.gateSkippedCount ?? 0},
           ${webhook.token},
           ${webhook.secret}
         WHERE ${requireExisting ? 0 : 1} = 1
@@ -762,6 +804,12 @@ export const layer = Layer.effect(
           model_selection_json = excluded.model_selection_json,
           runtime_mode = excluded.runtime_mode,
           interaction_mode = excluded.interaction_mode,
+          gate_script = excluded.gate_script,
+          gate_timeout_seconds = excluded.gate_timeout_seconds,
+          gate_state_json = CASE
+            WHEN excluded.gate_script IS NULL THEN NULL
+            ELSE scheduled_tasks.gate_state_json
+          END,
           updated_at = excluded.updated_at,
           -- Keep a next_run_at that a finishing run moved during this save, unless
           -- another edit changed the schedule or enabled state meanwhile.
@@ -1170,6 +1218,139 @@ export const layer = Layer.effect(
           if (reason !== null) return yield* new WebhookDeliverySkipped({ reason });
         }
 
+        const basePrompt = webhook?.prompt ?? active.prompt;
+        let prompt = basePrompt;
+        const gateScript = active.gateScript ?? null;
+        if (
+          gateScript !== null &&
+          Option.isSome(spawner) &&
+          Option.isSome(fileSystem) &&
+          Option.isSome(pathService)
+        ) {
+          const [stateRow] = yield* sql<{ readonly gate_state_json: string | null }>`
+            SELECT gate_state_json FROM scheduled_tasks WHERE task_id = ${active.id}
+          `.pipe(
+            NodeSqliteClient.readOnly,
+            Effect.orElseSucceed(() => []),
+          );
+          let gateCwd: string | null = null;
+          if (active.threadId !== null) {
+            const shell = yield* threadManagement
+              .getThreadShell(ThreadId.make(active.threadId))
+              .pipe(Effect.orElseSucceed(() => null));
+            gateCwd = shell?.worktreePath ?? null;
+          }
+          if (gateCwd === null && active.workspaceStrategy.type === "existing_worktree") {
+            gateCwd = active.workspaceStrategy.worktreePath;
+          }
+          if (gateCwd === null && Option.isSome(projectStore)) {
+            const project = yield* projectStore.value
+              .get(active.projectId)
+              .pipe(Effect.orElseSucceed(() => Option.none()));
+            if (Option.isSome(project)) gateCwd = project.value.workspaceRoot;
+          }
+          if (gateCwd === null) {
+            const [projectRow] = yield* sql<{ readonly workspace_root: string }>`
+              SELECT workspace_root FROM orchestration_v2_projection_projects
+              WHERE project_id = ${active.projectId} AND deleted_at IS NULL
+            `.pipe(
+              NodeSqliteClient.readOnly,
+              Effect.orElseSucceed(() => []),
+            );
+            gateCwd = projectRow?.workspace_root ?? process.cwd();
+          }
+
+          const gateResult = yield* runGateScript({
+            taskId: active.id,
+            script: gateScript,
+            cwd: gateCwd,
+            timeoutSeconds: active.gateTimeoutSeconds,
+            previousStateJson: stateRow?.gate_state_json ?? null,
+          }).pipe(
+            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner.value),
+            Effect.provideService(FileSystem.FileSystem, fileSystem.value),
+            Effect.provideService(Path.Path, pathService.value),
+          );
+
+          if (gateResult.outcome === "skipped") {
+            const skippedAt = yield* localNow;
+            const origin = yield* readWebhookOrigin;
+            const skipRecord = Effect.gen(function* () {
+              const [row] = yield* getRows(active.id);
+              const current = row === undefined ? null : yield* decodeRow(row, origin);
+              const scheduleSource = current ?? active;
+              const nextRunAtIso = nextRunAfterRun(
+                { ...scheduleSource, lastRunAt: startedAtIso },
+                skippedAt,
+              );
+              const skippedTask: ScheduledTask = {
+                ...scheduleSource,
+                updatedAt: iso(skippedAt),
+                lastRunAt: startedAtIso,
+                nextRunAt: nextRunAtIso,
+                lastGateOutcome: "skipped",
+                lastGateOutputPreview: null,
+                gateSkippedCount: (scheduleSource.gateSkippedCount ?? 0) + 1,
+              };
+              if (current === null) return { recorded: skippedTask, written: false };
+              const updated = yield* sql<{ task_id: string }>`
+                UPDATE scheduled_tasks
+                SET updated_at = ${skippedTask.updatedAt},
+                    last_run_at = ${startedAtIso},
+                    next_run_at = ${nextRunAtIso},
+                    last_gate_outcome = 'skipped',
+                    last_gate_output_preview = NULL,
+                    gate_skipped_count = gate_skipped_count + 1
+                    ${
+                      gateResult.stateUpdated
+                        ? sql`, gate_state_json = ${gateResult.nextStateJson}`
+                        : sql``
+                    }
+                WHERE task_id = ${active.id} AND created_at = ${active.createdAt}
+                RETURNING task_id
+              `;
+              if (webhook !== undefined && updated.length > 0) {
+                yield* sql`
+                  UPDATE scheduled_task_webhook_pending SET state = 'completed'
+                  WHERE delivery_id = ${webhook.deliveryId} AND state NOT IN ('completed', 'failed')
+                `;
+              }
+              return {
+                recorded: updated.length > 0 ? skippedTask : current,
+                written: updated.length > 0,
+              };
+            });
+            const { recorded, written } = yield* sql
+              .withTransaction(skipRecord)
+              .pipe(
+                Effect.mapError((cause) =>
+                  isScheduledTaskError(cause)
+                    ? cause
+                    : taskError("Could not record gate skip.", { taskId: active.id, cause }),
+                ),
+              );
+            if (written) yield* notifyChanged;
+            return { task: recorded, threadId: null, dispatchFailed: false };
+          }
+
+          yield* sql`
+            UPDATE scheduled_tasks
+            SET last_gate_outcome = ${gateResult.outcome},
+                last_gate_output_preview = ${gateResult.outputPreview}
+                ${
+                  gateResult.stateUpdated
+                    ? sql`, gate_state_json = ${gateResult.nextStateJson}`
+                    : sql``
+                }
+            WHERE task_id = ${active.id} AND created_at = ${active.createdAt}
+          `.pipe(
+            Effect.mapError((cause) =>
+              taskError("Could not record gate outcome.", { taskId: active.id, cause }),
+            ),
+          );
+          prompt = formatPromptWithGateOutput(basePrompt, gateResult);
+        }
+
         if (webhook === undefined) yield* markRunning(active.id, startedAtIso);
         else
           yield* sql
@@ -1194,7 +1375,6 @@ export const layer = Layer.effect(
             : `${active.id}:webhook:${webhook.deliveryId}`;
         const commandId = CommandId.make(`scheduled-task:${fireKey}`);
         const messageId = MessageId.make(`scheduled-task-message:${fireKey}`);
-        const prompt = webhook?.prompt ?? active.prompt;
         const threadMode = scheduledTaskThreadMode(active);
 
         // A bound thread can move to another project (No project to a project) while
@@ -1799,6 +1979,15 @@ export const layer = Layer.effect(
         lastRunStatus: existingTask?.lastRunStatus ?? "never",
         lastRunError: existingTask?.lastRunError ?? null,
         runCount: existingTask?.runCount ?? 0,
+        gateScript:
+          input.gateScript === undefined ? (existingTask?.gateScript ?? null) : input.gateScript,
+        gateTimeoutSeconds:
+          input.gateTimeoutSeconds === undefined
+            ? (existingTask?.gateTimeoutSeconds ?? null)
+            : input.gateTimeoutSeconds,
+        lastGateOutcome: existingTask?.lastGateOutcome ?? null,
+        lastGateOutputPreview: existingTask?.lastGateOutputPreview ?? null,
+        gateSkippedCount: existingTask?.gateSkippedCount ?? 0,
       };
       yield* saveTask(
         task,

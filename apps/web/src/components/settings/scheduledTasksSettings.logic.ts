@@ -4,7 +4,9 @@ import { isWebhookDedupeTemplate } from "@t3tools/contracts";
 import { filterSearchableThreads } from "@t3tools/client-runtime/state/thread-search";
 import {
   EnvironmentId,
+  MAX_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS,
   MAX_WEBHOOK_DELIVERY_AGE_MINUTES,
+  MIN_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS,
   type ProjectId,
   ScheduledTaskId,
   type ScheduledTask,
@@ -154,6 +156,8 @@ export interface DraftState {
   readonly modelSelection: ModelSelection | null;
   readonly runtimeMode: RuntimeMode;
   readonly interactionMode: ProviderInteractionMode;
+  readonly gateScript: string;
+  readonly gateTimeoutSeconds: string;
   readonly signatureEnabled: boolean;
   readonly signatureHeader: string;
   readonly signatureEncoding: "hex" | "base64";
@@ -191,10 +195,25 @@ export function scheduleDraftErrors(draft: DraftState, resolve: MessageResolver 
     // A time skipped by a daylight saving change parses to a different clock time.
     if (toDateTimeLocalValue(runAt) !== draft.runAt)
       return invalidRunTime(resolve(msg("That time does not exist in your time zone.")));
-    return [];
   }
   if (draft.scheduleMode === "fixed" && !draft.timeOfDay)
     return invalidRunTime(resolve(msg("Pick a time.")));
+  const gateTimeout = draft.gateTimeoutSeconds.trim();
+  if (
+    gateTimeout &&
+    (!Number.isInteger(Number(gateTimeout)) ||
+      Number(gateTimeout) < MIN_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS ||
+      Number(gateTimeout) > MAX_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS)
+  ) {
+    return [
+      {
+        title: resolve(msg("Invalid gate timeout")),
+        description: resolve(
+          msg`Enter whole seconds from ${{ min: MIN_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS }} to ${{ max: MAX_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS }}, or leave it blank.`,
+        ),
+      },
+    ];
+  }
   if (draft.scheduleMode !== "webhook") return [];
   if (parseMaxDeliveryAge(draft.maxDeliveryAgeMinutes) === undefined)
     return [
@@ -358,6 +377,8 @@ export function taskToDraft(task: ScheduledTask): DraftState {
     modelSelection: task.modelSelection,
     runtimeMode: task.runtimeMode,
     interactionMode: task.interactionMode,
+    gateScript: task.gateScript ?? "",
+    gateTimeoutSeconds: task.gateTimeoutSeconds != null ? String(task.gateTimeoutSeconds) : "",
     ...(schedule.type === "webhook" && schedule.signature !== null
       ? {
           signatureEnabled: true,

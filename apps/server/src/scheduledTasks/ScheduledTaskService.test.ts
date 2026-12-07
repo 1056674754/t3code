@@ -2,6 +2,7 @@ import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as NodeUtil from "node:util";
 
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
   ProjectId,
@@ -1021,4 +1022,79 @@ it.effect("checks a task's destination thread only when the destination changes"
       assert.equal((yield* save(destination)).task.threadId, destination);
     }).pipe(Effect.provide(layer));
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect(
+  "gate script skips with zero tokens when exit 0 and empty output, persists T3_GATE_STATE_FILE, and triggers on output",
+  () =>
+    Effect.gen(function* () {
+      const launchedPrompts = yield* Ref.make<ReadonlyArray<string>>([]);
+      const projectId = ProjectId.make("project:gate");
+      const layer = ScheduledTaskService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            ManagedPolicy.layerTest(),
+            NodeServices.layer,
+            NodeCrypto.layer,
+            Scheduler.layer,
+            Layer.mock(ThreadLaunchService.ThreadLaunchService)({
+              launch: (input) =>
+                Ref.update(launchedPrompts, (prompts) => [
+                  ...prompts,
+                  input.initialMessage?.text ?? "",
+                ]).pipe(Effect.as({ threadId: ThreadId.make("thread:gated") } as never)),
+              isNonGitProject: () => Effect.succeed(false),
+            }),
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              getThreadShell: () => Effect.succeed(null),
+            }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+              namedProjectsRoot: "/projects",
+              isScratchProject: () => Effect.succeed(false),
+            }),
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        // First tick sees no state file, writes {"seen":1}, prints nothing -> skip (0 tokens).
+        // Second tick reads {"seen":1}, writes {"seen":2}, prints alert -> triggers agent with <gate_output>.
+        const script = `if [ ! -f "$T3_GATE_STATE_FILE" ]; then printf '{"seen":1}' > "$T3_GATE_STATE_FILE"; else printf '{"seen":2}' > "$T3_GATE_STATE_FILE"; echo "build failed on main"; fi`;
+        const { task: created } = yield* service.upsert({
+          id: ScheduledTaskId.make("task:gate"),
+          title: "CI watch",
+          prompt: "Investigate the failure.",
+          enabled: true,
+          schedule: { type: "interval", everyMs: 60_000 },
+          projectId,
+          workspaceStrategy: { type: "root" },
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          gateScript: script,
+          gateTimeoutSeconds: 15,
+        });
+        assert.equal(created.gateScript, script);
+        assert.equal(created.gateTimeoutSeconds, 15);
+        assert.equal(created.gateSkippedCount, 0);
+
+        const first = yield* service.runNow({ id: created.id });
+        assert.isNull(first.threadId);
+        assert.equal(first.task.lastGateOutcome, "skipped");
+        assert.equal(first.task.gateSkippedCount, 1);
+        assert.equal(first.task.runCount, 0);
+        assert.deepEqual(yield* Ref.get(launchedPrompts), []);
+
+        const second = yield* service.runNow({ id: created.id });
+        assert.equal(second.threadId, ThreadId.make("thread:gated"));
+        assert.equal(second.task.lastGateOutcome, "triggered");
+        assert.equal(second.task.lastGateOutputPreview, "build failed on main");
+        assert.equal(second.task.gateSkippedCount, 1);
+        assert.equal(second.task.runCount, 1);
+        assert.deepEqual(yield* Ref.get(launchedPrompts), [
+          '<gate_output exit_code="0">\nbuild failed on main\n</gate_output>\n\nInvestigate the failure.',
+        ]);
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );

@@ -38,8 +38,11 @@ import {
 import { scheduleTimeZoneLabel } from "@t3tools/client-runtime/scheduled-task-time-zone";
 import { scheduledTaskWorktreeBaseRef } from "@t3tools/client-runtime/scheduled-task-worktree";
 import {
+  DEFAULT_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS,
+  MAX_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS,
   MAX_WEBHOOK_DELIVERY_AGE_MINUTES,
   MAX_WEBHOOK_FILTERS,
+  MIN_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS,
   MIN_SCHEDULED_TASK_INTERVAL_MS,
   ProviderInstanceId,
   resolveEnvironmentMachineKind,
@@ -210,6 +213,8 @@ const EMPTY_DRAFT: DraftState = {
   modelSelection: null,
   runtimeMode: "full-access",
   interactionMode: "default",
+  gateScript: "",
+  gateTimeoutSeconds: "",
   signatureEnabled: false,
   ...WEBHOOK_SIGNATURE_DEFAULTS,
   signatureSecret: "",
@@ -866,6 +871,25 @@ function ScheduledTaskRow({
           {task.lastRunStatus !== "never" ? (
             <Badge variant={statusVariant(task.lastRunStatus)}>
               {messages(RUN_STATUS_LABELS[task.lastRunStatus])}
+            </Badge>
+          ) : null}
+          {task.gateScript ? (
+            <Badge
+              variant={
+                task.lastGateOutcome === "failed"
+                  ? "error"
+                  : task.lastGateOutcome === "triggered"
+                    ? "info"
+                    : "outline"
+              }
+            >
+              {task.lastGateOutcome === "failed"
+                ? gt`Gate failed`
+                : (task.gateSkippedCount ?? 0) > 0
+                  ? gt`Skipped ${{ count: task.gateSkippedCount ?? 0 }}× (0 tokens)`
+                  : task.lastGateOutcome === "triggered"
+                    ? gt`Gate triggered`
+                    : gt`Gate active`}
             </Badge>
           ) : null}
           {task.threadId !== null && scheduledTaskThreadMode(task) !== "new_thread" ? (
@@ -1683,6 +1707,10 @@ function ScheduledTaskEditorForm({
         clampManagedRuntimeMode(environment?.serverConfig?.managedPolicy, draft.runtimeMode) ??
         draft.runtimeMode,
       interactionMode: draft.interactionMode,
+      gateScript: draft.gateScript.trim() || null,
+      gateTimeoutSeconds: draft.gateTimeoutSeconds.trim()
+        ? Number(draft.gateTimeoutSeconds.trim())
+        : null,
       creationSource: "web",
     };
     // Lock before React renders, and keep successful creates locked until the form closes.
@@ -1931,6 +1959,50 @@ function ScheduledTaskEditorForm({
               }
             />
           </Field>
+
+          <Field
+            label={gt`Zero-token gate script`}
+            hint={gt`optional`}
+            htmlFor="scheduled-task-gate-script"
+          >
+            <Textarea
+              id="scheduled-task-gate-script"
+              className="max-h-36 overflow-y-auto"
+              // oxlint-disable-next-line t3code/no-untranslated-copy -- example shell command
+              placeholder={`gh run list --limit 1 --json conclusion -q '.[0].conclusion | select(. != "success")'`}
+              value={draft.gateScript}
+              onChange={(event) =>
+                setDraft((current) => ({ ...current, gateScript: event.target.value }))
+              }
+            />
+            <p className="text-xs text-muted-foreground">
+              <T>
+                Shell command run before waking the model. Exit 0 with empty output skips the run (0
+                tokens); JSON written to <code>T3_GATE_STATE_FILE</code> persists across ticks.
+              </T>
+            </p>
+          </Field>
+
+          {draft.gateScript.trim() ? (
+            <Field
+              label={gt`Gate timeout`}
+              hint={gt`seconds, ${{ min: MIN_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS }}–${{ max: MAX_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS }}`}
+              htmlFor="scheduled-task-gate-timeout"
+            >
+              <Input
+                id="scheduled-task-gate-timeout"
+                type="number"
+                nativeInput
+                min={MIN_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS}
+                max={MAX_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS}
+                placeholder={String(DEFAULT_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS)}
+                value={draft.gateTimeoutSeconds}
+                onChange={(event) =>
+                  setDraft((current) => ({ ...current, gateTimeoutSeconds: event.target.value }))
+                }
+              />
+            </Field>
+          ) : null}
 
           <Field label={gt`Model`}>
             <div className="flex flex-wrap items-center gap-1.5">
