@@ -41,7 +41,7 @@ export const make = Effect.fn("OpenCodeServerOwner.make")(function* (input: {
   readonly serverPassword?: string;
   readonly environment?: NodeJS.ProcessEnv;
   readonly verify?: (url: string) => Effect.Effect<string, OpenCodeRuntime.OpenCodeRuntimeError>;
-  readonly leaseBinary?: (binaryPath: string) => Effect.Effect<void, never, Scope.Scope>;
+  readonly leaseBinary?: (binaryPath: string) => Effect.Effect<boolean, never, Scope.Scope>;
 }) {
   const runtime = yield* OpenCodeRuntime.OpenCodeRuntime;
   const ownerScope = yield* Effect.acquireRelease(Scope.make(), (scope) =>
@@ -104,71 +104,90 @@ export const make = Effect.fn("OpenCodeServerOwner.make")(function* (input: {
 
   const acquireServer = mutex.withPermit(
     Effect.gen(function* () {
-      const desiredBinaryPath =
-        typeof input.binaryPath === "string" ? input.binaryPath : yield* input.binaryPath;
-      if (state.active !== null) {
-        const active = state.active;
-        if (
-          !active.retired &&
-          active.binaryPath === desiredBinaryPath &&
-          (yield* active.server.isRunning)
-        ) {
-          return yield* Effect.uninterruptible(
-            cancelIdleClose().pipe(
-              Effect.as(active),
-              Effect.tap(() =>
-                Effect.sync(() => {
-                  active.borrowers += 1;
-                }),
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const desiredBinaryPath =
+          typeof input.binaryPath === "string" ? input.binaryPath : yield* input.binaryPath;
+        if (state.active !== null) {
+          const active = state.active;
+          if (
+            !active.retired &&
+            active.binaryPath === desiredBinaryPath &&
+            (yield* active.server.isRunning)
+          ) {
+            return yield* Effect.uninterruptible(
+              cancelIdleClose().pipe(
+                Effect.as(active),
+                Effect.tap(() =>
+                  Effect.sync(() => {
+                    active.borrowers += 1;
+                  }),
+                ),
               ),
-            ),
-          );
+            );
+          }
+          yield* retireActive();
+        } else {
+          yield* cancelIdleClose();
         }
-        yield* retireActive();
-      } else {
-        yield* cancelIdleClose();
+
+        const acquired = yield* Effect.uninterruptibleMask((restore) =>
+          Effect.gen(function* () {
+            const serverScope = yield* Scope.make();
+            if (input.leaseBinary) {
+              const leased = yield* input
+                .leaseBinary(desiredBinaryPath)
+                .pipe(Effect.provideService(Scope.Scope, serverScope));
+              if (!leased) {
+                yield* Scope.close(serverScope, Exit.void).pipe(Effect.ignore);
+                return null;
+              }
+            }
+            const started = yield* Effect.exit(
+              restore(
+                runtime
+                  .startOpenCodeServerProcess({
+                    binaryPath: desiredBinaryPath,
+                    directory: input.directory,
+                    ...(input.serverPassword !== undefined
+                      ? { serverPassword: input.serverPassword }
+                      : {}),
+                    ...(input.environment ? { environment: input.environment } : {}),
+                    ...(input.verify ? { verify: input.verify } : {}),
+                  })
+                  .pipe(Effect.provideService(Scope.Scope, serverScope)),
+              ),
+            );
+            if (Exit.isFailure(started)) {
+              yield* Scope.close(serverScope, Exit.void).pipe(Effect.ignore);
+              return yield* Effect.failCause(started.cause);
+            }
+
+            const handle: OwnedServerHandle = {
+              server: started.value,
+              scope: serverScope,
+              binaryPath: desiredBinaryPath,
+              borrowers: 1,
+              retired: false,
+            };
+            state.active = handle;
+            yield* watchServerExit(handle).pipe(Effect.forkIn(ownerScope));
+            return handle;
+          }),
+        );
+        if (acquired !== null) {
+          return acquired;
+        }
+        if (typeof input.binaryPath === "string") {
+          return yield* new OpenCodeRuntime.OpenCodeRuntimeError({
+            operation: "startOpenCodeServerProcess",
+            detail: `Managed OpenCode binary is no longer available at ${desiredBinaryPath}.`,
+          });
+        }
       }
-
-      return yield* Effect.uninterruptibleMask((restore) =>
-        Effect.gen(function* () {
-          const serverScope = yield* Scope.make();
-          if (input.leaseBinary) {
-            yield* input
-              .leaseBinary(desiredBinaryPath)
-              .pipe(Effect.provideService(Scope.Scope, serverScope));
-          }
-          const started = yield* Effect.exit(
-            restore(
-              runtime
-                .startOpenCodeServerProcess({
-                  binaryPath: desiredBinaryPath,
-                  directory: input.directory,
-                  ...(input.serverPassword !== undefined
-                    ? { serverPassword: input.serverPassword }
-                    : {}),
-                  ...(input.environment ? { environment: input.environment } : {}),
-                  ...(input.verify ? { verify: input.verify } : {}),
-                })
-                .pipe(Effect.provideService(Scope.Scope, serverScope)),
-            ),
-          );
-          if (Exit.isFailure(started)) {
-            yield* Scope.close(serverScope, Exit.void).pipe(Effect.ignore);
-            return yield* Effect.failCause(started.cause);
-          }
-
-          const handle: OwnedServerHandle = {
-            server: started.value,
-            scope: serverScope,
-            binaryPath: desiredBinaryPath,
-            borrowers: 1,
-            retired: false,
-          };
-          state.active = handle;
-          yield* watchServerExit(handle).pipe(Effect.forkIn(ownerScope));
-          return handle;
-        }),
-      );
+      return yield* new OpenCodeRuntime.OpenCodeRuntimeError({
+        operation: "startOpenCodeServerProcess",
+        detail: "Managed OpenCode binary changed before the server could start. Try again.",
+      });
     }),
   );
 
@@ -245,5 +264,5 @@ export const layer = (input: {
   readonly serverPassword?: string;
   readonly environment?: NodeJS.ProcessEnv;
   readonly verify?: (url: string) => Effect.Effect<string, OpenCodeRuntime.OpenCodeRuntimeError>;
-  readonly leaseBinary?: (binaryPath: string) => Effect.Effect<void, never, Scope.Scope>;
+  readonly leaseBinary?: (binaryPath: string) => Effect.Effect<boolean, never, Scope.Scope>;
 }) => Layer.effect(OpenCodeServerOwner, make(input));

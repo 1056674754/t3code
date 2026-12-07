@@ -157,7 +157,7 @@ const makeHarness = Effect.fn("providerInstallation.test.makeHarness")(function*
       managedDirectory: "/unused-managed-opencode",
       canInstall: true,
       resolveBinaryPath: Effect.succeed(input.openCodeManagedBinary ?? null),
-      acquireLease: () => Effect.void,
+      acquireLease: () => Effect.succeed(true),
       probeLocalGeneration: (env, binaryPath) =>
         Effect.succeed(
           typeof input.openCodeLocalGeneration === "function"

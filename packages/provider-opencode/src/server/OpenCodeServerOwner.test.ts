@@ -230,6 +230,7 @@ it.effect("preserves idle TTL when interrupting binary path resolution", () =>
           .pipe(Effect.forkChild);
         yield* Deferred.await(resolvingSecond);
         yield* Fiber.interrupt(interruptedBorrower);
+        expect(yield* Ref.get(testRuntime.closes)).toBe(0);
 
         yield* TestClock.adjust(Duration.seconds(31));
         yield* Deferred.await(testRuntime.closed);
@@ -237,4 +238,48 @@ it.effect("preserves idle TTL when interrupting binary path resolution", () =>
       }),
     ).pipe(Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, testRuntime.runtime));
   }).pipe(Effect.provide(TestClock.layer())),
+);
+
+it.effect("re-resolves binaryPath when leasing a pruned managed binary returns false", () =>
+  Effect.gen(function* () {
+    const spawned: Array<string> = [];
+    let resolveCount = 0;
+    const runtime: OpenCodeRuntime.OpenCodeRuntime["Service"] = {
+      startOpenCodeServerProcess: ({ binaryPath }) =>
+        Effect.sync(() => {
+          spawned.push(binaryPath);
+          return {
+            url: "http://127.0.0.1:1",
+            version: "2.4.6",
+            isRunning: Effect.succeed(true),
+            exitCode: Effect.never,
+          };
+        }),
+      connectToOpenCodeServer: unusedRuntimeMethod,
+      runOpenCodeCommand: unusedRuntimeMethod,
+      createOpenCodeSdkClient: () => ({}) as never,
+      loadOpenCodeInventory: unusedRuntimeMethod,
+      loadOpenCodeSkills: unusedRuntimeMethod,
+    };
+
+    yield* Effect.scoped(
+      Effect.gen(function* () {
+        const owner = yield* OpenCodeServerOwner.make({
+          binaryPath: Effect.sync(() => {
+            resolveCount += 1;
+            return resolveCount === 1
+              ? "/managed/2.4.5/bin/opencode"
+              : "/managed/2.4.6/bin/opencode";
+          }),
+          directory: "/project",
+          leaseBinary: (binaryPath) => Effect.succeed(binaryPath === "/managed/2.4.6/bin/opencode"),
+        });
+        expect(yield* owner.withServer((server) => Effect.succeed(server.url))).toBe(
+          "http://127.0.0.1:1",
+        );
+        expect(spawned).toEqual(["/managed/2.4.6/bin/opencode"]);
+        expect(resolveCount).toBe(2);
+      }),
+    ).pipe(Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, runtime));
+  }),
 );

@@ -294,7 +294,38 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
               }),
           ),
         );
-        const targetDbPath = yield* resolveOpenCodeDatabasePath(instanceEnv, homeDirectory).pipe(
+        const freshTargetEntry = freshEntries[instanceId];
+        const freshTargetConfig = yield* decodeOpenCodeSettings(
+          freshTargetEntry?.config ?? {},
+        ).pipe(
+          Effect.mapError(
+            (cause) =>
+              new OpenCodeInstallation.OpenCodeInstallationError({
+                operation: "install",
+                detail: "The provider instance configuration is invalid.",
+                cause,
+              }),
+          ),
+        );
+        if (freshTargetConfig.serverUrl.trim().length > 0) {
+          return yield* new OpenCodeInstallation.OpenCodeInstallationError({
+            operation: "install",
+            detail:
+              "This instance connects to an external OpenCode server. Clear its server URL to manage installation in T3 Code.",
+          });
+        }
+        const freshTargetBinary = freshTargetConfig.binaryPath.trim();
+        if (freshTargetBinary && freshTargetBinary !== "opencode") {
+          return yield* new OpenCodeInstallation.OpenCodeInstallationError({
+            operation: "install",
+            detail:
+              "This instance uses a custom executable. Clear its binary path to manage installation in T3 Code.",
+          });
+        }
+        const freshTargetEnv = yield* mergeProviderInstanceEnvironment(
+          freshTargetEntry?.environment,
+        );
+        const targetDbPath = yield* resolveOpenCodeDatabasePath(freshTargetEnv, homeDirectory).pipe(
           Effect.provideService(FileSystem.FileSystem, fileSystem),
           Effect.provideService(Path.Path, path),
         );
@@ -363,7 +394,7 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
         const executablesToCheck: Array<{
           readonly env: NodeJS.ProcessEnv;
           readonly binaryPath: string;
-        }> = [{ env: instanceEnv, binaryPath: "opencode" }];
+        }> = [{ env: freshTargetEnv, binaryPath: "opencode" }];
 
         for (const peer of localPeers) {
           const sharesManagedDb = peer.dbPath !== null && managedDbPaths.has(peer.dbPath);

@@ -316,8 +316,7 @@ function ProviderAccount(props: {
   const methods = state?.methods ?? [];
   const primaryMethod = methods[0] ?? null;
   const otherMethods = methods.slice(1);
-  const showOtherMethods =
-    canSignIn && (!signedIn || provider.driver === "opencode") && otherMethods.length > 0;
+  const showOtherMethods = canSignIn && otherMethods.length > 0;
   const visibleOtherMethods = showAllMethods
     ? otherMethods
     : otherMethods.slice(0, INITIAL_OTHER_METHODS_VISIBLE);

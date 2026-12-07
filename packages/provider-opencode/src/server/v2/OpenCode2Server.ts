@@ -125,7 +125,7 @@ export const make = Effect.fn("OpenCode2Server.make")(function* (input: {
   readonly serverPassword: string;
   readonly directory: string;
   readonly environment: NodeJS.ProcessEnv;
-  readonly leaseBinary?: (binaryPath: string) => Effect.Effect<void, never, Scope.Scope>;
+  readonly leaseBinary?: (binaryPath: string) => Effect.Effect<boolean, never, Scope.Scope>;
 }) {
   const opencode = yield* OpenCode2Client.OpenCode2Client;
   const connectTo = Effect.fn("OpenCode2Server.connectTo")(function* (

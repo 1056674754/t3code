@@ -8,8 +8,8 @@ export class OpenCodeManagedBinary extends Context.Service<
   {
     readonly canInstall: boolean;
     readonly resolveBinaryPath: Effect.Effect<string | null>;
-    /** Hold a lease on a managed release directory until the spawned server exits. */
-    readonly acquireLease?: (binaryPath: string) => Effect.Effect<void, never, Scope.Scope>;
+    /** Hold a lease on a managed release directory until the spawned server exits; false if pruned/missing. */
+    readonly acquireLease?: (binaryPath: string) => Effect.Effect<boolean, never, Scope.Scope>;
     readonly runManagedUpdate?: ProviderMaintenanceManagedAction["run"];
   }
 >()("@t3tools/provider-opencode/server/OpenCodeManagedBinary") {}

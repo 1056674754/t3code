@@ -988,23 +988,27 @@ export const makeOpenCode2Auth = Effect.fn("makeOpenCode2Auth")(function* (optio
         }
 
         // Auto / device code polling flow.
+        if (authUrl === null) {
+          yield* cancelRemoteAttempt(flow);
+          return yield* setupError(
+            "start",
+            `${integrationName} did not return a valid sign-in URL. Try again.`,
+          );
+        }
         const userCode = extractDeviceUserCode(authUrl, instructions);
-        const interaction: ProviderAuthInteraction | null =
-          authUrl && userCode
-            ? {
-                type: "deviceCode",
-                id: interactionId,
-                url: authUrl,
-                userCode,
-              }
-            : authUrl
-              ? {
-                  type: "browser",
-                  id: interactionId,
-                  url: authUrl,
-                  requiresConsent: false,
-                }
-              : null;
+        const interaction: ProviderAuthInteraction = userCode
+          ? {
+              type: "deviceCode",
+              id: interactionId,
+              url: authUrl,
+              userCode,
+            }
+          : {
+              type: "browser",
+              id: interactionId,
+              url: authUrl,
+              requiresConsent: false,
+            };
         yield* publishActiveOrCancel(flow, {
           phase: "waiting",
           flowId: flow.id,

@@ -3,6 +3,7 @@ import * as NodeSqlite from "node:sqlite";
 
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 
 export type OpenCodeDatabaseGeneration = "v1" | "v2" | "absent" | "unknown";
@@ -23,14 +24,22 @@ export const resolveOpenCodeDatabasePath = Effect.fn("resolveOpenCodeDatabasePat
       "share",
     );
   const resolvedDb = pathService.resolve(dataHome, "opencode", databaseFile);
-  return yield* fileSystem.realPath(resolvedDb).pipe(
-    Effect.catch(() =>
-      fileSystem.realPath(pathService.dirname(resolvedDb)).pipe(
-        Effect.map((dir) => pathService.join(dir, pathService.basename(resolvedDb))),
-        Effect.orElseSucceed(() => resolvedDb),
-      ),
-    ),
-  );
+  let current = resolvedDb;
+  const pendingSegments: Array<string> = [];
+  while (true) {
+    const canonical = yield* fileSystem.realPath(current).pipe(Effect.option);
+    if (Option.isSome(canonical)) {
+      return pendingSegments.length === 0
+        ? canonical.value
+        : pathService.join(canonical.value, ...pendingSegments.toReversed());
+    }
+    const parent = pathService.dirname(current);
+    if (parent === current) {
+      return resolvedDb;
+    }
+    pendingSegments.push(pathService.basename(current));
+    current = parent;
+  }
 });
 
 export const detectOpenCodeDatabaseGeneration = Effect.fn("detectOpenCodeDatabaseGeneration")(

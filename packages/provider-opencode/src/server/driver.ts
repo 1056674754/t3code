@@ -334,13 +334,14 @@ export const OpenCodeDriver: ProviderDriver<
     const localDatabasePath = usesLocalServer
       ? yield* resolveOpenCodeDatabasePath(processEnv, homeDirectory)
       : null;
-    const isUnmigratedV1Database =
-      localDatabasePath === null
-        ? Effect.succeed(false)
-        : detectOpenCodeDatabaseGeneration(localDatabasePath).pipe(
-            Effect.map((generation) => generation === "v1"),
-            Effect.provideService(FileSystem.FileSystem, fileSystem),
-          );
+    const isUnmigratedV1Database = !usesLocalServer
+      ? Effect.succeed(false)
+      : resolveOpenCodeDatabasePath(processEnv, homeDirectory).pipe(
+          Effect.flatMap(detectOpenCodeDatabaseGeneration),
+          Effect.map((generation) => generation !== "v2" && generation !== "absent"),
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
+          Effect.provideService(Path.Path, pathService),
+        );
     const resolveManagedBinaryPath: Effect.Effect<string | null> =
       usesDefaultBinary && usesLocalServer && Option.isSome(managedBinary)
         ? Effect.gen(function* () {
@@ -355,75 +356,78 @@ export const OpenCodeDriver: ProviderDriver<
       Option.isSome(managedBinary) && managedBinary.value.acquireLease
         ? managedBinary.value.acquireLease
         : undefined;
-    const probeRuntime = (probeEnv: NodeJS.ProcessEnv) =>
-      resolveBinaryPath.pipe(
-        Effect.flatMap((binaryPath) =>
-          probeOpenCodeRuntime({ ...effectiveConfig, binaryPath }, probeEnv),
-        ),
+    const probeRuntimeFor = (binaryPath: string, probeEnv: NodeJS.ProcessEnv) =>
+      probeOpenCodeRuntime({ ...effectiveConfig, binaryPath }, probeEnv).pipe(
         Effect.provideService(HttpClient.HttpClient, httpClient),
         Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, openCodeRuntime),
       );
     const runtimeProbe = yield* makeOpenCodeRuntimeProbe(
-      probeRuntime(providerProbeEnvironment(processEnv)),
+      (binaryPath) => probeRuntimeFor(binaryPath, providerProbeEnvironment(processEnv)),
+      resolveBinaryPath,
     );
     // A mise shim cannot install OpenCode offline; a session or text generation the user started
     // may, so without a cached result it probes once online and caches what mise installed.
     const resolveRuntime =
       effectiveConfig.serverUrl.trim().length > 0
         ? runtimeProbe.get
-        : runtimeProbe.lastSuccess.pipe(
-            Effect.flatMap(
-              Option.match({
-                onSome: Effect.succeed,
-                onNone: () => probeRuntime(processEnv).pipe(Effect.tap(runtimeProbe.record)),
-              }),
-            ),
-          );
+        : Effect.gen(function* () {
+            const cached = yield* runtimeProbe.lastSuccess;
+            if (Option.isSome(cached)) return cached.value;
+            const binaryPath = yield* resolveBinaryPath;
+            const probed = yield* probeRuntimeFor(binaryPath, processEnv);
+            yield* runtimeProbe.record(binaryPath, probed);
+            return probed;
+          });
     const noUpdate = makeManualOnlyProviderMaintenanceCapabilities({
       provider: DRIVER_KIND,
       packageName: null,
     });
-    const maintenanceFor = (probed: typeof runtimeProbe.get) =>
-      probed.pipe(
-        Effect.map((result) => result.generation),
-        Effect.option,
-        Effect.flatMap((generation) =>
-          Option.isNone(generation)
-            ? Effect.succeed(noUpdate)
-            : resolveManagedBinaryPath.pipe(
-                Effect.flatMap((managedPath) => {
-                  if (managedPath !== null && Option.isSome(managedBinary)) {
-                    return Effect.succeed({
-                      ...makeManualOnlyProviderMaintenanceCapabilities({
-                        provider: DRIVER_KIND,
-                        packageName: "@opencode/cli",
-                        installPath: managedPath,
-                      }),
-                      ...(managedBinary.value.runManagedUpdate
-                        ? {
-                            managedUpdate: {
-                              lockKey: `${DRIVER_KIND}-managed`,
-                              run: managedBinary.value.runManagedUpdate,
-                            },
-                          }
-                        : {}),
-                    });
-                  }
-                  return resolveProviderMaintenanceCapabilitiesEffect(
-                    openCodeUpdateFor(generation.value),
-                    {
-                      binaryPath: effectiveConfig.binaryPath,
-                      env: processEnv,
-                      npmCacheDir: pathService.join(host.paths.providerStatusCacheDir, "npm"),
-                    },
-                  );
-                }),
-              ),
-        ),
-        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-        Effect.provideService(FileSystem.FileSystem, fileSystem),
-        Effect.provideService(Path.Path, pathService),
-      );
+    let cachedMaintenanceBinaryPath: string | undefined;
+    const maintenanceFor = Effect.fn("OpenCodeDriver.maintenanceFor")(
+      function* (probed: typeof runtimeProbe.get) {
+        const managedPath = yield* resolveManagedBinaryPath;
+        const resolvedPath = managedPath ?? effectiveConfig.binaryPath;
+        const generation = yield* probed.pipe(
+          Effect.map((result) => result.generation),
+          Effect.option,
+        );
+        if (Option.isNone(generation)) {
+          cachedMaintenanceBinaryPath = resolvedPath;
+          return noUpdate;
+        }
+        if (managedPath !== null && Option.isSome(managedBinary)) {
+          cachedMaintenanceBinaryPath = resolvedPath;
+          return {
+            ...makeManualOnlyProviderMaintenanceCapabilities({
+              provider: DRIVER_KIND,
+              packageName: "@opencode/cli",
+              installPath: managedPath,
+            }),
+            ...(managedBinary.value.runManagedUpdate
+              ? {
+                  managedUpdate: {
+                    lockKey: `${DRIVER_KIND}-managed`,
+                    run: managedBinary.value.runManagedUpdate,
+                  },
+                }
+              : {}),
+          };
+        }
+        const capabilities = yield* resolveProviderMaintenanceCapabilitiesEffect(
+          openCodeUpdateFor(generation.value),
+          {
+            binaryPath: effectiveConfig.binaryPath,
+            env: processEnv,
+            npmCacheDir: pathService.join(host.paths.providerStatusCacheDir, "npm"),
+          },
+        );
+        cachedMaintenanceBinaryPath = resolvedPath;
+        return capabilities;
+      },
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.provideService(Path.Path, pathService),
+    );
     const cachedMaintenance = yield* makeCachedProviderMaintenanceResolution(
       maintenanceFor(
         isLocalOpenCodeServerUrl(effectiveConfig.serverUrl)
@@ -437,7 +441,6 @@ export const OpenCodeDriver: ProviderDriver<
           : runtimeProbe.get,
       ),
     );
-    let cachedMaintenanceBinaryPath: string | undefined;
     const resolveMaintenance = (options?: { readonly fresh?: boolean }) =>
       !effectiveConfig.enabled
         ? Effect.succeed(noUpdate)
@@ -450,9 +453,7 @@ export const OpenCodeDriver: ProviderDriver<
             if (fresh) {
               yield* runtimeProbe.refresh.pipe(Effect.ignore);
             }
-            const capabilities = yield* cachedMaintenance({ fresh });
-            cachedMaintenanceBinaryPath = currentBinaryPath;
-            return capabilities;
+            return yield* cachedMaintenance({ fresh });
           });
     const openCodeV1Adapter = yield* OpenCodeAdapterV2.OpenCodeAdapterV2Driver.create({
       instanceId,
@@ -860,6 +861,7 @@ export const OpenCodeDriver: ProviderDriver<
         })),
       ),
     );
+    let confirmedZeroAccounts = false;
     const checkProvider = Effect.gen(function* () {
       let latestProbed: ProbedOpenCode | undefined;
       const { provider, usageLimits, installedVersion } = yield* Effect.all(
@@ -906,27 +908,42 @@ export const OpenCodeDriver: ProviderDriver<
         isV2 && provider.enabled && provider.installed
           ? yield* openCode2Auth.readAuthSummary
           : null;
+      if (provider.status !== "error") {
+        confirmedZeroAccounts =
+          isV2 &&
+          provider.enabled &&
+          provider.installed &&
+          authSummary !== null &&
+          authSummary.connectedCount === 0;
+      }
       const auth =
-        authSummary !== null
-          ? authSummary.connectedCount > 0
-            ? {
-                ...provider.auth,
-                status: "authenticated" as const,
-                type: "opencode",
-                label: authSummary.labels.join(", "),
-                canLogout: authSummary.canLogout,
-              }
-            : provider.status === "ready"
+        isV2 && provider.enabled && provider.installed
+          ? authSummary !== null
+            ? authSummary.connectedCount > 0
               ? {
                   ...provider.auth,
-                  type: "opencode-free",
-                  label: "Free models",
-                  canLogout: false,
+                  status: "authenticated" as const,
+                  type: "opencode",
+                  label: authSummary.labels.join(", "),
+                  canLogout: authSummary.canLogout,
                 }
-              : {
-                  ...provider.auth,
-                  canLogout: false,
-                }
+              : provider.status === "ready"
+                ? {
+                    ...provider.auth,
+                    status: "authenticated" as const,
+                    type: "opencode-free",
+                    label: "Free models",
+                    canLogout: false,
+                  }
+                : {
+                    ...provider.auth,
+                    canLogout: false,
+                  }
+            : {
+                ...provider.auth,
+                status: "unknown" as const,
+                canLogout: false,
+              }
           : provider.auth;
       return {
         ...provider,
@@ -1052,13 +1069,10 @@ export const OpenCodeDriver: ProviderDriver<
       streamSettings: snapshotSettings.streamSettings,
       haveSettingsChanged: haveProviderSnapshotSettingsChanged,
       checkProviderOnSettingsChange: () => false,
-      // A failed or still-loading catalog must recover without a manual
-      // refresh. Healthy instances need no recurring server starts.
+      // A failed or still-loading catalog or unreadable auth summary must recover
+      // without a manual refresh. Healthy instances need no recurring server starts.
       refreshOnInterval: (snapshot) =>
-        snapshot.enabled &&
-        snapshot.installed &&
-        snapshot.status !== "ready" &&
-        snapshot.auth.status === "unknown",
+        snapshot.enabled && snapshot.installed && snapshot.auth.status === "unknown",
       initialSnapshot: (settings) =>
         Effect.all([makePendingOpenCodeProvider(settings.provider), isUnmigratedV1Database]).pipe(
           Effect.map(([draft, hasV1Database]) => ({
@@ -1080,6 +1094,7 @@ export const OpenCodeDriver: ProviderDriver<
         publishSnapshot,
         signalEnriched,
       }) {
+        const freeOnly = confirmedZeroAccounts;
         let enriched = snapshot;
         let catalog: ReadonlyArray<OpenCode2Model> | undefined;
         let advisoryReady = false;
@@ -1090,7 +1105,7 @@ export const OpenCodeDriver: ProviderDriver<
             publishSnapshot(
               catalog === undefined
                 ? enriched
-                : withOpenCode2Catalog(enriched, effectiveConfig, catalog),
+                : withOpenCode2Catalog(enriched, effectiveConfig, catalog, { freeOnly }),
             ),
           ),
         );
@@ -1288,7 +1303,7 @@ export const OpenCodeDriver: ProviderDriver<
               ),
             ),
       workspaceRescans: Stream.merge(catalogWatch.rescans, Stream.fromQueue(skillRescans)),
-      invalidateCaches: retireOwnedServers,
+      invalidateCaches: retireOwnedServers.pipe(Effect.andThen(runtimeProbe.invalidate)),
       afterUpdate,
       orchestrationAdapter,
       textGeneration,

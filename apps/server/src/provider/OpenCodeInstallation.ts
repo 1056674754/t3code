@@ -5,7 +5,11 @@ import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import { cliArchiveTarCommand } from "@t3tools/shared/cliRelease";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { compareSemverVersions, parseSemver } from "@t3tools/shared/semver";
-import { resolveCommandPath, resolveSpawnCommand } from "@t3tools/shared/shell";
+import {
+  resolveCommandPath,
+  resolveCommandPaths,
+  resolveSpawnCommand,
+} from "@t3tools/shared/shell";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -118,7 +122,7 @@ interface OpenCodeInstallationService {
   readonly managedDirectory: string;
   readonly canInstall: boolean;
   readonly resolveBinaryPath: Effect.Effect<string | null>;
-  readonly acquireLease: (binaryPath: string) => Effect.Effect<void, never, Scope.Scope>;
+  readonly acquireLease: (binaryPath: string) => Effect.Effect<boolean, never, Scope.Scope>;
   readonly probeLocalGeneration: (
     env: NodeJS.ProcessEnv,
     binaryPath?: string,
@@ -501,12 +505,19 @@ const makeOpenCodeInstallation = Effect.fn("makeOpenCodeInstallation")(function*
   const releaseDirectoryForBinary = Effect.fn("OpenCodeInstallation.releaseDirectoryForBinary")(
     function* (binaryPath: string) {
       const trimmed = binaryPath.trim();
-      if (!trimmed) return null;
+      if (!trimmed) return { status: "external" as const };
       const expanded = expandHomePath(trimmed, homeDirectory);
       const realManaged = yield* fs.realPath(managedDirectory).pipe(Effect.option);
+      const realBase = Option.isSome(realManaged)
+        ? Option.none<string>()
+        : yield* fs.realPath(options.baseDir).pipe(Effect.option);
       const roots = [
         path.resolve(managedDirectory),
-        ...(Option.isSome(realManaged) ? [realManaged.value] : []),
+        ...(Option.isSome(realManaged)
+          ? [realManaged.value]
+          : Option.isSome(realBase)
+            ? [path.join(realBase.value, "tools", "opencode")]
+            : []),
       ];
       const candidates = [
         path.resolve(expanded),
@@ -530,10 +541,15 @@ const makeOpenCodeInstallation = Effect.fn("makeOpenCodeInstallation")(function*
             continue;
           }
           const dir = path.join(managedDirectory, releaseEntry);
-          return yield* fs.realPath(dir).pipe(Effect.orElseSucceed(() => path.resolve(dir)));
+          const realDir = yield* fs.realPath(dir).pipe(Effect.option);
+          const binaryExists = yield* fs.exists(expanded).pipe(Effect.orElseSucceed(() => false));
+          if (Option.isNone(realDir) || !binaryExists) {
+            return { status: "missing" as const };
+          }
+          return { status: "managed" as const, releaseDir: realDir.value };
         }
       }
-      return null;
+      return { status: "external" as const };
     },
   );
 
@@ -586,7 +602,15 @@ const makeOpenCodeInstallation = Effect.fn("makeOpenCodeInstallation")(function*
     binaryPath = "opencode",
   ) {
     const command = expandHomePath(binaryPath.trim() || "opencode", homeDirectory);
-    const resolved = yield* resolveCommandPath(command, { env }).pipe(
+    const isExplicitPath =
+      command.includes("/") || (platform === "win32" && command.includes("\\"));
+    const resolved = yield* (
+      isExplicitPath
+        ? resolveCommandPath(command, { env })
+        : resolveCommandPaths(command, { env, until: () => true }).pipe(
+            Effect.map((matches) => matches[0] ?? null),
+          )
+    ).pipe(
       Effect.provideService(HostProcess.Platform, platform),
       Effect.provideService(FileSystem.FileSystem, fs),
       Effect.provideService(Path.Path, path),
@@ -710,7 +734,7 @@ const makeOpenCodeInstallation = Effect.fn("makeOpenCodeInstallation")(function*
       Effect.mapError(wrapFailure("verify", "The downloaded OpenCode binary could not start.")),
     );
 
-  const pruneInactiveReleases = Effect.gen(function* () {
+  const pruneInactiveReleasesUnlocked = Effect.gen(function* () {
     const active = yield* readRecord(activePath, ActiveRelease);
     const activeDir = activeDirectoryName(active);
     const protectedBinaryPaths = options.protectedBinaryPaths
@@ -747,20 +771,29 @@ const makeOpenCodeInstallation = Effect.fn("makeOpenCodeInstallation")(function*
       }
       yield* fs.remove(entryDirectory, { recursive: true, force: true }).pipe(Effect.ignore);
     }
-  }).pipe(gate.withPermitsIfAvailable(1), Effect.ignore);
+  }).pipe(Effect.ignore);
 
-  const acquireLease = (binaryPath: string): Effect.Effect<void, never, Scope.Scope> =>
+  const pruneInactiveReleases = pruneInactiveReleasesUnlocked.pipe(
+    gate.withPermitsIfAvailable(1),
+    Effect.asVoid,
+  );
+
+  const acquireLease = (binaryPath: string): Effect.Effect<boolean, never, Scope.Scope> =>
     Effect.acquireRelease(
       gate.withPermit(
         Effect.gen(function* () {
-          const releaseDir = yield* releaseDirectoryForBinary(binaryPath);
-          if (releaseDir !== null) {
-            leases.set(releaseDir, (leases.get(releaseDir) ?? 0) + 1);
+          const target = yield* releaseDirectoryForBinary(binaryPath);
+          if (target.status === "missing") {
+            return { leased: false, releaseDir: null as string | null };
           }
-          return releaseDir;
+          if (target.status === "managed") {
+            leases.set(target.releaseDir, (leases.get(target.releaseDir) ?? 0) + 1);
+            return { leased: true, releaseDir: target.releaseDir };
+          }
+          return { leased: true, releaseDir: null as string | null };
         }),
       ),
-      (releaseDir) =>
+      ({ releaseDir }) =>
         releaseDir === null
           ? Effect.void
           : gate
@@ -782,7 +815,7 @@ const makeOpenCodeInstallation = Effect.fn("makeOpenCodeInstallation")(function*
                     : Effect.void,
                 ),
               ),
-    ).pipe(Effect.asVoid);
+    ).pipe(Effect.map(({ leased }) => leased));
 
   const checkForUpdate = updateCheckGate
     .withPermitsIfAvailable(1)(
@@ -830,45 +863,43 @@ const makeOpenCodeInstallation = Effect.fn("makeOpenCodeInstallation")(function*
 
       const expectedDigest = digestSpec.recordDigest;
 
-      const activate = Effect.fn("OpenCodeInstallation.activate")(
-        function* (directoryName: string) {
-          const completed = yield* completedRelease(release.version, directoryName);
-          const temporary = yield* fs.makeTempDirectoryScoped({
-            directory: managedDirectory,
-            prefix: ".active-",
-          });
-          const pointer = path.join(temporary, "active.json");
-          yield* fs.writeFileString(
-            pointer,
-            yield* encodeActive(
-              directoryName === release.version
-                ? { version: release.version }
-                : { version: release.version, directory: directoryName },
-            ),
-            {
-              mode: 0o600,
-              flag: "wx",
-            },
-          );
-          yield* fs.rename(pointer, activePath);
-          yield* pruneInactiveReleases;
-          yield* SubscriptionRef.update(
-            state,
-            (current) =>
-              ({
-                ...current,
-                phase: "succeeded",
-                source: "managed",
-                version: release.version,
-                installedVersion: release.version,
-                executablePath: completed.executablePath,
-                message: null,
-              }) satisfies ProviderInstallState,
-          );
-        },
-        Effect.scoped,
-        Effect.uninterruptible,
-      );
+      const activateUnlocked = Effect.fn("OpenCodeInstallation.activate")(function* (
+        directoryName: string,
+      ) {
+        const completed = yield* completedRelease(release.version, directoryName);
+        const temporary = yield* fs.makeTempDirectoryScoped({
+          directory: managedDirectory,
+          prefix: ".active-",
+        });
+        const pointer = path.join(temporary, "active.json");
+        yield* fs.writeFileString(
+          pointer,
+          yield* encodeActive(
+            directoryName === release.version
+              ? { version: release.version }
+              : { version: release.version, directory: directoryName },
+          ),
+          {
+            mode: 0o600,
+            flag: "wx",
+          },
+        );
+        yield* fs.rename(pointer, activePath);
+        yield* pruneInactiveReleasesUnlocked;
+        yield* SubscriptionRef.update(
+          state,
+          (current) =>
+            ({
+              ...current,
+              phase: "succeeded",
+              source: "managed",
+              version: release.version,
+              installedVersion: release.version,
+              executablePath: completed.executablePath,
+              message: null,
+            }) satisfies ProviderInstallState,
+        );
+      }, Effect.scoped);
 
       const currentActive = yield* readRecord(activePath, ActiveRelease).pipe(Effect.option);
       const reuseCandidates = new Set<string>([
@@ -890,8 +921,26 @@ const makeOpenCodeInstallation = Effect.fn("makeOpenCodeInstallation")(function*
             Effect.orElseSucceed(() => false),
           );
           if (valid) {
-            yield* activate(candidateDir);
-            return;
+            const activated = yield* gate.withPermit(
+              Effect.gen(function* () {
+                if (!(yield* fs.exists(path.join(managedDirectory, candidateDir)))) {
+                  return false;
+                }
+                const stillExisting = yield* completedRelease(release.version, candidateDir).pipe(
+                  Effect.option,
+                );
+                if (
+                  Option.isNone(stillExisting) ||
+                  stillExisting.value.record.target !== release.target ||
+                  stillExisting.value.record.digest !== expectedDigest
+                ) {
+                  return false;
+                }
+                yield* activateUnlocked(candidateDir);
+                return true;
+              }).pipe(Effect.uninterruptible),
+            );
+            if (activated) return;
           }
         }
       }
@@ -1040,17 +1089,23 @@ const makeOpenCodeInstallation = Effect.fn("makeOpenCodeInstallation")(function*
       );
 
       // Stage replacements into a fresh directory so an existing active release stays usable until activation.
-      const defaultDestination = path.join(managedDirectory, release.version);
-      const destinationName = (yield* fs.exists(defaultDestination))
-        ? `${release.version}-${Hex.encode(yield* random.randomBytes(8))}`
-        : release.version;
-      const destination = path.join(managedDirectory, destinationName);
+      yield* gate.withPermit(
+        Effect.gen(function* () {
+          const defaultDestination = path.join(managedDirectory, release.version);
+          const destinationName = (yield* fs.exists(defaultDestination))
+            ? `${release.version}-${Hex.encode(yield* random.randomBytes(8))}`
+            : release.version;
+          const destination = path.join(managedDirectory, destinationName);
 
-      const renameRuntime = fs.rename(runtime, destination);
-      yield* platform === "win32"
-        ? renameRuntime.pipe(Effect.retry({ times: 10, schedule: Schedule.spaced("100 millis") }))
-        : renameRuntime;
-      yield* activate(destinationName);
+          const renameRuntime = fs.rename(runtime, destination);
+          yield* platform === "win32"
+            ? renameRuntime.pipe(
+                Effect.retry({ times: 10, schedule: Schedule.spaced("100 millis") }),
+              )
+            : renameRuntime;
+          yield* activateUnlocked(destinationName);
+        }).pipe(Effect.uninterruptible),
+      );
     },
     Effect.scoped,
     Effect.catchTags({

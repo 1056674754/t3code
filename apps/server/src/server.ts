@@ -867,7 +867,17 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
             acquireLease: installation.acquireLease,
             runManagedUpdate: Effect.fn("OpenCodeInstallation.runManagedUpdate")(
               function* (onProgress) {
-                const started = yield* installation.start;
+                const started = yield* installation.startWithGuard((hasManagedBinary) =>
+                  hasManagedBinary
+                    ? Effect.void
+                    : Effect.fail(
+                        new OpenCodeInstallation.OpenCodeInstallationError({
+                          operation: "update",
+                          detail:
+                            "The managed OpenCode runtime is no longer installed. Install OpenCode again to manage updates.",
+                        }),
+                      ),
+                );
                 const finished = yield* installation.changes.pipe(
                   Stream.takeUntil(
                     (state) =>

@@ -306,6 +306,16 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
         let modelReads = 0;
         const replies = {
           ...OPENCODE_2_RESPONSES,
+          "/api/credential": {
+            status: 200,
+            contentType: "application/json",
+            body: '{"data":[]}',
+          },
+          "/api/integration": {
+            status: 200,
+            contentType: "application/json",
+            body: '{"location":{"directory":"/work"},"data":[]}',
+          },
           "/api/provider": {
             status: 200,
             contentType: "application/json",
@@ -892,6 +902,7 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
         const connectKeyStarted = yield* Deferred.make<void>();
         const oversizedCode = `${"ABCD-".repeat(60)}EFGH`;
         let oauthConnectCount = 0;
+        let badUrlCancelled = false;
         const http = HttpClient.make((request) => {
           const path = new URL(request.url).pathname;
           const json = (body: unknown) =>
@@ -965,6 +976,7 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
               path === "/api/integration/opencode/connect/oauth/con_badurl") &&
             request.method === "DELETE"
           ) {
+            if (path.endsWith("/con_badurl")) badUrlCancelled = true;
             return Effect.succeed(
               HttpClientResponse.fromWeb(request, new Response(null, { status: 204 })),
             );
@@ -1014,19 +1026,21 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
         assert.strictEqual(waitingBigCode!.interaction?.type, "browser");
         yield* instance.auth!.cancel("session-a", waitingBigCode!.flowId!);
 
-        const waitingBadUrlFiber = yield* instance.auth!.subscribe("session-a").pipe(
-          Stream.filter((entry) => entry.phase === "waiting"),
+        const failedBadUrlFiber = yield* instance.auth!.subscribe("session-a").pipe(
+          Stream.filter((entry) => entry.phase === "failed"),
           Stream.take(1),
           Stream.runCollect,
           Effect.forkChild,
         );
         yield* instance.auth!.start("session-a", Effect.void, "oauth:opencode:console");
-        const [waitingBadUrl] = Array.from(yield* Fiber.join(waitingBadUrlFiber));
-        assert.isDefined(waitingBadUrl);
-        yield* decodeProviderAuthState(waitingBadUrl!);
-        assert.isNull(waitingBadUrl!.authorizationUrl);
-        assert.isNull(waitingBadUrl!.interaction);
-        yield* instance.auth!.cancel("session-a", waitingBadUrl!.flowId!);
+        const [failedBadUrl] = Array.from(yield* Fiber.join(failedBadUrlFiber));
+        assert.isDefined(failedBadUrl);
+        yield* decodeProviderAuthState(failedBadUrl!);
+        assert.isNull(failedBadUrl!.authorizationUrl);
+        assert.isNull(failedBadUrl!.interaction);
+        assert.include(failedBadUrl!.message ?? "", "valid sign-in URL");
+        assert.isTrue(badUrlCancelled);
+        assert.isFalse(yield* instance.auth!.isChangingCredentials!);
 
         const waitingKeyFiber = yield* instance.auth!.subscribe("session-a").pipe(
           Stream.filter(

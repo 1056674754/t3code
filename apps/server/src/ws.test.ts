@@ -1635,7 +1635,7 @@ const layerUnusedConfigRpcServices = Layer.mergeAll(
     managedDirectory: "/unused",
     canInstall: false,
     resolveBinaryPath: Effect.succeed(null),
-    acquireLease: () => Effect.void,
+    acquireLease: () => Effect.succeed(true),
     probeLocalGeneration: () => Effect.succeed("absent" as const),
     startWithGuard: () =>
       Effect.fail(
