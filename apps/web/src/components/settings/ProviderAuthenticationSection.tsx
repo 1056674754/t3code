@@ -510,7 +510,7 @@ export function ProviderAuthenticationSection({
                 <Input
                   size="sm"
                   id={`provider-callback-${instanceId}`}
-                  type={provider.driver === "claudeAgent" ? "password" : "url"}
+                  type="password"
                   autoComplete="off"
                   value={values.callback ?? ""}
                   disabled={disabled}

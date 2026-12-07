@@ -672,7 +672,11 @@ it.effect(
             }),
         },
       );
-      const distFlow = yield* distShadowed.controller.start("owner", Effect.void, "env-override");
+      let stopped = 0;
+      const stopSessions = Effect.sync(() => {
+        stopped += 1;
+      });
+      const distFlow = yield* distShadowed.controller.start("owner", stopSessions, "env-override");
       const distWaiting = yield* distShadowed.phase("waiting");
       yield* distShadowed.controller.respond!("owner", {
         instanceId,
@@ -684,6 +688,7 @@ it.effect(
       assert.include(distFailed.message, "OVERRIDE");
       assert.deepEqual(saved, []);
       assert.deepEqual(distShadowed.started, []);
+      assert.strictEqual(stopped, 0);
 
       const verifyFail = yield* makeHarness(
         envVarMethod,
@@ -700,7 +705,7 @@ it.effect(
             }),
         },
       );
-      const failFlow = yield* verifyFail.controller.start("owner", Effect.void, "env-api-key");
+      const failFlow = yield* verifyFail.controller.start("owner", stopSessions, "env-api-key");
       const failWaiting = yield* verifyFail.phase("waiting");
       yield* verifyFail.controller.respond!("owner", {
         instanceId,
@@ -717,6 +722,7 @@ it.effect(
       );
       assert.notInclude(failed.message ?? "", "Authentication required");
       assert.notInclude(failed.message ?? "", "secret-key-value");
+      assert.strictEqual(stopped, 0);
     }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
 
@@ -771,6 +777,18 @@ it.effect(
       assert.strictEqual(mergedAfterLogout.PATH, "/tools");
       assert.isUndefined(mergedAfterLogout.api_key);
       assert.isUndefined(mergedAfterLogout.API_KEY);
+
+      const v1WithExtra = mergeAcpRegistryEnvVars(
+        mergeAcpRegistryEnvVars(
+          { PATH: "/tools" },
+          { API_KEY: "v1-upper", api_key: "v1-lower" },
+          true,
+        ),
+        { API_KEY: "fresh" },
+        true,
+      );
+      assert.strictEqual(v1WithExtra.API_KEY, "fresh");
+      assert.isUndefined(v1WithExtra.api_key);
     }).pipe(
       Effect.scoped,
       Effect.provide(

@@ -659,17 +659,19 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
     const envCredentials = yield* makeAcpRegistryEnvCredentialStore(instanceId);
     const readEffectiveEnvironmentWith = (extraVars?: Readonly<Record<string, string>>) =>
       envCredentials.readState.pipe(
-        Effect.flatMap((saved) =>
-          mergeProviderInstanceEnvironment(
+        Effect.flatMap((saved) => {
+          const windows = platform === "win32";
+          const withSaved = mergeAcpRegistryEnvVars(
+            hostEnvironment,
+            saved.vars,
+            windows,
+            saved.cleared,
+          );
+          return mergeProviderInstanceEnvironment(
             environment,
-            mergeAcpRegistryEnvVars(
-              hostEnvironment,
-              extraVars ? { ...saved.vars, ...extraVars } : saved.vars,
-              platform === "win32",
-              saved.cleared,
-            ),
-          ),
-        ),
+            extraVars ? mergeAcpRegistryEnvVars(withSaved, extraVars, windows) : withSaved,
+          );
+        }),
         Effect.provideService(HostProcess.HomeDirectory, homeDirectory),
         Effect.provideService(HostProcess.Platform, platform),
       );

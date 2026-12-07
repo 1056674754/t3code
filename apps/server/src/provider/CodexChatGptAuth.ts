@@ -983,14 +983,22 @@ export const makeCodexChatGptAuth = Effect.fn("makeCodexChatGptAuth")(function* 
           "ChatGPT returned an unsupported connection. Sign in again.",
         );
       const scopes = tokens.scope.split(/\s+/).filter(Boolean);
+      const hasRequiredScope = scopes.includes(REQUIRED_SCOPE);
       yield* withSessionLock(
         Effect.gen(function* () {
+          const currentActive = yield* read;
+          const activate = hasRequiredScope || Option.isNone(currentActive);
+          const mutatesActiveCredentials =
+            activate || (Option.isSome(currentActive) && currentActive.value.clientId === clientId);
           yield* saveRegistration({
             clientId,
             redirectUri,
-            sharingEnabled: scopes.includes(REQUIRED_SCOPE),
+            sharingEnabled: hasRequiredScope,
             ...identity,
           });
+          if (mutatesActiveCredentials) {
+            yield* context.markCredentialsChanged;
+          }
           yield* save(
             {
               clientId,
@@ -1003,11 +1011,11 @@ export const makeCodexChatGptAuth = Effect.fn("makeCodexChatGptAuth")(function* 
               scopes,
               ...identity,
             },
-            scopes.includes(REQUIRED_SCOPE) || Option.isNone(yield* read),
+            activate,
           );
         }),
       );
-      if (!scopes.includes(REQUIRED_SCOPE))
+      if (!hasRequiredScope)
         return yield* failure(
           "sharing",
           previous && previous.clientId !== clientId

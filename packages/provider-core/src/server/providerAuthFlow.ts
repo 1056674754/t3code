@@ -34,6 +34,7 @@ export interface ProviderAuthFlowContext {
     complete?: (callbackUrl: string) => Effect.Effect<void, ProviderSetupError>,
   ) => Effect.Effect<void>;
   readonly verifying: Effect.Effect<void>;
+  readonly markCredentialsChanged: Effect.Effect<void>;
 }
 
 const isSetupError = Schema.is(ProviderSetupError);
@@ -49,7 +50,9 @@ interface Flow {
   readonly id: string;
   readonly owner: string;
   readonly expiresAt: number;
+  readonly stopSessions: Effect.Effect<void, ProviderSetupError>;
   stage: "starting" | "waiting" | "verifying";
+  credentialsMutated: boolean;
   complete?: ((callbackUrl: string) => Effect.Effect<void, ProviderSetupError>) | undefined;
   fiber?: Fiber.Fiber<void>;
   responseFiber?: Fiber.Fiber<void, ProviderSetupError>;
@@ -97,6 +100,19 @@ export const make = Effect.fn("ProviderAuthFlow.make")(function* (options: {
       concurrency: "unbounded",
     }),
   );
+  const stopSessionsForFlow = (flow: Flow) =>
+    flow.stopSessions.pipe(
+      Effect.ensuring(stopOwnedSessions),
+      Effect.exit,
+      Effect.tap((stopResult) =>
+        Exit.isFailure(stopResult)
+          ? Effect.logWarning("Could not stop existing provider sessions after sign-in changed.", {
+              instanceId: options.instanceId,
+              cause: stopResult.cause,
+            })
+          : Effect.void,
+      ),
+    );
   const publish = (flow: Flow, patch: Partial<ProviderAuthState>) =>
     Effect.suspend(() =>
       active === flow
@@ -324,7 +340,9 @@ export const make = Effect.fn("ProviderAuthFlow.make")(function* (options: {
             id,
             owner,
             expiresAt: (yield* Clock.currentTimeMillis) + timeoutMs,
+            stopSessions,
             stage: "starting",
+            credentialsMutated: false,
             respond: undefined,
           };
           active = flow;
@@ -356,7 +374,7 @@ export const make = Effect.fn("ProviderAuthFlow.make")(function* (options: {
               ...(callbackMode ? { callbackMode } : {}),
               // Terminal sign-in updates this for every output chunk within the auth operation.
               setInteraction: Effect.fnUntraced(function* (interaction, respond, complete) {
-                if (active !== flow || flow.stage === "verifying") return;
+                if (active !== flow || operation !== "auth" || flow.stage === "verifying") return;
                 flow.stage = "waiting";
                 flow.respond = respond;
                 flow.complete = complete;
@@ -371,7 +389,7 @@ export const make = Effect.fn("ProviderAuthFlow.make")(function* (options: {
                 });
               }),
               verifying: Effect.gen(function* () {
-                if (active !== flow) return;
+                if (active !== flow || operation !== "auth") return;
                 flow.stage = "verifying";
                 flow.respond = undefined;
                 flow.complete = undefined;
@@ -381,6 +399,9 @@ export const make = Effect.fn("ProviderAuthFlow.make")(function* (options: {
                   authorizationUrl: null,
                   message: "Checking provider sign-in.",
                 });
+              }),
+              markCredentialsChanged: Effect.sync(() => {
+                flow.credentialsMutated = true;
               }),
             });
           }).pipe(
@@ -417,20 +438,14 @@ export const make = Effect.fn("ProviderAuthFlow.make")(function* (options: {
                     yield* Fiber.await(flow.responseFiber);
                   }
                 }
-                const shouldStopSessions = Exit.isSuccess(result) || flow.stage === "verifying";
+                const shouldStopSessions = Exit.isSuccess(result) || flow.credentialsMutated;
                 const stopResult = shouldStopSessions
-                  ? yield* stopSessions.pipe(Effect.ensuring(stopOwnedSessions), Effect.exit)
+                  ? yield* stopSessionsForFlow(flow)
                   : Exit.void;
-                if (Exit.isFailure(stopResult)) {
-                  yield* Effect.logWarning(
-                    "Could not stop existing provider sessions after sign-in changed.",
-                    { instanceId: options.instanceId, cause: stopResult.cause },
-                  );
-                }
+                if (options.refreshMethodsAfterAuth) yield* refreshMethods;
                 yield* lock.withPermit(
                   Effect.gen(function* () {
                     if (active !== flow) return;
-                    if (options.refreshMethodsAfterAuth) yield* refreshMethods;
                     const succeeded = Exit.isSuccess(result);
                     yield* publish(flow, {
                       phase: succeeded ? "succeeded" : "failed",
@@ -513,6 +528,9 @@ export const make = Effect.fn("ProviderAuthFlow.make")(function* (options: {
       );
       if (flow.responseFiber) yield* Fiber.interrupt(flow.responseFiber);
       if (flow.fiber) yield* Fiber.interrupt(flow.fiber);
+      if (flow.credentialsMutated) {
+        yield* stopSessionsForFlow(flow);
+      }
       yield* lock.withPermit(
         Effect.sync(() => {
           if (operation === "stopping") operation = "idle";

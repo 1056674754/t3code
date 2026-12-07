@@ -302,6 +302,7 @@ export const makeCodexCliAuth = Effect.fn("makeCodexCliAuth")(function* (options
             .pipe(Effect.timeout("5 seconds"), Effect.ignore)
         : Effect.void,
     );
+    yield* context.markCredentialsChanged;
 
     const url = normalizeSignInUrl(
       started.type === "chatgpt" ? started.authUrl : started.verificationUrl,
@@ -331,7 +332,9 @@ export const makeCodexCliAuth = Effect.fn("makeCodexCliAuth")(function* (options
                     ),
                 });
                 yield* forwardLoopbackCallback(options.instanceId, validated);
-                yield* context.verifying;
+                if (!validated.searchParams.has("error")) {
+                  yield* context.verifying;
+                }
               }),
       );
     } else {
@@ -374,6 +377,7 @@ export const makeCodexCliAuth = Effect.fn("makeCodexCliAuth")(function* (options
     );
     const apiKey = yield* Effect.raceFirst(Deferred.await(submitted), stopped(client));
     // The key is in the request payload, so no Codex error or cause is kept on this failure.
+    yield* context.markCredentialsChanged;
     yield* client
       .request("account/login/start", { type: "apiKey", apiKey })
       .pipe(Effect.mapError(() => failure("start", "Codex did not accept the API key.")));

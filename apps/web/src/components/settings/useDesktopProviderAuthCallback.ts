@@ -63,6 +63,18 @@ export function useDesktopProviderAuthCallback({
     };
   }, [active, url]);
 
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- cancels an in-flight desktop loopback callback listener on unmount even before the url prop commits
+  useEffect(
+    () => () => {
+      const current = stateRef.current;
+      if (current.phase !== "receiving") return;
+      const receivingUrl = current.url;
+      stateRef.current = { phase: "idle" };
+      void window.desktopBridge?.cancelProviderAuthCallback(receivingUrl).catch(() => undefined);
+    },
+    [],
+  );
+
   const receive = async (authorizationUrl: string): Promise<DesktopCallbackOutcome> => {
     const bridgeReceive = window.desktopBridge?.receiveProviderAuthCallback;
     if (!bridgeReceive) return { status: "failed" };

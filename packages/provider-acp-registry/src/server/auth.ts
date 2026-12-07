@@ -253,6 +253,7 @@ export const makeAcpRegistryAuth = Effect.fn("makeAcpRegistryAuth")(function* (o
     const exited = yield* Deferred.make<number>();
     const output = yield* Queue.sliding<string>(64);
     const currentEnvironment = yield* getEnvironment;
+    yield* context.markCredentialsChanged;
     const process = yield* pty.value
       .spawn({
         shell: resolved.spawn.command,
@@ -470,12 +471,14 @@ export const makeAcpRegistryAuth = Effect.fn("makeAcpRegistryAuth")(function* (o
             ),
           );
           if (options.saveEnvVars) {
+            yield* context.markCredentialsChanged;
             yield* options.saveEnvVars(enteredVars);
           }
         } else {
           if (method.type === undefined || method.type === "agent") {
             if (!runtime.authenticate)
               return yield* failure("start", "This runtime does not support explicit ACP sign-in.");
+            yield* context.markCredentialsChanged;
             yield* runtime
               .authenticate(methodId)
               .pipe(

@@ -495,17 +495,57 @@ it.effect("cancel interrupts a blocked complete callback without holding the flo
 );
 
 it.effect(
-  "stops sessions when verification fails after verifying starts, and keeps succeeded phase if stopSessions fails after auth succeeds",
+  "stops sessions on failure only after credentials may have changed, and keeps succeeded phase if stopSessions fails after auth succeeds",
   () =>
     Effect.gen(function* () {
-      let stoppedOnVerifyFailure = false;
-      let closedOnVerifyFailure = false;
-      const failAfterVerify = yield* ProviderAuthFlow.make({
+      let stoppedOnPureVerifyFailure = false;
+      let closedOnPureVerifyFailure = false;
+      const failAfterVerifyOnly = yield* ProviderAuthFlow.make({
         instanceId,
-        credentialBinding: { owner: "provider", key: "verify-fail" },
+        credentialBinding: { owner: "provider", key: "verify-only-fail" },
         methods: Effect.succeed([method]),
         authenticate: (_, context) =>
           Effect.gen(function* () {
+            yield* context.verifying;
+            return yield* new ProviderSetupError({
+              instanceId,
+              operation: "verify",
+              detail: "Verification failed before writing.",
+            });
+          }),
+        logout: Effect.void,
+      });
+      yield* failAfterVerifyOnly.withAccess!(
+        Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            closedOnPureVerifyFailure = true;
+          }),
+        ),
+      );
+      yield* failAfterVerifyOnly.start(
+        "owner",
+        Effect.sync(() => {
+          stoppedOnPureVerifyFailure = true;
+        }),
+      );
+      const failedVerifyOnly = yield* failAfterVerifyOnly.subscribe("owner").pipe(
+        Stream.filter((state) => state.phase === "failed"),
+        Stream.runHead,
+        Effect.map(Option.getOrThrow),
+      );
+      assert.strictEqual(failedVerifyOnly.message, "Verification failed before writing.");
+      assert.isFalse(stoppedOnPureVerifyFailure);
+      assert.isFalse(closedOnPureVerifyFailure);
+
+      let stoppedOnMutatedFailure = false;
+      let closedOnMutatedFailure = false;
+      const failAfterMutation = yield* ProviderAuthFlow.make({
+        instanceId,
+        credentialBinding: { owner: "provider", key: "mutated-fail" },
+        methods: Effect.succeed([method]),
+        authenticate: (_, context) =>
+          Effect.gen(function* () {
+            yield* context.markCredentialsChanged;
             yield* context.verifying;
             return yield* new ProviderSetupError({
               instanceId,
@@ -515,27 +555,27 @@ it.effect(
           }),
         logout: Effect.void,
       });
-      yield* failAfterVerify.withAccess!(
+      yield* failAfterMutation.withAccess!(
         Effect.addFinalizer(() =>
           Effect.sync(() => {
-            closedOnVerifyFailure = true;
+            closedOnMutatedFailure = true;
           }),
         ),
       );
-      yield* failAfterVerify.start(
+      yield* failAfterMutation.start(
         "owner",
         Effect.sync(() => {
-          stoppedOnVerifyFailure = true;
+          stoppedOnMutatedFailure = true;
         }),
       );
-      const failed = yield* failAfterVerify.subscribe("owner").pipe(
+      const failed = yield* failAfterMutation.subscribe("owner").pipe(
         Stream.filter((state) => state.phase === "failed"),
         Stream.runHead,
         Effect.map(Option.getOrThrow),
       );
       assert.strictEqual(failed.message, "Verification failed.");
-      assert.isTrue(stoppedOnVerifyFailure);
-      assert.isTrue(closedOnVerifyFailure);
+      assert.isTrue(stoppedOnMutatedFailure);
+      assert.isTrue(closedOnMutatedFailure);
 
       let closedOnStopFailure = false;
       const succeedWithStopFailure = yield* ProviderAuthFlow.make({
@@ -570,6 +610,78 @@ it.effect(
       assert.include(succeeded.message ?? "", "Sign-in complete.");
       assert.isTrue(closedOnStopFailure);
     }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.effect("stops sessions on cancel only when credentials may have changed", () =>
+  Effect.gen(function* () {
+    const mutated = yield* Deferred.make<void>();
+    let stoppedAfterMutation = false;
+    let closedAfterMutation = false;
+    const cancelAfterMutation = yield* ProviderAuthFlow.make({
+      instanceId,
+      credentialBinding: { owner: "provider", key: "cancel-mutated" },
+      methods: Effect.succeed([method]),
+      authenticate: (_, context) =>
+        Effect.gen(function* () {
+          yield* context.markCredentialsChanged;
+          yield* Deferred.succeed(mutated, undefined);
+          return yield* Effect.never;
+        }),
+      logout: Effect.void,
+    });
+    yield* cancelAfterMutation.withAccess!(
+      Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          closedAfterMutation = true;
+        }),
+      ),
+    );
+    const mutatedFlow = yield* cancelAfterMutation.start(
+      "owner",
+      Effect.sync(() => {
+        stoppedAfterMutation = true;
+      }),
+    );
+    yield* Deferred.await(mutated);
+    const cancelledMutated = yield* cancelAfterMutation.cancel("owner", mutatedFlow.flowId!);
+    assert.strictEqual(cancelledMutated.phase, "cancelled");
+    assert.isTrue(stoppedAfterMutation);
+    assert.isTrue(closedAfterMutation);
+
+    const waiting = yield* Deferred.make<void>();
+    let stoppedBeforeMutation = false;
+    let closedBeforeMutation = false;
+    const cancelBeforeMutation = yield* ProviderAuthFlow.make({
+      instanceId,
+      credentialBinding: { owner: "provider", key: "cancel-clean" },
+      methods: Effect.succeed([method]),
+      authenticate: (_, context) =>
+        Effect.gen(function* () {
+          yield* context.verifying;
+          yield* Deferred.succeed(waiting, undefined);
+          return yield* Effect.never;
+        }),
+      logout: Effect.void,
+    });
+    yield* cancelBeforeMutation.withAccess!(
+      Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          closedBeforeMutation = true;
+        }),
+      ),
+    );
+    const cleanFlow = yield* cancelBeforeMutation.start(
+      "owner",
+      Effect.sync(() => {
+        stoppedBeforeMutation = true;
+      }),
+    );
+    yield* Deferred.await(waiting);
+    const cancelledClean = yield* cancelBeforeMutation.cancel("owner", cleanFlow.flowId!);
+    assert.strictEqual(cancelledClean.phase, "cancelled");
+    assert.isFalse(stoppedBeforeMutation);
+    assert.isFalse(closedBeforeMutation);
+  }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
 
 it.effect(

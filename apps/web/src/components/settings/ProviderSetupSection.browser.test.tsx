@@ -194,6 +194,7 @@ describe("Antigravity setup", () => {
     resetSetup();
     const callbackUrl = "http://127.0.0.1:5555/?state=test-only&code=test-only";
     await using screen = await renderSetup();
+    expect(screen.callbackInput().type).toBe("password");
     await userEvent.fill(screen.callbackInput(), callbackUrl);
     await screen.click("Continue");
 
