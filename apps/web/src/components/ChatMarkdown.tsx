@@ -87,6 +87,7 @@ import React, {
   use,
   memo,
   useEffect,
+  useId,
   useLayoutEffect,
   useRef,
   useState,
@@ -214,10 +215,17 @@ import {
   renderHastWithIslands,
   withProperties,
 } from "./chat/markdownIslands";
-import type { Element as HastElement } from "hast";
+import type { Element as HastElement, Root as HastRoot } from "hast";
 import { matchInlineSkills } from "@t3tools/shared/inlineSkills";
 import { collectComposerModelMentions } from "@t3tools/client-runtime/composer-model-mentions";
 import { splitMarkdownBlocks } from "./chat/markdownStreamBlocks";
+import {
+  disposeMarkdownProjectionInWorker,
+  isMarkdownWorkerAvailable,
+  projectMarkdownInWorker,
+  type WorkerProjectionResult,
+} from "./chat/markdownWorkerClient";
+import { canOffloadWordsOptions, serializeWordsOptionsKey } from "./chat/markdownWorkerProtocol";
 import { MarkdownMermaidCodeBlock } from "./chat/MarkdownMermaidCodeBlock";
 import { MarkdownTable } from "./chat/MarkdownTable";
 import { MarkdownDetails } from "./chat/MarkdownDetails";
@@ -2212,18 +2220,23 @@ function markdownIslandOptions(state: ChatMarkdownComponentState): MarkdownIslan
   return options;
 }
 
+const WORKER_STREAMING_MIN_CHARS = 512;
+const WORKER_STATIC_MIN_CHARS = 1_500;
+
 const MarkdownSource = memo(function MarkdownSource({
   text,
   markdown,
   cache,
+  preparsedTree,
 }: {
   text: string;
   markdown: WordsHastOptions;
   /** The text will not change again; streamed text would only fill the cache with prefixes. */
   cache: boolean;
+  preparsedTree?: HastRoot | undefined;
 }) {
   const render = markdownRenderer(markdown);
-  const entry = render.parse(text);
+  const entry = preparsedTree ? render.prepareTree(preparsedTree) : render.parse(text);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Caching during render would make React Compiler rebuild the element when `cache` flips.
   useEffect(() => {
     if (cache) render.remember(text, entry);
@@ -2249,20 +2262,32 @@ function ChatMarkdown({
   ...props
 }: ChatMarkdownProps) {
   const { isStreaming, streamingId } = props;
+  const workerInstanceId = useId();
+  const workerKey = streamingId
+    ? `stream:${streamingId}:${workerInstanceId}`
+    : `msg:${workerInstanceId}`;
   const [textAtMount] = useState(text);
   const [remounted] = useState(
     () => streamingId !== undefined && shownStreamingIds.has(streamingId),
   );
+  const [workerProjection, setWorkerProjection] = useState<WorkerProjectionResult | null>(null);
+  const [workerFailed, setWorkerFailed] = useState(false);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Records the reply outside React so the next mount after a thread switch or virtualized scroll knows it was shown.
   useEffect(() => {
     if (isStreaming && streamingId !== undefined) shownStreamingIds.add(streamingId);
   }, [isStreaming, streamingId]);
   // Streaming re-renders only the last block; offsets for task edits, and extensions that read
   // the whole message, need the whole text.
-  const streamingBlocks =
-    props.isStreaming === true && !inline && extensions === NO_EXTENSIONS && !props.onTaskListChange
-      ? (splitMarkdownBlocks(text) ?? [text])
-      : null;
+  const canSplitStreamingBlocks =
+    props.isStreaming === true &&
+    !inline &&
+    extensions === NO_EXTENSIONS &&
+    !props.onTaskListChange;
+  const streamingBlocks = canSplitStreamingBlocks
+    ? workerProjection !== null && !workerFailed && text.length >= WORKER_STREAMING_MIN_CHARS
+      ? workerProjection.blocks.map((block) => block.source)
+      : (splitMarkdownBlocks(text) ?? [text])
+    : null;
   const { componentState, handleCopy, markdownRef, localMediaPreview, closeLocalMediaPreview } =
     useChatMarkdownState({ text, inline, ...props }, streamingBlocks);
   const Root = inline ? "span" : "div";
@@ -2275,7 +2300,57 @@ function ChatMarkdown({
     escapeHtml: !parseRawHtml,
     insights: renderInsights && text.includes("★ Insight"),
   });
-  const blocks = streamingBlocks ?? [text];
+  const renderer = markdownRenderer(markdown);
+  const serializableMarkdown = canOffloadWordsOptions(markdown) ? markdown : null;
+  const workerOptionsKey =
+    serializableMarkdown === null ? null : serializeWordsOptionsKey(serializableMarkdown);
+  const shouldOffloadToWorker =
+    !inline &&
+    !workerFailed &&
+    serializableMarkdown !== null &&
+    isMarkdownWorkerAvailable() &&
+    (isStreaming === true
+      ? text.length >= WORKER_STREAMING_MIN_CHARS
+      : text.length >= WORKER_STATIC_MIN_CHARS && !renderer.hasCached(text));
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- offloads streaming and large markdown parsing to the Web Worker with latest-wins deduplication
+  useEffect(() => {
+    if (!shouldOffloadToWorker || serializableMarkdown === null) return;
+    let active = true;
+    void projectMarkdownInWorker({
+      key: workerKey,
+      text,
+      splitBlocks: canSplitStreamingBlocks,
+      options: serializableMarkdown,
+    }).then((outcome) => {
+      if (!active) return;
+      if (outcome.status === "ok") {
+        setWorkerProjection(outcome.value);
+      } else if (outcome.status === "unavailable") {
+        setWorkerFailed(true);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [canSplitStreamingBlocks, serializableMarkdown, shouldOffloadToWorker, text, workerKey]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- disposes the message's cached block projection in the Web Worker on unmount
+  useEffect(() => () => disposeMarkdownProjectionInWorker(workerKey), [workerKey]);
+
+  const activeWorkerBlocks =
+    !workerFailed &&
+    workerProjection !== null &&
+    workerOptionsKey !== null &&
+    workerProjection.optionsKey === workerOptionsKey &&
+    (shouldOffloadToWorker ||
+      (workerProjection.blocks.length === 1 && workerProjection.blocks[0]!.source === text) ||
+      workerProjection.blocks.map((block) => block.source).join("") === text)
+      ? workerProjection.blocks
+      : null;
+  const deferInitialLargeParse =
+    shouldOffloadToWorker && activeWorkerBlocks === null && text.length >= WORKER_STATIC_MIN_CHARS;
+  const syncBlocks = streamingBlocks ?? [text];
 
   return (
     <Root
@@ -2292,16 +2367,32 @@ function ChatMarkdown({
       onCopy={handleCopy}
     >
       <ChatMarkdownRendererContext value={componentState}>
-        {blocks.map((source, index) => (
-          <MarkdownSource
-            // oxlint-disable-next-line react/no-array-index-key -- streamed blocks only change at the end
-            key={index}
-            text={source}
-            markdown={markdown}
-            // Every block before the last is finished, so its parse can be reused.
-            cache={!props.isStreaming || index < blocks.length - 1}
-          />
-        ))}
+        {activeWorkerBlocks !== null ? (
+          activeWorkerBlocks.map((block, index) => (
+            <MarkdownSource
+              // oxlint-disable-next-line react/no-array-index-key -- streamed blocks only change at the end
+              key={index}
+              text={block.source}
+              markdown={markdown}
+              preparsedTree={block.tree}
+              // Every block before the last is finished, so its parse can be reused.
+              cache={!props.isStreaming || index < activeWorkerBlocks.length - 1}
+            />
+          ))
+        ) : deferInitialLargeParse ? (
+          <div className="whitespace-pre-wrap">{text}</div>
+        ) : (
+          syncBlocks.map((source, index) => (
+            <MarkdownSource
+              // oxlint-disable-next-line react/no-array-index-key -- streamed blocks only change at the end
+              key={index}
+              text={source}
+              markdown={markdown}
+              // Every block before the last is finished, so its parse can be reused.
+              cache={!props.isStreaming || index < syncBlocks.length - 1}
+            />
+          ))
+        )}
       </ChatMarkdownRendererContext>
       {localMediaPreview ? (
         <ExpandedImageDialog preview={localMediaPreview} onClose={closeLocalMediaPreview} />

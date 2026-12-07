@@ -18,6 +18,7 @@ import {
   subscribeToThemeSyntax,
 } from "../themePalette";
 import { READABLE_LIGHT_THEME_NAME } from "./readableSyntaxTheme";
+import type { WorkerSyntaxTheme } from "../components/chat/markdownWorkerProtocol";
 
 // Light mode uses a darker pierre-light so syntax stays readable on every code surface.
 export const DIFF_THEME_NAMES = {
@@ -78,6 +79,19 @@ export function resolveDiffThemeName(theme: "light" | "dark"): DiffThemeName {
       .finally(() => loadingSyntaxThemes.delete(name));
   }
   return DIFF_THEME_NAMES[theme];
+}
+
+export function resolveWorkerSyntaxTheme(themeName: DiffThemeName): WorkerSyntaxTheme | undefined {
+  if (themeName === DIFF_THEME_NAMES.light || themeName === DIFF_THEME_NAMES.dark) {
+    return undefined;
+  }
+  for (const mode of ["light", "dark"] as const) {
+    const syntax = getAppliedThemeSyntax(mode);
+    if (syntax && syntaxThemeName(mode, syntax) === themeName) {
+      return { name: themeName, baseTheme: DIFF_THEME_NAMES[mode], syntax };
+    }
+  }
+  return undefined;
 }
 
 export function useDiffThemeName(theme: "light" | "dark"): DiffThemeName {

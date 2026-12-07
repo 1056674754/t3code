@@ -1,11 +1,11 @@
 import { useGT } from "gt-react";
 import { PlayIcon, WrapTextIcon, CheckIcon, CopyIcon } from "lucide-react";
 import { toHtml } from "hast-util-to-html";
-import React, { use, useEffect, useState, type ReactNode } from "react";
+import React, { use, useEffect, useId, useState, type ReactNode } from "react";
 
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import { useClientSettings } from "../../hooks/useSettings";
-import type { DiffThemeName } from "../../lib/diffRendering";
+import { resolveWorkerSyntaxTheme, type DiffThemeName } from "../../lib/diffRendering";
 import {
   createIncrementalHighlightedDocument,
   highlightCodeToHast,
@@ -26,6 +26,12 @@ import {
   extractFenceLanguage,
 } from "./MarkdownCodeBlock.logic";
 import { reportMarkdownActionFailure } from "./markdownActionFailure";
+import {
+  disposeHighlightInWorker,
+  highlightCodeInWorker,
+  isMarkdownWorkerAvailable,
+  type WorkerHighlightResult,
+} from "./markdownWorkerClient";
 import { PierreEntryIcon } from "./PierreEntryIcon";
 
 const MAX_HIGHLIGHT_CACHE_ENTRIES = 500;
@@ -300,6 +306,19 @@ export function SuspenseShikiCodeBlock({
     );
   }
 
+  if (isMarkdownWorkerAvailable()) {
+    return (
+      <WorkerShikiCodeBlock
+        code={code}
+        language={language}
+        themeName={themeName}
+        cacheKey={cacheKey}
+        isStreaming={isStreaming}
+        preserveLines={isStreaming || hasStreamed}
+      />
+    );
+  }
+
   return (
     <UncachedShikiCodeBlock
       code={code}
@@ -319,6 +338,90 @@ interface UncachedShikiCodeBlockProps {
   cacheKey: string;
   isStreaming: boolean;
   preserveLines: boolean;
+}
+
+function WorkerShikiCodeBlock({
+  code,
+  language,
+  themeName,
+  cacheKey,
+  isStreaming,
+  preserveLines,
+}: UncachedShikiCodeBlockProps) {
+  const streamKey = useId();
+  const [highlighted, setHighlighted] = useState<WorkerHighlightResult | null>(null);
+  const [fallbackToMainThread, setFallbackToMainThread] = useState(false);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- offloads code syntax highlighting to the markdown Web Worker with latest-wins deduplication
+  useEffect(() => {
+    if (fallbackToMainThread) return;
+    let active = true;
+    const customTheme = resolveWorkerSyntaxTheme(themeName);
+    void highlightCodeInWorker({
+      key: streamKey,
+      code,
+      language,
+      themeName,
+      customTheme,
+      incremental: preserveLines,
+    }).then((outcome) => {
+      if (!active) return;
+      if (outcome.status === "ok") {
+        const result = outcome.value;
+        if (!isStreaming) {
+          const html = result.kind === "html" ? result.html : toHtml(result.root);
+          highlightedCodeCache.set(cacheKey, html, estimateHighlightedSize(html, cacheKey));
+        }
+        setHighlighted(result);
+      } else if (outcome.status === "unavailable") {
+        setFallbackToMainThread(true);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [
+    cacheKey,
+    code,
+    fallbackToMainThread,
+    isStreaming,
+    language,
+    preserveLines,
+    streamKey,
+    themeName,
+  ]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- disposes the code block's incremental tokenizer in the Web Worker on unmount
+  useEffect(() => () => disposeHighlightInWorker(streamKey), [streamKey]);
+
+  if (fallbackToMainThread) {
+    return (
+      <UncachedShikiCodeBlock
+        code={code}
+        language={language}
+        themeName={themeName}
+        cacheKey={cacheKey}
+        isStreaming={isStreaming}
+        preserveLines={preserveLines}
+      />
+    );
+  }
+
+  if (highlighted === null) {
+    return (
+      <pre className="diffs" tabIndex={0}>
+        <code>{code}</code>
+      </pre>
+    );
+  }
+
+  return highlighted.kind === "html" ? (
+    <div className="chat-markdown-shiki" dangerouslySetInnerHTML={{ __html: highlighted.html }} />
+  ) : (
+    <div className="chat-markdown-shiki">
+      <HighlightedCodeLines root={highlighted.root} />
+    </div>
+  );
 }
 
 function UncachedShikiCodeBlock({

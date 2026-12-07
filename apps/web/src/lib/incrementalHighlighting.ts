@@ -6,10 +6,25 @@ import {
   type TokensResult,
 } from "@pierre/diffs";
 
-function highlightedDocument(
-  result: TokensResult,
-  lines = renderTokenLines(result.tokens, {}),
-): { type: "root"; children: ReturnType<typeof renderTokenLines> } {
+export type HighlightedLines = ReturnType<typeof renderTokenLines>;
+export type HighlightedRoot = { type: "root"; children: HighlightedLines };
+
+export function resolveHighlightRootStyle(result: TokensResult): string | undefined {
+  return result.rootStyle === false
+    ? undefined
+    : (result.rootStyle ??
+        [
+          result.fg != null ? `color:${result.fg}` : "",
+          result.bg != null ? `background-color:${result.bg}` : "",
+        ]
+          .filter(Boolean)
+          .join(";"));
+}
+
+export function buildHighlightedDocument(
+  rootStyle: string | undefined,
+  lines: HighlightedLines,
+): HighlightedRoot {
   return {
     type: "root" as const,
     children: [
@@ -18,16 +33,7 @@ function highlightedDocument(
         tagName: "pre",
         properties: {
           class: "diffs",
-          style:
-            result.rootStyle === false
-              ? undefined
-              : (result.rootStyle ??
-                [
-                  result.fg != null ? `color:${result.fg}` : "",
-                  result.bg != null ? `background-color:${result.bg}` : "",
-                ]
-                  .filter(Boolean)
-                  .join(";")),
+          style: rootStyle,
           tabIndex: 0,
         },
         children: [
@@ -43,6 +49,13 @@ function highlightedDocument(
       },
     ],
   };
+}
+
+function highlightedDocument(
+  result: TokensResult,
+  lines = renderTokenLines(result.tokens, {}),
+): HighlightedRoot {
+  return buildHighlightedDocument(resolveHighlightRootStyle(result), lines);
 }
 
 export function highlightCodeToHast(
