@@ -88,9 +88,13 @@ export const primaryServerConfigAtom = Atom.make(
 // The config cache can outlive the session and predate an opt-out.
 export const primaryRelayTracingAllowedAtom = Atom.make((get): boolean | null => {
   const environmentId = get(primaryEnvironmentIdAtom);
-  const config =
-    environmentId === null ? null : get(environmentSession.initialConfigValueAtom(environmentId));
-  return config === null ? null : config.observability.relayTracingAllowed !== false;
+  if (environmentId === null) return null;
+  const config = get(environmentSession.initialConfigValueAtom(environmentId));
+  if (config === null) return null;
+  const liveConfig = get(serverEnvironment.configValueAtom(environmentId));
+  const telemetryEnabled =
+    liveConfig?.settings?.telemetryEnabled ?? config.settings?.telemetryEnabled;
+  return config.observability.relayTracingAllowed !== false && telemetryEnabled !== false;
 }).pipe(Atom.withLabel("web-primary-relay-tracing-allowed"));
 
 export const primaryServerConfigEventAtom = Atom.make(

@@ -10,6 +10,19 @@ const MIN_CONTEXT_TOKENS = COMPACTION_SUGGESTION_MIN_TOKENS;
 // Start this long before the cache expires: enough for the session to resume
 // and send the compaction while the cache is still warm.
 const LEAD_MS = 2 * 60_000;
+// Default prompt cache window for eligible drivers that do not report cache expiry directly.
+const DEFAULT_CACHE_TTL_MS = 5 * 60_000;
+
+const IDLE_COMPACTION_DRIVERS: ReadonlySet<string> = new Set([
+  "claudeAgent",
+  "codex",
+  "opencode",
+  "antigravity",
+]);
+
+export function isIdleCompactionDriver(driver: string): boolean {
+  return IDLE_COMPACTION_DRIVERS.has(driver);
+}
 
 export type IdleCompactionRecords = Pick<
   OrchestrationV2ThreadProjection,
@@ -24,10 +37,10 @@ export type IdleCompactionRecords = Pick<
 >;
 
 /**
- * When an idle Claude thread should compact, or null when it should not. The
- * window ends when the prompt cache of Claude's last request expires (1h on
- * subscriptions, 5m on API keys); compacting after that pays a full uncached
- * read.
+ * When an idle thread should compact, or null when it should not. The window
+ * ends when the prompt cache of the last request expires (reported by Claude as
+ * 1h on subscriptions or 5m on API keys, or defaulted to 5m for other eligible
+ * compaction-capable drivers); compacting after that pays a full uncached read.
  */
 export function idleCompactionWindow(
   {
@@ -87,9 +100,10 @@ export function idleCompactionWindow(
   const providerThread = providerThreads.find(
     (candidate) => candidate.id === thread.activeProviderThreadId,
   );
-  // The thread's current selection receives the /compact, so it must still be this Claude session.
+  // The thread's current selection receives the /compact, so it must still be this session.
   if (
-    providerThread?.driver !== "claudeAgent" ||
+    providerThread === undefined ||
+    !isIdleCompactionDriver(providerThread.driver) ||
     providerThread.id !== latestRun.providerThreadId ||
     providerThread.providerInstanceId !== thread.providerInstanceId ||
     latestRun.providerInstanceId !== thread.providerInstanceId
@@ -99,11 +113,18 @@ export function idleCompactionWindow(
     .filter((turn) => turn.providerThreadId === providerThread.id && turn.tokenUsage !== undefined)
     .map((turn) => turn.tokenUsage!)
     .toSorted((left, right) => Date.parse(right.updatedAt) - Date.parse(left.updatedAt));
-  if ((usages[0]?.usedTokens ?? 0) < MIN_CONTEXT_TOKENS) return null;
-  // A request served fully from cache creates no cache entry and reports no
-  // TTL, but it still refreshes the cache. Treat it as unknown and skip.
+  const usedTokens = usages[0]?.usedTokens ?? providerThread.contextUsage?.usedTokens ?? 0;
+  if (usedTokens < MIN_CONTEXT_TOKENS) return null;
+  // A Claude request served fully from cache creates no cache entry and reports no
+  // TTL, but it still refreshes the cache. Treat it as unknown and skip. Other
+  // eligible drivers do not report cache expiry, so use the default cache window.
   const expiresAt = usages[0]?.promptCacheExpiresAt;
-  const endMs = expiresAt === undefined ? Number.NaN : Date.parse(expiresAt);
+  const parsedExpiresAt = expiresAt === undefined ? Number.NaN : Date.parse(expiresAt);
+  const endMs = Number.isFinite(parsedExpiresAt)
+    ? parsedExpiresAt
+    : providerThread.driver === "claudeAgent"
+      ? Number.NaN
+      : DateTime.toEpochMillis(latestRun.completedAt) + DEFAULT_CACHE_TTL_MS;
   if (!Number.isFinite(endMs) || nowMs >= endMs) return null;
   return { runId: latestRun.id, startMs: endMs - LEAD_MS, endMs };
 }

@@ -13,6 +13,7 @@ import {
   RunId,
   ThreadId,
 } from "@t3tools/contracts";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -21,9 +22,11 @@ import * as Stream from "effect/Stream";
 import * as Tracer from "effect/Tracer";
 import * as TestClock from "effect/testing/TestClock";
 
+import { runMigrations } from "../persistence/Migrations.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as IdleCompactionService from "./IdleCompactionService.ts";
 import * as Orchestrator from "./Orchestrator.ts";
+import * as PendingIdleCompactions from "./PendingIdleCompactions.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 
 import { idleCompactionWindow, type IdleCompactionRecords } from "./IdleCompaction.ts";
@@ -148,15 +151,26 @@ function records(
 }
 
 describe("idleCompactionWindow", () => {
-  it("skips small contexts, unknown expiry, other providers, switched threads, compactions, and side chats", () => {
+  it("skips small contexts, unknown Claude expiry, unsupported providers, switched threads, compactions, and side chats", () => {
     const cache = { cacheExpiresInMs: 60 * MINUTE_MS };
     expect(idleCompactionWindow(records({ ...cache, usedTokens: 199_999 }), NOW_MS)).toBeNull();
     expect(idleCompactionWindow(records(), NOW_MS)).toBeNull();
-    const codex = records(cache);
-    codex.providerThreads = [
-      { ...codex.providerThreads[0]!, driver: ProviderDriverKind.make("codex") },
+    const unsupported = records(cache);
+    unsupported.providerThreads = [
+      { ...unsupported.providerThreads[0]!, driver: ProviderDriverKind.make("cursor") },
     ];
-    expect(idleCompactionWindow(codex, NOW_MS)).toBeNull();
+    expect(idleCompactionWindow(unsupported, NOW_MS)).toBeNull();
+    for (const driver of ["codex", "opencode", "antigravity"] as const) {
+      const multi = records();
+      multi.providerThreads = [
+        { ...multi.providerThreads[0]!, driver: ProviderDriverKind.make(driver) },
+      ];
+      expect(idleCompactionWindow(multi, NOW_MS)).toEqual({
+        runId,
+        startMs: NOW_MS + 3 * MINUTE_MS,
+        endMs: NOW_MS + 5 * MINUTE_MS,
+      });
+    }
     const switched = records(cache);
     switched.thread = { ...switched.thread, providerInstanceId: ProviderInstanceId.make("codex") };
     expect(idleCompactionWindow(switched, NOW_MS)).toBeNull();
@@ -198,7 +212,12 @@ describe("IdleCompactionService", () => {
     { mode: "beforeCacheExpires", reads: 1 },
     { mode: "beforeCacheExpires", override: "off", reads: 0 },
     { mode: "beforeCacheExpires", projectDisabled: true, reads: 0 },
-    { mode: "beforeCacheExpires", driver: "codex", instance: "codex", reads: 0 },
+    { mode: "beforeCacheExpires", driver: "codex", instance: "codex", reads: 1 },
+    { mode: "beforeCacheExpires", driver: "codex", instance: "custom-codex", reads: 1 },
+    { mode: "beforeCacheExpires", driver: "opencode", instance: "opencode", reads: 1 },
+    { mode: "beforeCacheExpires", driver: "antigravity", instance: "antigravity", reads: 1 },
+    { mode: "beforeCacheExpires", driver: "cursor", instance: "cursor", reads: 0 },
+    { mode: "beforeCacheExpires", driver: "claudeAgent", instance: "custom-claude", reads: 1 },
     { mode: "beforeCacheExpires", unconfigured: true, reads: 1 },
   ] as const)(
     "loads history only for eligible idle compaction: $mode/$override/$enabled/$projectDisabled/$instance/$unconfigured",
@@ -407,5 +426,79 @@ describe("IdleCompactionService", () => {
       }).pipe(Effect.provide(dependencies));
       expect(dispatched).toEqual(["server:idle-compact:idle-thread:run-2"]);
     }),
+  );
+
+  it.effect("persists scheduled idle compactions and restores them across server restarts", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(NOW_MS);
+      yield* runMigrations();
+      const base = records({ cacheExpiresInMs: 10 * MINUTE_MS });
+      const data: OrchestrationV2ThreadProjection = {
+        ...base,
+        attempts: [],
+        nodes: [],
+        subagents: [],
+        providerSessions: [],
+        plans: [],
+        checkpointScopes: [],
+        checkpoints: [],
+        contextHandoffs: [],
+        visibleTurnItems: [],
+        updatedAt: at(),
+      };
+      const dispatched: Array<string> = [];
+      const firstRunDone = yield* Deferred.make<void>();
+      const makeDependencies = (events: Stream.Stream<never> | typeof firstStream) =>
+        Layer.mergeAll(
+          PendingIdleCompactions.layer,
+          Layer.mock(Orchestrator.OrchestratorV2)({
+            streamDomainEvents: events,
+            dispatch: (command) =>
+              Effect.sync(() => {
+                dispatched.push(command.commandId);
+                return { sequence: 1, storedEvents: [] };
+              }),
+          }),
+          Layer.mock(ProjectionStore.ProjectionStoreV2)({
+            getThread: () => Effect.succeed(data.thread),
+            getThreadRecords: () => Effect.succeed(data),
+          }),
+          Layer.mock(ServerSettings.ServerSettingsService)({
+            getSettings: Effect.succeed({
+              ...DEFAULT_SERVER_SETTINGS,
+              idleCompaction: "beforeCacheExpires",
+            }),
+          }),
+        );
+      const firstStream = Stream.make({
+        id: EventId.make("persisted-completed"),
+        type: "run.updated" as const,
+        threadId,
+        runId,
+        occurredAt: at(),
+        payload: data.runs[0]!,
+      }).pipe(Stream.ensuring(Deferred.succeed(firstRunDone, undefined)));
+
+      // First server process persists the timer and shuts down before the deadline arrives.
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const service = yield* IdleCompactionService.make;
+          yield* service.start();
+          yield* Deferred.await(firstRunDone);
+          yield* TestClock.adjust(1 * MINUTE_MS);
+        }).pipe(Effect.provide(makeDependencies(firstStream))),
+      );
+      expect(dispatched).toEqual([]);
+
+      // Restarted server restores the persisted timer without receiving a new run.updated event.
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const service = yield* IdleCompactionService.make;
+          yield* service.start();
+          yield* TestClock.adjust(8 * MINUTE_MS);
+        }).pipe(Effect.provide(makeDependencies(Stream.empty))),
+      );
+      expect(dispatched).toEqual(["server:idle-compact:idle-thread:run-1"]);
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
 });

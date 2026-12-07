@@ -639,6 +639,8 @@ function decodeSettingsFile(
           enablePreviewTunnel: false,
           enableAgentBrowserAccess: false,
           defaultRuntimeMode: "approval-required",
+          idleCompaction: "off",
+          telemetryEnabled: false,
           sidebarAutoSettleAfterDays: null,
           sidebarAutoSettleOnMerge: false,
         };

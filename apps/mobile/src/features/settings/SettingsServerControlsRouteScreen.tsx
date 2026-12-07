@@ -6,6 +6,9 @@ import { readEnvironmentScope, useEnvironmentsWithScope } from "../../state/sess
 import { ScreenScrollView as ScrollView } from "../../components/ui/ScreenScrollView";
 import { AppText as Text } from "../../components/ui/AppText";
 import {
+  globalIdleCompaction,
+  readsIdleCompactionModes,
+  type IdleCompactionMode,
   type ResponseStreamingMode,
   type ServerSettings,
   type ServerSettingsPatch,
@@ -138,6 +141,30 @@ const STREAMING_CHOICES: ReadonlyArray<{
     mode: "paragraph",
     label: msg("Finished paragraphs"),
     description: msg("Show each paragraph or code block as it completes."),
+  },
+];
+
+const IDLE_COMPACTION_CHOICES: ReadonlyArray<{
+  readonly mode: IdleCompactionMode;
+  readonly label: string | Msg;
+  readonly description: string;
+}> = [
+  {
+    mode: "beforeCacheExpires",
+    label: msg("Before the cache expires"),
+    description: msg(
+      "Automatically compact idle threads over 200,000 tokens across supported providers before prompt caches expire.",
+    ),
+  },
+  {
+    mode: "onReturn",
+    label: msg("When you return"),
+    description: msg("Compact idle large threads before sending your next message."),
+  },
+  {
+    mode: "off",
+    label: msg({ context: "idle thread compaction mode" })`Never`,
+    description: msg("Do not automatically compact idle threads."),
   },
 ];
 
@@ -285,6 +312,50 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
     targets.map((target) => target.environment.serverConfig.managedPolicy),
     m,
   );
+  const referenceIdleCompaction = reference ? globalIdleCompaction(reference.settings) : null;
+  const idleCompactionMixed =
+    referenceIdleCompaction === null ||
+    displayTargets.some(
+      (entry) => globalIdleCompaction(entry.settings) !== referenceIdleCompaction,
+    );
+  const idleCompactionNeverAvailable = displayTargets.every((entry) =>
+    readsIdleCompactionModes(entry.settings),
+  );
+  const telemetryPolicyOff = displayTargets
+    .map((entry) => entry.environment.serverConfig.managedPolicy)
+    .find((policy) => policy?.limits?.telemetry === false);
+  const telemetryEnvVars = [
+    ...new Set(
+      displayTargets.flatMap((entry) => {
+        const variable = entry.environment.serverConfig.observability?.telemetryDisabledByEnv;
+        return variable ? [variable] : [];
+      }),
+    ),
+  ];
+  const telemetryLockedOff = telemetryPolicyOff !== undefined || telemetryEnvVars.length > 0;
+  const telemetryDescription = gt`Send anonymous product usage metrics to help improve T3 Code. Never includes prompts, file paths, or credentials.`;
+  const telemetryPolicyOffReason =
+    telemetryPolicyOff !== undefined
+      ? gt`${{ organization: telemetryPolicyOff.organization }} turned off product usage data.`
+      : undefined;
+  const telemetryEnvReason =
+    telemetryEnvVars.length > 0
+      ? gt`Disabled by ${{ envVar: telemetryEnvVars.join(", ") }} in the server environment.`
+      : undefined;
+  const telemetrySubtitle =
+    telemetryPolicyOffReason !== undefined
+      ? gt`${{ subtitle: telemetryDescription }} ${{ reason: telemetryPolicyOffReason }}`
+      : projectSelected
+        ? managedSubtitle(
+            "telemetryEnabled",
+            gt`Environment-wide setting. Select All projects to change it.`,
+          )
+        : telemetryEnvReason !== undefined
+          ? managedSubtitle(
+              "telemetryEnabled",
+              gt`${{ subtitle: telemetryDescription }} ${{ reason: telemetryEnvReason }}`,
+            )
+          : managedSubtitle("telemetryEnabled", telemetryDescription);
   const disabledFor = (key: string) =>
     disabled ||
     managed(key) !== undefined ||
@@ -407,6 +478,33 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
                     onValueChange={(value) => write({ enableAgentBrowserAccess: value })}
                   />
                 </SettingsSection>
+                {!projectSelected ? (
+                  <SettingsSection
+                    title={gt`Compact idle threads`}
+                    footer={managed("idleCompaction", "compactIdleThreads")}
+                    trailing={
+                      pendingWrites === 0 && idleCompactionMixed ? (
+                        <MixedValuesLabel projectSelected={false} />
+                      ) : null
+                    }
+                  >
+                    {IDLE_COMPACTION_CHOICES.map((choice, index) => (
+                      <SettingsChoiceRow
+                        key={choice.mode}
+                        label={m(choice.label)}
+                        description={m(choice.description)}
+                        selected={!idleCompactionMixed && referenceIdleCompaction === choice.mode}
+                        separated={index > 0}
+                        disabled={
+                          disabledFor("idleCompaction") ||
+                          managed("compactIdleThreads") !== undefined ||
+                          (choice.mode === "off" && !idleCompactionNeverAvailable)
+                        }
+                        onPress={() => write({ idleCompaction: choice.mode })}
+                      />
+                    ))}
+                  </SettingsSection>
+                ) : null}
                 <AutoSettleSettingsRows write={write} pending={pendingWrites > 0} />
               </>
             ) : null}
@@ -584,6 +682,16 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
                       onValueChange={(value) => write({ keepAwakeWhileAgentsWork: value })}
                     />
                   </View>
+                </SettingsSection>
+                <SettingsSection title={gt`Privacy`}>
+                  <SettingsSwitchRow
+                    icon="chart.bar.xaxis"
+                    label={gt`Product analytics`}
+                    subtitle={telemetrySubtitle}
+                    value={telemetryLockedOff ? false : uniform("telemetryEnabled")}
+                    disabled={telemetryLockedOff || disabledFor("telemetryEnabled")}
+                    onValueChange={(value) => write({ telemetryEnabled: value })}
+                  />
                 </SettingsSection>
               </>
             ) : null}

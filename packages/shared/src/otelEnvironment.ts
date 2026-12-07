@@ -346,6 +346,17 @@ export const isCiEnvironment = (env: Readonly<Record<string, string | undefined>
 export const isDoNotTrackSet = (env: Readonly<Record<string, string | undefined>>) =>
   T3CODE_TRUE.includes(env.DO_NOT_TRACK?.trim().toLowerCase() ?? "");
 
+/** Environment variable forcing product telemetry off on this server, if any. */
+export const telemetryDisabledByEnv = (
+  env: Readonly<Record<string, string | undefined>>,
+): string | undefined => {
+  if (isDoNotTrackSet(env)) return "DO_NOT_TRACK";
+  const raw = env.T3CODE_TELEMETRY_ENABLED?.trim().toLowerCase();
+  if (raw !== undefined && T3CODE_FALSE.includes(raw)) return "T3CODE_TELEMETRY_ENABLED";
+  if ((raw === undefined || !T3CODE_TRUE.includes(raw)) && isCiEnvironment(env)) return "CI";
+  return undefined;
+};
+
 export const isRelayTracingEnabled = (env: Readonly<Record<string, string | undefined>>) =>
   Config.all({
     ...sdkFlags,
