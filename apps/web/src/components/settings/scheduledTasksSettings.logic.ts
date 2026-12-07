@@ -29,6 +29,7 @@ import {
   type WebhookFilterDraft,
 } from "@t3tools/client-runtime/scheduled-task-webhook";
 import { scheduleTimeZoneLabel } from "@t3tools/client-runtime/scheduled-task-time-zone";
+import { parseScheduledTaskGateTimeout } from "@t3tools/client-runtime/scheduled-task-gate";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
 import { msg, type Msg } from "gt-react";
 
@@ -198,13 +199,7 @@ export function scheduleDraftErrors(draft: DraftState, resolve: MessageResolver 
   }
   if (draft.scheduleMode === "fixed" && !draft.timeOfDay)
     return invalidRunTime(resolve(msg("Pick a time.")));
-  const gateTimeout = draft.gateTimeoutSeconds.trim();
-  if (
-    gateTimeout &&
-    (!Number.isInteger(Number(gateTimeout)) ||
-      Number(gateTimeout) < MIN_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS ||
-      Number(gateTimeout) > MAX_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS)
-  ) {
+  if (parseScheduledTaskGateTimeout(draft.gateScript, draft.gateTimeoutSeconds) === undefined) {
     return [
       {
         title: resolve(msg("Invalid gate timeout")),

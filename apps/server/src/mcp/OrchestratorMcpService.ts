@@ -85,6 +85,7 @@ import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
@@ -145,6 +146,7 @@ import {
 import {
   assertTargetWithinLimits,
   isLiveCallerShell,
+  projectWorktreePath,
   readableDelegatedTaskId,
   threadNotFound,
 } from "./threadAccess.ts";
@@ -1475,6 +1477,7 @@ const make = Effect.gen(function* () {
   const projects = yield* ProjectService.ProjectService;
   const threadLaunch = yield* ThreadLaunchService.ThreadLaunchService;
   const gitDriver = yield* GitVcsDriver.GitVcsDriver;
+  const fileSystem = yield* Effect.serviceOption(FileSystem.FileSystem);
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const remoteDelegation = yield* RemoteDelegation.RemoteDelegation;
 
@@ -2597,6 +2600,14 @@ const make = Effect.gen(function* () {
     return task;
   });
 
+  const clampRuntimeModeByCeiling = (
+    runtimeMode: RuntimeMode,
+    ceiling: RuntimeMode | undefined,
+  ): RuntimeMode =>
+    ceiling !== undefined && runtimeModeRank(ceiling) < runtimeModeRank(runtimeMode)
+      ? ceiling
+      : runtimeMode;
+
   const requireFullAccessForGateScript = (
     scope: McpInvocationScope,
     gateScript: string | null | undefined,
@@ -2604,23 +2615,47 @@ const make = Effect.gen(function* () {
       readonly runtimeMode: RuntimeMode;
       readonly interactionMode: ProviderInteractionMode;
     },
-  ) =>
-    gateScript == null ||
-    (limits.runtimeMode === "full-access" &&
-      limits.interactionMode === "default" &&
-      (scope.runtimeModeCeiling === undefined || scope.runtimeModeCeiling === "full-access"))
+  ) => {
+    if (gateScript == null) return Effect.void;
+    const effectiveRuntimeMode = clampRuntimeModeByCeiling(
+      limits.runtimeMode,
+      scope.runtimeModeCeiling,
+    );
+    return effectiveRuntimeMode === "full-access" && limits.interactionMode === "default"
       ? Effect.void
       : Effect.fail(
           failure(
             "capability_denied",
-            `Setting gateScript runs shell commands on the server and requires full-access/default access. This caller is limited to ${limits.runtimeMode}/${limits.interactionMode}.`,
+            `Setting gateScript runs shell commands on the server and requires full-access/default access. This caller is limited to ${effectiveRuntimeMode}/${limits.interactionMode}.`,
           ),
         );
+  };
+
+  const validateScheduledTaskWorkspaceStrategy = Effect.fn(
+    "OrchestratorMcpService.validateScheduledTaskWorkspaceStrategy",
+  )(function* (
+    workspaceRoot: string,
+    strategy: OrchestrationV2ThreadLaunchWorkspaceStrategy | undefined,
+  ) {
+    if (strategy?.type !== "existing_worktree") return strategy;
+    if (Option.isNone(fileSystem)) {
+      return yield* failure(
+        "invalid_request",
+        "worktreePath must be one of the project's git worktrees. t3_worktree_list shows them.",
+      );
+    }
+    const registered = yield* projectWorktreePath(workspaceRoot, strategy.worktreePath).pipe(
+      Effect.provideService(GitVcsDriver.GitVcsDriver, gitDriver),
+      Effect.provideService(FileSystem.FileSystem, fileSystem.value),
+    );
+    return { type: "existing_worktree" as const, worktreePath: registered };
+  });
 
   const checkExplicitScheduledTaskModelSelection = Effect.fn(
     "OrchestratorMcpService.checkExplicitScheduledTaskModelSelection",
   )(function* (input: {
     readonly callerRuntimeMode: RuntimeMode;
+    readonly runtimeModeCeiling?: RuntimeMode | undefined;
     readonly modelSelection: ModelSelection | undefined;
     readonly projectId: ProjectId;
     readonly workspaceStrategy: OrchestrationV2ThreadLaunchWorkspaceStrategy | undefined;
@@ -2628,9 +2663,13 @@ const make = Effect.gen(function* () {
     readonly held: ReadonlyArray<ProviderOptionSelection> | undefined;
   }) {
     const modelSelection = input.modelSelection;
+    const callerRuntimeMode = clampRuntimeModeByCeiling(
+      input.callerRuntimeMode,
+      input.runtimeModeCeiling,
+    );
     if (
       modelSelection === undefined ||
-      input.callerRuntimeMode === "full-access" ||
+      callerRuntimeMode === "full-access" ||
       !modelSelection.options?.length
     ) {
       return;
@@ -2650,7 +2689,7 @@ const make = Effect.gen(function* () {
       (candidate) => candidate.instanceId === modelSelection.instanceId,
     );
     yield* refuseAgentModePick({
-      callerRuntimeMode: input.callerRuntimeMode,
+      callerRuntimeMode,
       picked: modelSelection.options,
       descriptors: providerOptionDescriptors(provider),
       held: input.held,
@@ -2664,6 +2703,10 @@ const make = Effect.gen(function* () {
       const projectId = yield* resolveProjectTarget(parent, input.projectId);
       yield* assertLiveCallerForOtherProject(scope, parent, projectId);
       const project = yield* requireProject(projectId);
+      const validatedWorkspaceStrategy = yield* validateScheduledTaskWorkspaceStrategy(
+        project.workspaceRoot,
+        input.workspaceStrategy,
+      );
       const bindToCurrentThread =
         input.bindToCurrentThread ??
         (parent !== undefined && parent.thread.projectId === projectId);
@@ -2677,9 +2720,10 @@ const make = Effect.gen(function* () {
       }
       yield* checkExplicitScheduledTaskModelSelection({
         callerRuntimeMode: limits.runtimeMode,
+        runtimeModeCeiling: scope.runtimeModeCeiling,
         modelSelection: input.modelSelection,
         projectId,
-        workspaceStrategy: input.workspaceStrategy,
+        workspaceStrategy: validatedWorkspaceStrategy,
         workspaceRoot: project.workspaceRoot,
         held:
           parent !== undefined &&
@@ -2717,7 +2761,7 @@ const make = Effect.gen(function* () {
             ? "continue"
             : "new_thread",
         workspaceStrategy:
-          input.workspaceStrategy ??
+          validatedWorkspaceStrategy ??
           (yield* scheduledTaskWorkspaceStrategy(bindToCurrentThread, projectId)),
         modelSelection,
         runtimeMode: limits.runtimeMode,
@@ -2742,7 +2786,12 @@ const make = Effect.gen(function* () {
             ),
           );
         const replayed = tasks.find((candidate) => candidate.id === replayedId);
-        if (replayed !== undefined) yield* requireScheduledTaskWithinLimits(replayed, limits);
+        if (replayed !== undefined) {
+          yield* requireScheduledTaskWithinLimits(replayed, limits);
+          if (replayed.gateScript != null && input.gateScript !== null) {
+            yield* requireFullAccessForGateScript(scope, replayed.gateScript, limits);
+          }
+        }
       }
       const { task } = yield* scheduledTasks
         .upsert(upsertInput)
@@ -2780,7 +2829,17 @@ const make = Effect.gen(function* () {
         const { parent, limits } = yield* loadCaller(scope, ["runs"]);
         yield* requireFullAccessForGateScript(scope, input.gateScript, limits);
         const existing = yield* loadScheduledTask(input.scheduledTaskId, limits);
+        if (existing.gateScript != null && input.gateScript !== null) {
+          yield* requireFullAccessForGateScript(scope, existing.gateScript, limits);
+        }
         yield* assertLiveCallerForOtherProject(scope, parent, existing.projectId);
+        const validatedWorkspaceStrategy =
+          input.workspaceStrategy?.type === "existing_worktree"
+            ? yield* validateScheduledTaskWorkspaceStrategy(
+                (yield* requireProject(existing.projectId)).workspaceRoot,
+                input.workspaceStrategy,
+              )
+            : input.workspaceStrategy;
         if (
           input.bindToCurrentThread === true &&
           (parent === undefined || parent.thread.projectId !== existing.projectId)
@@ -2812,10 +2871,11 @@ const make = Effect.gen(function* () {
               : null;
         yield* checkExplicitScheduledTaskModelSelection({
           callerRuntimeMode: limits.runtimeMode,
+          runtimeModeCeiling: scope.runtimeModeCeiling,
           modelSelection: input.modelSelection,
           projectId: existing.projectId,
           workspaceStrategy:
-            input.workspaceStrategy ??
+            validatedWorkspaceStrategy ??
             ((threadId === null) === (existing.threadId === null)
               ? existing.workspaceStrategy
               : undefined),
@@ -2833,7 +2893,7 @@ const make = Effect.gen(function* () {
         });
         // Reset the workspace only when the binding flips, so unbinding cannot leave runs in the shared checkout.
         const workspaceStrategy =
-          input.workspaceStrategy ??
+          validatedWorkspaceStrategy ??
           ((threadId === null) === (existing.threadId === null)
             ? existing.workspaceStrategy
             : yield* scheduledTaskWorkspaceStrategy(threadId !== null, existing.projectId));

@@ -55,7 +55,12 @@ import {
   toolOutcome,
 } from "../telemetry/ProviderDimensions.ts";
 import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
-import { computeCompactUnifiedDiff, snapshotToDiffLines } from "./previewSnapshotDiff.ts";
+import {
+  computeCompactUnifiedDiff,
+  extractSnapshotRefPrefix,
+  normalizeSnapshotForDiff,
+  snapshotToDiffLines,
+} from "./previewSnapshotDiff.ts";
 import * as McpClientInput from "./McpClientInput.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as McpToolAccess from "./McpToolAccess.ts";
@@ -765,11 +770,23 @@ const registerPreviewSnapshot = Effect.fn("McpHttpServer.registerPreviewSnapshot
   const tool = PreviewSnapshotTool;
   const lastSnapshots = new Map<
     string,
-    { readonly url: string; readonly text: string; readonly lines: ReadonlyArray<string> }
+    {
+      readonly url: string;
+      readonly normalizedText: string;
+      readonly normalizedLines: ReadonlyArray<string>;
+      readonly rawLines: ReadonlyArray<string>;
+      readonly refPrefix: string | null;
+    }
   >();
   const rememberSnapshot = (
     key: string,
-    entry: { readonly url: string; readonly text: string; readonly lines: ReadonlyArray<string> },
+    entry: {
+      readonly url: string;
+      readonly normalizedText: string;
+      readonly normalizedLines: ReadonlyArray<string>;
+      readonly rawLines: ReadonlyArray<string>;
+      readonly refPrefix: string | null;
+    },
   ) => {
     lastSnapshots.delete(key);
     lastSnapshots.set(key, entry);
@@ -864,13 +881,27 @@ const registerPreviewSnapshot = Effect.fn("McpHttpServer.registerPreviewSnapshot
                 ...(screenshotPath === undefined ? {} : { screenshotPath }),
               };
               const bounded = boundSnapshotMetadata(metadata);
-              const cacheKey = `${invocation.thread?.threadId ?? invocation.requestNamespace}:${typeof payload?.tabId === "string" ? payload.tabId : "default"}`;
+              // Include providerSessionId so a fresh context or provider switch always receives a full baseline.
+              const sessionScope =
+                invocation.thread !== undefined
+                  ? `${invocation.thread.threadId}:${invocation.thread.providerSessionId}`
+                  : invocation.requestNamespace;
+              const cacheKey = `${sessionScope}:${typeof payload?.tabId === "string" ? payload.tabId : "default"}`;
               const previous = lastSnapshots.get(cacheKey);
-              const currentLines = snapshotToDiffLines(bounded.value);
+              const currentRefPrefix = extractSnapshotRefPrefix(bounded.value);
+              const normalizedValue =
+                currentRefPrefix !== null ? normalizeSnapshotForDiff(bounded.value) : bounded.value;
+              const normalizedText =
+                normalizedValue === bounded.value ? bounded.text : encodeJsonText(normalizedValue);
+              const rawLines = snapshotToDiffLines(bounded.value);
+              const normalizedLines =
+                normalizedValue === bounded.value ? rawLines : snapshotToDiffLines(normalizedValue);
               rememberSnapshot(cacheKey, {
                 url: snapshot.url,
-                text: bounded.text,
-                lines: currentLines,
+                normalizedText,
+                normalizedLines,
+                rawLines,
+                refPrefix: currentRefPrefix,
               });
               const wantFull = payload?.full === true;
               const identityText = encodeJsonText({
@@ -889,9 +920,17 @@ const registerPreviewSnapshot = Effect.fn("McpHttpServer.registerPreviewSnapshot
                 includeImage && png
                   ? [{ type: "image" as const, data: png, mimeType: "image/png" as const }]
                   : [];
+              const refPrefixNote =
+                currentRefPrefix !== null && currentRefPrefix !== previous?.refPrefix
+                  ? `Updated ref prefix: ${currentRefPrefix} (replace ${previous?.refPrefix ?? "previous ref prefix"} with ${currentRefPrefix} for aria-ref locators).`
+                  : null;
 
               if (!wantFull && previous !== undefined && previous.url === snapshot.url) {
-                if (previous.text === bounded.text) {
+                if (previous.normalizedText === normalizedText) {
+                  const unchangedText =
+                    refPrefixNote === null
+                      ? SNAPSHOT_UNCHANGED_TEXT
+                      : `${SNAPSHOT_UNCHANGED_TEXT} ${refPrefixNote}`;
                   return new McpSchema.CallToolResult({
                     isError: false,
                     structuredContent: {
@@ -899,18 +938,32 @@ const registerPreviewSnapshot = Effect.fn("McpHttpServer.registerPreviewSnapshot
                       screenshot: metadata.screenshot,
                       ...(screenshotPath === undefined ? {} : { screenshotPath }),
                       unchanged: true,
-                      diff: SNAPSHOT_UNCHANGED_TEXT,
+                      diff: unchangedText,
+                      ...(currentRefPrefix === null ? {} : { refPrefix: currentRefPrefix }),
                       ...(bounded.omitted.length === 0 ? {} : { omitted: bounded.omitted }),
                     },
                     content: [
                       { type: "text", text: identityText },
-                      { type: "text", text: SNAPSHOT_UNCHANGED_TEXT },
+                      { type: "text", text: unchangedText },
                       ...omittedContent,
                       ...imageContent,
                     ],
                   });
                 }
-                const diff = computeCompactUnifiedDiff(previous.lines, currentLines);
+                const rawDiff = computeCompactUnifiedDiff(
+                  previous.normalizedLines,
+                  normalizedLines,
+                  {
+                    previousDisplay: previous.rawLines,
+                    currentDisplay: rawLines,
+                  },
+                );
+                const diff =
+                  rawDiff === null
+                    ? null
+                    : refPrefixNote === null
+                      ? rawDiff
+                      : `# ${refPrefixNote}\n${rawDiff}`;
                 if (diff !== null && utf8Length(diff) < utf8Length(bounded.text)) {
                   return new McpSchema.CallToolResult({
                     isError: false,
@@ -919,6 +972,7 @@ const registerPreviewSnapshot = Effect.fn("McpHttpServer.registerPreviewSnapshot
                       screenshot: metadata.screenshot,
                       ...(screenshotPath === undefined ? {} : { screenshotPath }),
                       diff,
+                      ...(currentRefPrefix === null ? {} : { refPrefix: currentRefPrefix }),
                       ...(bounded.omitted.length === 0 ? {} : { omitted: bounded.omitted }),
                     },
                     content: [

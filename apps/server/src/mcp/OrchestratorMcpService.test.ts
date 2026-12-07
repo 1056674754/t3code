@@ -3319,6 +3319,7 @@ describe("OrchestratorMcpService provider resolution", () => {
             resolvePrimaryRemoteName: () => Effect.succeed("origin"),
             resolveDefaultBranchName: () => Effect.succeed("main"),
             resolveCommit: () => Effect.succeed({ commitSha: "abc123" }),
+            listWorktreePaths: () => Effect.succeed([]),
           }),
         ),
         Layer.provide(
@@ -3509,6 +3510,24 @@ describe("OrchestratorMcpService provider resolution", () => {
             })
             .pipe(Effect.flip);
           assert.equal(updateDenied.code, "capability_denied");
+          // Editing an existing gated task without clearing gateScript also requires full access.
+          const omitGateDenied = yield* mcp
+            .updateScheduledTask(supervisedClient, {
+              scheduledTaskId: existing.id,
+              prompt: "Changed prompt",
+            })
+            .pipe(Effect.flip);
+          assert.equal(omitGateDenied.code, "capability_denied");
+          // Existing worktree paths outside registered project git worktrees are refused.
+          const invalidWorktree = yield* mcp
+            .scheduleTask(fullAccessClient, {
+              projectId,
+              prompt: "Check CI",
+              schedule: { type: "interval", everyMs: 60_000 },
+              workspaceStrategy: { type: "existing_worktree", worktreePath: "/etc" },
+            })
+            .pipe(Effect.flip);
+          assert.equal(invalidWorktree.code, "invalid_request");
           assert.equal(yield* Ref.get(upserted), 0);
 
           yield* mcp.updateScheduledTask(supervisedClient, {
@@ -3528,6 +3547,35 @@ describe("OrchestratorMcpService provider resolution", () => {
             gateScript: "echo hi",
           });
           assert.equal(yield* Ref.get(upserted), 3);
+
+          // Replaying a keyed scheduleTask over an existing gated task requires full access unless clearing gateScript.
+          const created = yield* Ref.make<ReadonlyArray<ScheduledTask>>([]);
+          const mcpReplay = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+            Effect.provide(service([existing], null, upserted, existing, created)),
+          );
+          yield* mcpReplay.scheduleTask(supervisedClient, {
+            projectId,
+            prompt: "Initial prompt",
+            schedule: { type: "interval", everyMs: 60_000 },
+            clientRequestId: "replay-gate",
+          });
+          const replayDenied = yield* mcpReplay
+            .scheduleTask(supervisedClient, {
+              projectId,
+              prompt: "Updated prompt",
+              schedule: { type: "interval", everyMs: 60_000 },
+              clientRequestId: "replay-gate",
+            })
+            .pipe(Effect.flip);
+          assert.equal(replayDenied.code, "capability_denied");
+          yield* mcpReplay.scheduleTask(supervisedClient, {
+            projectId,
+            prompt: "Updated prompt",
+            schedule: { type: "interval", everyMs: 60_000 },
+            clientRequestId: "replay-gate",
+            gateScript: null,
+          });
+          assert.equal(yield* Ref.get(upserted), 5);
         }),
     );
 
@@ -3595,6 +3643,20 @@ describe("OrchestratorMcpService provider resolution", () => {
             modelSelection: escalatedSelection,
           });
           assert.equal(yield* Ref.get(upserted), 3);
+
+          // A pre-policy full-access client/thread clamped by runtimeModeCeiling cannot pick escalated options.
+          const ceilingDenied = yield* mcp
+            .scheduleTask(
+              { ...fullAccessClient, runtimeModeCeiling: "approval-required" },
+              {
+                projectId,
+                prompt: "Check CI",
+                schedule: { type: "interval", everyMs: 60_000 },
+                modelSelection: escalatedSelection,
+              },
+            )
+            .pipe(Effect.flip);
+          assert.equal(ceilingDenied.code, "runtime_mode_escalation_denied");
         }),
     );
   });

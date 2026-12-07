@@ -2,6 +2,7 @@
 import * as NodeCrypto from "node:crypto";
 
 import * as NodePlatformCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
   type ManagedPolicyDocument,
@@ -19,6 +20,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 import * as Tracer from "effect/Tracer";
 
+import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
@@ -106,6 +108,7 @@ const withService = <A, E>(
     readonly sql?: SqlClient.SqlClient;
     readonly workers?: Map<string, Effect.Effect<void>>;
     readonly policy?: ManagedPolicyDocument;
+    readonly enableGateExecution?: boolean;
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -185,6 +188,14 @@ const withService = <A, E>(
         Effect.succeed({ relayHookBaseUrl: options.relayHookBaseUrl ?? null }),
       ),
       ManagedPolicy.layerTest(options.policy),
+      ...(options.enableGateExecution === true
+        ? [
+            NodeServices.layer,
+            Layer.mock(ProjectStore.ProjectStoreV2)({
+              get: () => Effect.succeedSome({ workspaceRoot: process.cwd() } as never),
+            }),
+          ]
+        : []),
     );
     return yield* Effect.gen(function* () {
       const service = yield* ScheduledTaskService.ScheduledTaskService;
@@ -902,4 +913,71 @@ it.effect("checks filters after the signature and max age, and runs only matchin
       ]);
     }),
   ),
+);
+
+it.effect(
+  "marks gate-skipped webhook deliveries as filtered and skips re-running gate on crash recovery",
+  () =>
+    withService(
+      ({ service, launches, sql }) =>
+        Effect.gen(function* () {
+          const { task } = yield* service.upsert(
+            yield* webhookTaskInput({
+              gateScript: "exit 0",
+            }),
+          );
+          yield* waitForSpan(
+            service.triggerWebhook(requestFor(task)),
+            "ScheduledTaskService.runWebhookDelivery",
+          );
+          assert.equal(yield* Queue.size(launches), 0);
+          const { deliveries } = yield* service.listWebhookDeliveries({
+            id: task.id,
+            acceptAnyOutcome: true,
+          });
+          assert.lengthOf(deliveries, 1);
+          assert.equal(deliveries[0]?.outcome, "filtered");
+          assert.equal(deliveries[0]?.error, "Skipped by gate script.");
+
+          // Simulate crash recovery of an already-dispatched 'running' pending row after restart:
+          // even though gateScript exits 0 with empty stdout, recovery must NOT re-run the gate.
+          const deliveryId = "delivery:recovered-running";
+          yield* sql`
+          INSERT INTO scheduled_task_webhook_deliveries (
+            delivery_id, task_id, received_at, method, query, headers_json, body,
+            body_bytes, body_truncated, outcome, signature_verified, missing_fields_json, rendered_prompt, error
+          ) VALUES (
+            ${deliveryId}, ${task.id}, '2026-09-09T00:00:00.000Z', 'POST', '', '{}', '{}',
+            2, 0, 'accepted', 0, '[]', NULL, NULL
+          )
+        `;
+          yield* sql`
+          INSERT INTO scheduled_task_webhook_pending (
+            delivery_id, task_id, coalesce_key, due_at, state, task_json, request_json, delivery_ids_json
+          ) VALUES (
+            ${deliveryId}, ${task.id}, 'k', 0, 'running',
+            ${JSON.stringify(task)},
+            ${JSON.stringify({
+              method: "POST",
+              path: `/api/hooks/${task.id}`,
+              query: "",
+              headers: { "content-type": "application/json" },
+              bodyText: '{"pull_request":{"url":"https://github.com/org/repo/pull/99"}}',
+            })},
+            ${JSON.stringify([deliveryId])}
+          )
+        `;
+          const restartedWorkers = new Map<string, Effect.Effect<void>>();
+          yield* withService(
+            ({ launches: recoveredLaunches }) =>
+              Effect.gen(function* () {
+                yield* restartedWorkers.get("webhook-coalescing")!;
+                const recoveredLaunch = yield* Queue.take(recoveredLaunches);
+                assert.include(recoveredLaunch.initialMessage?.text ?? "", "pull/99");
+              }),
+            { sql, workers: restartedWorkers, enableGateExecution: true },
+          );
+        }),
+      { enableGateExecution: true },
+    ),
 );

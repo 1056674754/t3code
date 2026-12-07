@@ -1,13 +1,17 @@
 import { msg, T, useGT, useLocale, useMessages, Var } from "gt-react-native";
-import { managedCapabilityDenial } from "@t3tools/client-runtime/contract-labels";
+import {
+  managedCapabilityDenial,
+  managedRuntimeModeDenial,
+} from "@t3tools/client-runtime/contract-labels";
 import * as Dialog from "../../components/ui/Dialog";
 import { useAtomValue } from "@effect/atom-react";
 import {
   AuthOrchestrationOperateScope,
+  AuthTerminalOperateScope,
   clampManagedRuntimeMode,
   resolveProjectProviderInstanceEnabled,
 } from "@t3tools/contracts";
-import { readEnvironmentScope } from "../../state/session";
+import { readEnvironmentScope, useEnvironmentScope } from "../../state/session";
 import type {
   EnvironmentId,
   ProjectId,
@@ -44,6 +48,10 @@ import {
   type WebhookFilterDraft,
 } from "@t3tools/client-runtime/scheduled-task-webhook";
 import { scheduledTaskWorktreeBaseRef } from "@t3tools/client-runtime/scheduled-task-worktree";
+import {
+  parseScheduledTaskGateTimeout,
+  selectScheduledTaskGateBadge,
+} from "@t3tools/client-runtime/scheduled-task-gate";
 import { scheduleTimeZoneLabel } from "@t3tools/client-runtime/scheduled-task-time-zone";
 import type { MessageResolver } from "../../i18n/messages";
 import { useRef, useState, type ReactNode } from "react";
@@ -790,9 +798,11 @@ function TaskForm({
   const modelOptions = buildModelOptions(config, null, undefined, draft.projectId);
   // Existing webhook tasks keep the option so they can still switch to a timer.
   const webhookDenial = managedCapabilityDenial(config?.managedPolicy, "webhookTasks", m);
+  const fullAccessDenial = managedRuntimeModeDenial(config?.managedPolicy, "full-access", m);
   const canOperate = useAtomValue(
     serverEnvironment.upsertScheduledTask.permissionAtom(environmentId),
   );
+  const canOperateTerminal = useEnvironmentScope(environmentId, AuthTerminalOperateScope);
   const upsert = useAtomCommand(serverEnvironment.upsertScheduledTask, {
     label: "scheduled task upsert",
     reportFailure: false,
@@ -819,6 +829,16 @@ function TaskForm({
     config?.environment.capabilities.oneTimeSchedules === true ||
     draft.task?.schedule.type === "once";
   const offersThreadModes = config?.environment.capabilities.scheduledTaskThreadModes === true;
+  const offersGateScripts = config?.environment.capabilities.scheduledTaskGateScripts === true;
+  const effectiveRuntimeMode =
+    clampManagedRuntimeMode(config?.managedPolicy, draft.runtimeMode) ?? draft.runtimeMode;
+  const effectiveInteractionMode = draft.task?.interactionMode ?? "default";
+  const canEditGateScript =
+    offersGateScripts &&
+    canOperateTerminal &&
+    fullAccessDenial === undefined &&
+    effectiveRuntimeMode === "full-access" &&
+    effectiveInteractionMode === "default";
   const save = async () => {
     const current = readEditor();
     if (!current || current.environmentId !== environmentId) return;
@@ -869,14 +889,13 @@ function TaskForm({
       );
       return;
     }
-    const gateTimeoutRaw = draft.gateTimeoutSeconds.trim();
-    const gateTimeoutSeconds = gateTimeoutRaw ? Number(gateTimeoutRaw) : null;
-    if (
-      gateTimeoutSeconds !== null &&
-      (!Number.isInteger(gateTimeoutSeconds) ||
-        gateTimeoutSeconds < MIN_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS ||
-        gateTimeoutSeconds > MAX_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS)
-    ) {
+    const trimmedGateScript = draft.gateScript.trim();
+    const canSubmitGateScript =
+      canEditGateScript && readEnvironmentScope(environmentId, AuthTerminalOperateScope);
+    const gateTimeoutSeconds = canSubmitGateScript
+      ? parseScheduledTaskGateTimeout(trimmedGateScript, draft.gateTimeoutSeconds)
+      : null;
+    if (canSubmitGateScript && gateTimeoutSeconds === undefined) {
       Dialog.alert(
         gt`Invalid gate timeout`,
         gt`Enter whole seconds from ${{ min: MIN_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS }} to ${{ max: MAX_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS }}, or leave it blank.`,
@@ -923,11 +942,16 @@ function TaskForm({
                 startFromOrigin: draft.startFromOrigin,
               },
       // Tasks have no mode picker; a mode above the administrator's ceiling is refused.
-      runtimeMode:
-        clampManagedRuntimeMode(config?.managedPolicy, draft.runtimeMode) ?? draft.runtimeMode,
-      interactionMode: draft.task?.interactionMode ?? "default",
-      gateScript: draft.gateScript.trim() || null,
-      gateTimeoutSeconds,
+      runtimeMode: effectiveRuntimeMode,
+      interactionMode: effectiveInteractionMode,
+      ...(canSubmitGateScript
+        ? {
+            gateScript: trimmedGateScript || null,
+            gateTimeoutSeconds,
+          }
+        : offersGateScripts && trimmedGateScript === "" && draft.task?.gateScript != null
+          ? { gateScript: null, gateTimeoutSeconds: null }
+          : {}),
       creationSource: draft.task?.creationSource ?? "mobile",
     };
     submissionPending.current = true;
@@ -1000,18 +1024,46 @@ function TaskForm({
             onChange={(title) => setDraft((current) => ({ ...current, title }))}
           />
           {promptField}
-          <FormField
-            label={gt`Zero-token gate script (optional)`}
-            disabled={saving}
-            multiline
-            borderTop
-            value={draft.gateScript}
-            // oxlint-disable-next-line t3code/no-untranslated-copy -- example shell command
-            placeholder={`gh run list --limit 1 --json conclusion -q '.[0].conclusion | select(. != "success")'`}
-            helper={gt`Exit 0 with empty output skips the run (0 tokens). JSON written to T3_GATE_STATE_FILE persists across ticks.`}
-            onChange={(gateScript) => setDraft((current) => ({ ...current, gateScript }))}
-          />
-          {draft.gateScript.trim() ? (
+          {offersGateScripts && (canEditGateScript || draft.gateScript.trim() !== "") ? (
+            <>
+              <FormField
+                label={gt`Zero-token gate script (optional)`}
+                disabled={saving || !canEditGateScript}
+                multiline
+                borderTop
+                value={draft.gateScript}
+                // oxlint-disable-next-line t3code/no-untranslated-copy -- example shell command
+                placeholder={`gh run list --limit 1 --json conclusion -q '.[0].conclusion | select(. != "success")'`}
+                helper={gt`Exit 0 with empty output skips the run (0 tokens). JSON written to T3_GATE_STATE_FILE persists across ticks.`}
+                onChange={(gateScript) => setDraft((current) => ({ ...current, gateScript }))}
+              />
+              {!canEditGateScript && draft.gateScript.trim() !== "" ? (
+                <View className="gap-2 border-t border-border-subtle px-4 py-3">
+                  {fullAccessDenial !== undefined ? (
+                    <Text className="text-sm text-danger-foreground">{fullAccessDenial}</Text>
+                  ) : null}
+                  {canOperate ? (
+                    <View className="flex-row">
+                      <Button
+                        label={gt`Clear gate script`}
+                        tone="secondary"
+                        size="compact"
+                        disabled={saving}
+                        onPress={() =>
+                          setDraft((current) => ({
+                            ...current,
+                            gateScript: "",
+                            gateTimeoutSeconds: "",
+                          }))
+                        }
+                      />
+                    </View>
+                  ) : null}
+                </View>
+              ) : null}
+            </>
+          ) : null}
+          {canEditGateScript && draft.gateScript.trim() ? (
             <FormField
               label={gt`Gate timeout (seconds, ${{ min: MIN_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS }}–${{ max: MAX_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS }})`}
               disabled={saving}
@@ -1706,6 +1758,7 @@ function EnvironmentTasks({
         </Text>
       ) : (
         visibleTasks?.map((task, index) => {
+          const gateBadge = selectScheduledTaskGateBadge(task);
           const gateLabel = formatScheduledTaskGateStatus(task, m);
           return (
             <View
@@ -1738,14 +1791,14 @@ function EnvironmentTasks({
                   <View className="flex-row">
                     <View
                       className={
-                        task.lastGateOutcome === "failed"
+                        gateBadge?.kind === "failed"
                           ? "rounded-full border border-danger-foreground/30 bg-danger-foreground/10 px-2 py-0.5"
                           : "rounded-full border border-border-subtle bg-card px-2 py-0.5"
                       }
                     >
                       <Text
                         className={
-                          task.lastGateOutcome === "failed"
+                          gateBadge?.kind === "failed"
                             ? "text-xs text-danger-foreground"
                             : "text-xs text-foreground-muted"
                         }
@@ -1755,6 +1808,13 @@ function EnvironmentTasks({
                       </Text>
                     </View>
                   </View>
+                ) : null}
+                {gateBadge?.kind === "failed" &&
+                gateBadge.preview !== null &&
+                gateBadge.preview !== task.lastRunError ? (
+                  <Text className="text-sm text-danger-foreground" numberOfLines={2}>
+                    {gateBadge.preview}
+                  </Text>
                 ) : null}
                 {task.blockedByPolicy ? (
                   <Text className="text-sm text-foreground-muted" numberOfLines={2}>

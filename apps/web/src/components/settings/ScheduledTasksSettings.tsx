@@ -1,5 +1,8 @@
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
-import { managedCapabilityDenial } from "@t3tools/client-runtime/contract-labels";
+import {
+  managedCapabilityDenial,
+  managedRuntimeModeDenial,
+} from "@t3tools/client-runtime/contract-labels";
 import { useAtomValue } from "@effect/atom-react";
 import { connectionStatusTitle } from "@t3tools/client-runtime/connection";
 import { AsyncResult } from "effect/reactivity";
@@ -36,6 +39,10 @@ import {
   type WebhookFilterDraft,
 } from "@t3tools/client-runtime/scheduled-task-webhook";
 import { scheduleTimeZoneLabel } from "@t3tools/client-runtime/scheduled-task-time-zone";
+import {
+  parseScheduledTaskGateTimeout,
+  selectScheduledTaskGateBadge,
+} from "@t3tools/client-runtime/scheduled-task-gate";
 import { scheduledTaskWorktreeBaseRef } from "@t3tools/client-runtime/scheduled-task-worktree";
 import {
   DEFAULT_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS,
@@ -87,11 +94,15 @@ import { useAtomCommand } from "../../state/use-atom-command";
 import { WorktreeBaseBranchPicker } from "../WorktreeBaseBranchPicker";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import { ConnectionStatusDot, connectionPhaseDotClassName } from "../ConnectionStatusDot";
-import { AuthOrchestrationOperateScope, clampManagedRuntimeMode } from "@t3tools/contracts";
+import {
+  AuthOrchestrationOperateScope,
+  AuthTerminalOperateScope,
+  clampManagedRuntimeMode,
+} from "@t3tools/contracts";
 import { resolvePastedPath } from "@t3tools/shared/path";
 import { useManagedPolicy } from "~/state/managedPolicy";
 import { ManagedNotice } from "../ManagedPolicy";
-import { readEnvironmentScope } from "~/state/session";
+import { readEnvironmentScope, useEnvironmentScope } from "~/state/session";
 import { useSettingsScope } from "./SettingsScopeContext";
 import { EnvironmentRow, useEnvironmentTransportLabel } from "./EnvironmentRow";
 import { SettingsGroup } from "./SettingsGroup";
@@ -802,6 +813,7 @@ function ScheduledTaskRow({
   const [busy, setBusy] = useState(false);
   const [deliveriesOpen, setDeliveriesOpen] = useState(false);
   const isWebhook = task.schedule.type === "webhook";
+  const gateBadge = selectScheduledTaskGateBadge(task);
   const toggle = useAtomCommand(serverEnvironment.setScheduledTaskEnabled, {
     label: "scheduled task enabled",
   });
@@ -873,27 +885,37 @@ function ScheduledTaskRow({
               {messages(RUN_STATUS_LABELS[task.lastRunStatus])}
             </Badge>
           ) : null}
-          {task.gateScript ? (
+          {gateBadge !== null ? (
             <Badge
               variant={
-                task.lastGateOutcome === "failed"
+                gateBadge.kind === "failed"
                   ? "error"
-                  : task.lastGateOutcome === "triggered"
+                  : gateBadge.kind === "triggered"
                     ? "info"
                     : "outline"
               }
             >
-              {task.lastGateOutcome === "failed"
+              {gateBadge.kind === "failed"
                 ? gt`Gate failed`
-                : (task.gateSkippedCount ?? 0) > 0
-                  ? gt`Skipped ${{ count: task.gateSkippedCount ?? 0 }}× (0 tokens)`
-                  : task.lastGateOutcome === "triggered"
+                : gateBadge.kind === "skipped"
+                  ? gt`Skipped ${{ count: gateBadge.skippedCount }}× (0 tokens)`
+                  : gateBadge.kind === "triggered"
                     ? gt`Gate triggered`
                     : gt`Gate active`}
             </Badge>
           ) : null}
           {task.threadId !== null && scheduledTaskThreadMode(task) !== "new_thread" ? (
             <ScheduledTaskThreadLink environmentId={environmentId} threadId={task.threadId} />
+          ) : null}
+          {gateBadge?.kind === "failed" &&
+          gateBadge.preview !== null &&
+          gateBadge.preview !== task.lastRunError ? (
+            <SharedTooltipTrigger
+              render={<span className="line-clamp-2 text-destructive" />}
+              label={gateBadge.preview}
+            >
+              {gateBadge.preview}
+            </SharedTooltipTrigger>
           ) : null}
           {task.lastRunError ? <span className="text-destructive">{task.lastRunError}</span> : null}
         </div>
@@ -1508,6 +1530,8 @@ function ScheduledTaskEditorForm({
     task?.schedule.type === "once";
   const offersThreadModes =
     environment?.serverConfig?.environment.capabilities.scheduledTaskThreadModes === true;
+  const offersGateScripts =
+    environment?.serverConfig?.environment.capabilities.scheduledTaskGateScripts === true;
   const connected =
     environment?.connection.phase === "connected" && environment.serverConfig !== null;
   const tasksQuery = useEnvironmentQuery(
@@ -1526,14 +1550,13 @@ function ScheduledTaskEditorForm({
   const canOperate = useAtomValue(
     serverEnvironment.upsertScheduledTask.permissionAtom(environmentId),
   );
+  const canOperateTerminal = useEnvironmentScope(environmentId, AuthTerminalOperateScope);
   const upsertTask = useAtomCommand(serverEnvironment.upsertScheduledTask, {
     label: "scheduled task upsert",
   });
-  const webhookDenial = managedCapabilityDenial(
-    useManagedPolicy(environmentId),
-    "webhookTasks",
-    messages,
-  );
+  const managedPolicy = useManagedPolicy(environmentId);
+  const webhookDenial = managedCapabilityDenial(managedPolicy, "webhookTasks", messages);
+  const fullAccessDenial = managedRuntimeModeDenial(managedPolicy, "full-access", messages);
   const [draft, setDraft] = useState<DraftState>(() =>
     task
       ? taskToDraft(task)
@@ -1542,6 +1565,14 @@ function ScheduledTaskEditorForm({
           projectId: defaultScheduledTaskProjectId(scopedProjects, scope),
         },
   );
+  const effectiveRuntimeMode =
+    clampManagedRuntimeMode(managedPolicy, draft.runtimeMode) ?? draft.runtimeMode;
+  const canEditGateScript =
+    offersGateScripts &&
+    canOperateTerminal &&
+    fullAccessDenial === undefined &&
+    effectiveRuntimeMode === "full-access" &&
+    draft.interactionMode === "default";
   // Pinned first. The chosen project stays listed after it is archived.
   const projects = scopedProjects
     .filter(
@@ -1690,6 +1721,19 @@ function ScheduledTaskEditorForm({
               baseRef: worktreeBaseRef,
               startFromOrigin: draft.startFromOrigin,
             };
+    const trimmedGateScript = draft.gateScript.trim();
+    const canSubmitGateScript =
+      canEditGateScript && readEnvironmentScope(environmentId, AuthTerminalOperateScope);
+    const parsedGateTimeout = canSubmitGateScript
+      ? parseScheduledTaskGateTimeout(trimmedGateScript, draft.gateTimeoutSeconds)
+      : null;
+    if (canSubmitGateScript && parsedGateTimeout === undefined) {
+      reportFailure(
+        gt`Invalid gate timeout`,
+        gt`Enter whole seconds from ${{ min: MIN_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS }} to ${{ max: MAX_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS }}, or leave it blank.`,
+      );
+      return;
+    }
     const input: ScheduledTaskUpsertInput = {
       ...(draft.editingId ? { id: draft.editingId as ScheduledTaskId, requireExisting: true } : {}),
       title: draft.title.trim(),
@@ -1703,14 +1747,16 @@ function ScheduledTaskEditorForm({
       workspaceStrategy,
       modelSelection: selection,
       // Tasks have no mode picker; a mode above the administrator's ceiling would fail every run.
-      runtimeMode:
-        clampManagedRuntimeMode(environment?.serverConfig?.managedPolicy, draft.runtimeMode) ??
-        draft.runtimeMode,
+      runtimeMode: effectiveRuntimeMode,
       interactionMode: draft.interactionMode,
-      gateScript: draft.gateScript.trim() || null,
-      gateTimeoutSeconds: draft.gateTimeoutSeconds.trim()
-        ? Number(draft.gateTimeoutSeconds.trim())
-        : null,
+      ...(canSubmitGateScript
+        ? {
+            gateScript: trimmedGateScript || null,
+            gateTimeoutSeconds: parsedGateTimeout,
+          }
+        : offersGateScripts && trimmedGateScript === "" && task?.gateScript != null
+          ? { gateScript: null, gateTimeoutSeconds: null }
+          : {}),
       creationSource: "web",
     };
     // Lock before React renders, and keep successful creates locked until the form closes.
@@ -1960,30 +2006,57 @@ function ScheduledTaskEditorForm({
             />
           </Field>
 
-          <Field
-            label={gt`Zero-token gate script`}
-            hint={gt`optional`}
-            htmlFor="scheduled-task-gate-script"
-          >
-            <Textarea
-              id="scheduled-task-gate-script"
-              className="max-h-36 overflow-y-auto"
-              // oxlint-disable-next-line t3code/no-untranslated-copy -- example shell command
-              placeholder={`gh run list --limit 1 --json conclusion -q '.[0].conclusion | select(. != "success")'`}
-              value={draft.gateScript}
-              onChange={(event) =>
-                setDraft((current) => ({ ...current, gateScript: event.target.value }))
-              }
-            />
-            <p className="text-xs text-muted-foreground">
-              <T>
-                Shell command run before waking the model. Exit 0 with empty output skips the run (0
-                tokens); JSON written to <code>T3_GATE_STATE_FILE</code> persists across ticks.
-              </T>
-            </p>
-          </Field>
+          {offersGateScripts && (canEditGateScript || draft.gateScript.trim() !== "") ? (
+            <Field
+              label={gt`Zero-token gate script`}
+              hint={gt`optional`}
+              htmlFor="scheduled-task-gate-script"
+            >
+              <Textarea
+                id="scheduled-task-gate-script"
+                className="max-h-36 overflow-y-auto"
+                disabled={saving || !canEditGateScript}
+                // oxlint-disable-next-line t3code/no-untranslated-copy -- example shell command
+                placeholder={`gh run list --limit 1 --json conclusion -q '.[0].conclusion | select(. != "success")'`}
+                value={draft.gateScript}
+                onChange={(event) =>
+                  setDraft((current) => ({ ...current, gateScript: event.target.value }))
+                }
+              />
+              <p className="text-xs text-muted-foreground">
+                <T>
+                  Shell command run before waking the model. Exit 0 with empty output skips the run
+                  (0 tokens); JSON written to <code>T3_GATE_STATE_FILE</code> persists across ticks.
+                </T>
+              </p>
+              {!canEditGateScript && draft.gateScript.trim() !== "" ? (
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  {fullAccessDenial !== undefined ? (
+                    <p className="text-xs text-destructive">{fullAccessDenial}</p>
+                  ) : null}
+                  {canOperate ? (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={saving}
+                      onClick={() =>
+                        setDraft((current) => ({
+                          ...current,
+                          gateScript: "",
+                          gateTimeoutSeconds: "",
+                        }))
+                      }
+                    >
+                      {gt`Clear gate script`}
+                    </Button>
+                  ) : null}
+                </div>
+              ) : null}
+            </Field>
+          ) : null}
 
-          {draft.gateScript.trim() ? (
+          {canEditGateScript && draft.gateScript.trim() ? (
             <Field
               label={gt`Gate timeout`}
               hint={gt`seconds, ${{ min: MIN_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS }}–${{ max: MAX_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS }}`}
@@ -1993,6 +2066,7 @@ function ScheduledTaskEditorForm({
                 id="scheduled-task-gate-timeout"
                 type="number"
                 nativeInput
+                disabled={saving}
                 min={MIN_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS}
                 max={MAX_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS}
                 placeholder={String(DEFAULT_SCHEDULED_TASK_GATE_TIMEOUT_SECONDS)}

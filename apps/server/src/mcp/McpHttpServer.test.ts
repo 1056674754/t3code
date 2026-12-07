@@ -2221,3 +2221,108 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
+
+it.effect(
+  "normalizes server-browser ref generations when diffing snapshots and isolates baselines per providerSessionId",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const server = yield* McpServer.McpServer;
+        const broker = yield* PreviewAutomationBroker.PreviewAutomationBroker;
+        const connected = yield* Deferred.make<void>();
+        const png =
+          "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=";
+        const makeTree = (gen: number, extraLine?: string) =>
+          [
+            ...Array.from(
+              { length: 20 },
+              (_, i) => `- button "Item ${i}" [ref=t3-abcd1234-${gen}-e${i + 1}]`,
+            ),
+            ...(extraLine ? [extraLine] : []),
+          ].join("\n");
+        const responses = [
+          {
+            ...snapshotResult,
+            title: "Dashboard",
+            visibleText: "Item 0\nItem 1\nItem 2",
+            accessibilityTree: makeTree(1),
+            screenshot: { mimeType: "image/png", data: png, width: 1, height: 1 },
+          },
+          // Same page, incremented ref generation -> unchanged with updated refPrefix.
+          {
+            ...snapshotResult,
+            title: "Dashboard",
+            visibleText: "Item 0\nItem 1\nItem 2",
+            accessibilityTree: makeTree(2),
+            screenshot: { mimeType: "image/png", data: png, width: 1, height: 1 },
+          },
+          // One line added with incremented ref generation -> compact diff with live gen-3 ref.
+          {
+            ...snapshotResult,
+            title: "Dashboard",
+            visibleText: "Item 0\nItem 1\nItem 2",
+            accessibilityTree: makeTree(3, '- status "Saved" [ref=t3-abcd1234-3-e21]'),
+            screenshot: { mimeType: "image/png", data: png, width: 1, height: 1 },
+          },
+          // Different providerSessionId -> cache miss, full baseline snapshot.
+          {
+            ...snapshotResult,
+            title: "Dashboard",
+            visibleText: "Item 0\nItem 1\nItem 2",
+            accessibilityTree: makeTree(4, '- status "Saved" [ref=t3-abcd1234-4-e21]'),
+            screenshot: { mimeType: "image/png", data: png, width: 1, height: 1 },
+          },
+        ];
+        let requestIndex = 0;
+        const events = yield* broker.connect({ clientId: "mcp-diff-gen-client", environmentId });
+        yield* Stream.runForEach(events, (event) => {
+          if (event.type === "connected") return Deferred.succeed(connected, undefined);
+          const next = responses[requestIndex++]!;
+          return broker.respond({
+            clientId: "mcp-diff-gen-client",
+            connectionId: event.connectionId,
+            requestId: event.request.requestId,
+            ok: true,
+            result: next,
+          });
+        }).pipe(Effect.forkScoped);
+        yield* Deferred.await(connected);
+
+        const callForSession = (providerSessionId: string) =>
+          server.callTool({ name: "preview_snapshot", arguments: { tabId: alternateTabId } }).pipe(
+            Effect.provideService(McpInvocationContext.McpInvocationContext, {
+              ...invocation,
+              thread: { ...invocation.thread, providerSessionId },
+            }),
+            Effect.provideService(McpSchema.McpServerClient, client),
+          );
+
+        const first = yield* callForSession("session-a");
+        expect(first.structuredContent).toMatchObject({
+          accessibilityTree: expect.stringContaining("[ref=t3-abcd1234-1-e1]"),
+        });
+
+        const second = yield* callForSession("session-a");
+        expect(second.structuredContent).toMatchObject({
+          unchanged: true,
+          refPrefix: "t3-abcd1234-2-",
+          diff: expect.stringContaining("No changes since last snapshot."),
+        });
+        expect((second.structuredContent as { diff: string }).diff).toContain("t3-abcd1234-2-");
+
+        const third = yield* callForSession("session-a");
+        const thirdStructured = third.structuredContent as { diff: string; refPrefix: string };
+        expect(thirdStructured.refPrefix).toBe("t3-abcd1234-3-");
+        expect(thirdStructured.diff).toContain('+- status "Saved" [ref=t3-abcd1234-3-e21]');
+        // Unchanged lines must not be false-diffed as deletions/insertions.
+        expect(thirdStructured.diff).not.toContain('+- button "Item 0"');
+
+        const freshSession = yield* callForSession("session-b");
+        expect(freshSession.structuredContent).not.toHaveProperty("unchanged");
+        expect(freshSession.structuredContent).not.toHaveProperty("diff");
+        expect(freshSession.structuredContent).toMatchObject({
+          accessibilityTree: expect.stringContaining("[ref=t3-abcd1234-4-e21]"),
+        });
+      }),
+    ).pipe(Effect.provide(layerTest)),
+);

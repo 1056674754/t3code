@@ -2690,6 +2690,14 @@ const subagentDeviceInstructions: HookCallback = () =>
     },
   });
 
+const makeSubagentDeviceInstructionsHook = (
+  shouldInject: boolean | (() => boolean),
+): HookCallback =>
+  typeof shouldInject === "function"
+    ? (input, toolUseId, options) =>
+        shouldInject() ? subagentDeviceInstructions(input, toolUseId, options) : Promise.resolve({})
+    : subagentDeviceInstructions;
+
 export function makeClaudeQueryOptions(input: {
   readonly modelSelection: ModelSelection;
   readonly modelCatalog?: ClaudeModelCatalog;
@@ -2710,7 +2718,7 @@ export function makeClaudeQueryOptions(input: {
   /** The thread's T3 MCP session holds the `device` capability. */
   readonly deviceToolsAvailable?: boolean;
   /** Opt in to injecting device instructions on native `SubagentStart` hooks. */
-  readonly includeSubagentDeviceInstructions?: boolean;
+  readonly includeSubagentDeviceInstructions?: boolean | (() => boolean);
   readonly tools?: ClaudeAgentSdkQueryTools;
   readonly allowedTools?: ReadonlyArray<string>;
   readonly disallowedTools?: ReadonlyArray<string>;
@@ -2814,7 +2822,10 @@ export function makeClaudeQueryOptions(input: {
           },
         } as ClaudeSdkSettings);
   const deviceInstructions = input.mcpServers !== undefined && input.deviceToolsAvailable === true;
-  const subagentDeviceHook = deviceInstructions && input.includeSubagentDeviceInstructions === true;
+  const subagentDeviceHook =
+    deviceInstructions &&
+    (input.includeSubagentDeviceInstructions === true ||
+      typeof input.includeSubagentDeviceInstructions === "function");
   const agentFeedback = input.mcpServers === undefined ? "off" : (input.agentFeedback ?? "off");
   const options: ClaudeAgentSdkQueryOptions = {
     model: compiledSelection.apiModelId,
@@ -2889,7 +2900,17 @@ export function makeClaudeQueryOptions(input: {
       ? {
           hooks: {
             ...(subagentDeviceHook
-              ? { SubagentStart: [{ hooks: [subagentDeviceInstructions] }] }
+              ? {
+                  SubagentStart: [
+                    {
+                      hooks: [
+                        makeSubagentDeviceInstructionsHook(
+                          input.includeSubagentDeviceInstructions!,
+                        ),
+                      ],
+                    },
+                  ],
+                }
               : {}),
             ...(input.onStop === undefined ? {} : { Stop: [{ hooks: [input.onStop] }] }),
           },
@@ -6939,6 +6960,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             current.has(nativeThreadId) ? current : new Set(current).add(nativeThreadId),
           );
         const pdfBudgets = new Map<string, ReturnType<typeof makeClaudeAttachmentBudget>>();
+        // Latch once true per native session so follow-up turns never flip systemPrompt or subagent hooks off.
+        const deviceInstructionsLatchedThreads = new Set<string>();
+        const subagentDeviceHookLatchedThreads = new Set<string>();
         // Digests of MCP app notes already in each native session's history, by key. Cleared when it
         // compacts; persisted in native metadata so a restarted server does not resend them.
         const deliveredAppContext = new Map<string, ReadonlyMap<string, string>>();
@@ -14743,6 +14767,28 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           queryPolicy: Effect.Success<ReturnType<typeof queryPolicyForTurn>>,
         ) {
           const mcpSession = yield* mcpSessions.read(turnInput.threadId);
+          const hasDeviceCapability = mcpSession?.capabilities?.has("device") === true;
+          const deviceToolsAvailable =
+            (hasDeviceCapability && deviceInstructionsLatchedThreads.has(nativeThreadId)) ||
+            shouldIncludeDeviceInstructions({
+              hasDeviceCapability,
+              isSubagent: turnInput.appThread.lineage.relationshipToParent === "subagent",
+              taskText: turnInput.message.text,
+              title: turnInput.appThread.title,
+            });
+          if (deviceToolsAvailable) {
+            deviceInstructionsLatchedThreads.add(nativeThreadId);
+          }
+          if (
+            shouldIncludeDeviceInstructions({
+              hasDeviceCapability,
+              isSubagent: true,
+              taskText: turnInput.message.text,
+              title: turnInput.appThread.title,
+            })
+          ) {
+            subagentDeviceHookLatchedThreads.add(nativeThreadId);
+          }
           // Claude Code defers its goal Stop hook only for its own background tasks, so a goal
           // re-prompts in a loop while T3 work that will wake this thread is still running.
           const onStop: HookCallback = () =>
@@ -15025,12 +15071,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             ...(mcpOverrides.mcpServers === undefined
               ? {}
               : { mcpServers: mcpOverrides.mcpServers }),
-            deviceToolsAvailable: shouldIncludeDeviceInstructions({
-              hasDeviceCapability: mcpSession?.capabilities?.has("device") === true,
-              isSubagent: turnInput.appThread.lineage.relationshipToParent === "subagent",
-              taskText: turnInput.message.text,
-              title: turnInput.appThread.title,
-            }),
+            deviceToolsAvailable,
+            includeSubagentDeviceInstructions: () =>
+              subagentDeviceHookLatchedThreads.has(nativeThreadId),
             permissionMode: queryPolicy.permissionMode,
             ...(queryPolicy.allowDangerouslySkipPermissions === undefined
               ? {}

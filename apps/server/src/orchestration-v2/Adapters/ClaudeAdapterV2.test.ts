@@ -737,7 +737,7 @@ describe("ClaudeAdapterV2 T3 tool instructions", () => {
   const options = (input: {
     readonly mcp: boolean;
     readonly deviceToolsAvailable: boolean;
-    readonly includeSubagentDeviceInstructions?: boolean;
+    readonly includeSubagentDeviceInstructions?: boolean | (() => boolean);
     readonly agentFeedback?: "off" | "on-request" | "auto";
   }) =>
     ClaudeAdapterV2.makeClaudeQueryOptions({
@@ -817,6 +817,42 @@ describe("ClaudeAdapterV2 T3 tool instructions", () => {
       ),
       "t3_feedback",
     );
+    // Dynamic predicate gates SubagentStart injection live without reopening the Claude process.
+    let active = false;
+    const dynamicOptions = options({
+      mcp: true,
+      deviceToolsAvailable: true,
+      includeSubagentDeviceInstructions: () => active,
+    });
+    const runDynamicHooks = () =>
+      Promise.all(
+        (dynamicOptions.hooks?.SubagentStart ?? []).flatMap((matcher) =>
+          matcher.hooks.map((hook) =>
+            hook(
+              {
+                hook_event_name: "SubagentStart",
+                agent_id: "agent-2",
+                agent_type: "general-purpose",
+                session_id: "native-thread-claude-devices",
+                transcript_path: "/transcript.jsonl",
+                cwd: "/workspace",
+              },
+              undefined,
+              { signal: new AbortController().signal },
+            ),
+          ),
+        ),
+      );
+    assert.deepEqual(await runDynamicHooks(), [{}]);
+    active = true;
+    assert.deepEqual(await runDynamicHooks(), [
+      {
+        hookSpecificOutput: {
+          hookEventName: "SubagentStart",
+          additionalContext: T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH,
+        },
+      },
+    ]);
   });
 });
 

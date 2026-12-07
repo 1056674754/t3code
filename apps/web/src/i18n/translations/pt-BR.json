@@ -18973,6 +18973,14 @@
   "5c0fceefa6b12b2c": "Este ambiente roda uma versão antiga do T3 Code. Atualize-o para agendar uma tarefa única ou escolha outro agendamento.",
   "99799e968e7056d2": "O caminho do checkout é obrigatório",
   "cab08d42617e77cc": "Informe o caminho do checkout em que executar.",
+  "594ebd2dd5148571": "Tempo limite do gate inválido",
+  "e378d039aff3e652": [
+    "Informe segundos inteiros de ",
+    ["min"],
+    " a ",
+    ["max"],
+    " ou deixe em branco."
+  ],
   "e9cb2528597b7ea5": "Não foi possível salvar a tarefa agendada",
   "9c285087ff3b7120": "Editar tarefa",
   "0bb229440fb631b5": "Nova tarefa",
@@ -18985,6 +18993,7 @@
   "e5e19dc51cb59522": "O que o agente deve fazer a cada execução?",
   "9667350e243c260a": "Script de gate sem tokens",
   "fd57ce952a2aa416": "opcional",
+  "beec0ed021d5f8fd": "Limpar script de gate",
   "dd3f1fcb77acd9f5": "Tempo limite do gate",
   "e67a7b7982e15fc2": ["segundos, ", ["min"], "–", ["max"]],
   "01782108a7ae1111": [
@@ -21200,14 +21209,6 @@
   "8717a38de691b3cc": "Escolha uma data e um horário.",
   "445228987d55156c": "Esse horário não existe no seu fuso horário.",
   "d06cdbf2d15062e4": "Escolha um horário.",
-  "594ebd2dd5148571": "Tempo limite do gate inválido",
-  "e378d039aff3e652": [
-    "Informe segundos inteiros de ",
-    ["min"],
-    " a ",
-    ["max"],
-    " ou deixe em branco."
-  ],
   "cc10e21581cfcf1b": "Limite de idade inválido",
   "7e3fe38a53ce718a": ["Informe minutos inteiros de 1 a ", ["max"], " ou deixe em branco."],
   "6c71c50dd1924719": "A chave de requisição duplicada deve conter um placeholder de requisição válido.",

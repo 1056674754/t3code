@@ -18729,6 +18729,14 @@
   "5c0fceefa6b12b2c": "This environment runs an older T3 Code. Update it to schedule a one-time task, or pick another schedule.",
   "99799e968e7056d2": "Checkout path is required",
   "cab08d42617e77cc": "Enter the path of the checkout to run in.",
+  "594ebd2dd5148571": "Invalid gate timeout",
+  "e378d039aff3e652": [
+    "Enter whole seconds from ",
+    ["min"],
+    " to ",
+    ["max"],
+    ", or leave it blank."
+  ],
   "e9cb2528597b7ea5": "Could not save scheduled task",
   "9c285087ff3b7120": "Edit task",
   "0bb229440fb631b5": "New task",
@@ -18741,6 +18749,7 @@
   "e5e19dc51cb59522": "What should the agent do each time this runs?",
   "9667350e243c260a": "Zero-token gate script",
   "fd57ce952a2aa416": "optional",
+  "beec0ed021d5f8fd": "Clear gate script",
   "dd3f1fcb77acd9f5": "Gate timeout",
   "e67a7b7982e15fc2": ["seconds, ", ["min"], "–", ["max"]],
   "01782108a7ae1111": [
@@ -20922,14 +20931,6 @@
   "8717a38de691b3cc": "Pick a date and time.",
   "445228987d55156c": "That time does not exist in your time zone.",
   "d06cdbf2d15062e4": "Pick a time.",
-  "594ebd2dd5148571": "Invalid gate timeout",
-  "e378d039aff3e652": [
-    "Enter whole seconds from ",
-    ["min"],
-    " to ",
-    ["max"],
-    ", or leave it blank."
-  ],
   "cc10e21581cfcf1b": "Invalid age limit",
   "7e3fe38a53ce718a": ["Enter whole minutes from 1 to ", ["max"], ", or leave it blank."],
   "6c71c50dd1924719": "Duplicate request key must contain a valid request placeholder.",

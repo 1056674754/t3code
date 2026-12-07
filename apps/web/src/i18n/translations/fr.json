@@ -19047,6 +19047,14 @@
   "5c0fceefa6b12b2c": "Cet environnement exécute une ancienne version de T3 Code. Mettez-le à jour pour planifier une tâche ponctuelle, ou choisissez une autre planification.",
   "99799e968e7056d2": "Le chemin du checkout est requis",
   "cab08d42617e77cc": "Saisissez le chemin du checkout où exécuter la tâche.",
+  "594ebd2dd5148571": "Délai du contrôle invalide",
+  "e378d039aff3e652": [
+    "Saisissez un nombre entier de secondes entre ",
+    ["min"],
+    " et ",
+    ["max"],
+    ", ou laissez vide."
+  ],
   "e9cb2528597b7ea5": "Impossible d’enregistrer la tâche planifiée",
   "9c285087ff3b7120": "Modifier la tâche",
   "0bb229440fb631b5": "Nouvelle tâche",
@@ -19059,6 +19067,7 @@
   "e5e19dc51cb59522": "Que doit faire l’agent à chaque exécution ?",
   "9667350e243c260a": "Script de contrôle sans token",
   "fd57ce952a2aa416": "facultatif",
+  "beec0ed021d5f8fd": "Effacer le script de contrôle",
   "dd3f1fcb77acd9f5": "Délai du contrôle",
   "e67a7b7982e15fc2": ["secondes, ", ["min"], "–", ["max"]],
   "01782108a7ae1111": [
@@ -21288,14 +21297,6 @@
   "8717a38de691b3cc": "Choisissez une date et une heure.",
   "445228987d55156c": "Cette heure n’existe pas dans votre fuseau horaire.",
   "d06cdbf2d15062e4": "Choisissez une heure.",
-  "594ebd2dd5148571": "Délai du contrôle invalide",
-  "e378d039aff3e652": [
-    "Saisissez un nombre entier de secondes entre ",
-    ["min"],
-    " et ",
-    ["max"],
-    ", ou laissez vide."
-  ],
   "cc10e21581cfcf1b": "Limite d’âge non valide",
   "7e3fe38a53ce718a": [
     "Saisissez un nombre entier de minutes entre 1 et ",
