@@ -23,6 +23,8 @@ import { describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 
+import { MCP_APP_OUTPUT_KEY } from "@t3tools/shared/mcpApp";
+import { omitToolOutputImageData } from "@t3tools/shared/toolOutput";
 import { restoreSubagentBodies } from "@t3tools/shared/orchestrationV2DedupedBodies";
 import { coalesceLiveUpdatedEvents } from "./ThreadLiveEventCoalescer.ts";
 import {
@@ -382,7 +384,7 @@ describe("orchestration V2 wire projection", () => {
     expect(storedLarge.type).toBe("dynamic_tool");
     if (storedLarge.type !== "dynamic_tool") return;
     expect(Buffer.byteLength(JSON.stringify(storedLarge.output), "utf8")).toBeLessThanOrEqual(
-      60_000,
+      51_200,
     );
     expect(projectTurnItemForWire(storedLarge)).toMatchObject({
       output: { isError: true },
@@ -394,6 +396,232 @@ describe("orchestration V2 wire projection", () => {
       output: { ok: true, payload: nest("tiny", 36) },
     };
     expect(boundToolOutputForStorage(deepSmall)).toBe(deepSmall);
+  });
+
+  it("budgets JSON-encoded bytes for escaped control characters and stays idempotent with served images", () => {
+    // 20k NUL bytes are 20 KB raw UTF-8 but expand 6x to 120 KB once JSON-encoded as \u0000.
+    const nulHeavy = "\u0000".repeat(20_000);
+    const commandItem: OrchestrationV2TurnItem = {
+      ...base,
+      type: "command_execution",
+      input: "printf",
+      output: nulHeavy,
+    };
+    const storedCommand = boundToolOutputForStorage(commandItem);
+    expect(storedCommand.type).toBe("command_execution");
+    if (storedCommand.type !== "command_execution") return;
+    expect(Buffer.byteLength(JSON.stringify(storedCommand.output), "utf8")).toBeLessThanOrEqual(
+      51_200,
+    );
+    expect(boundToolOutputForStorage(storedCommand)).toBe(storedCommand);
+
+    const dynamicNulItem: OrchestrationV2TurnItem = {
+      ...base,
+      output: { log: nulHeavy },
+    };
+    const storedDynamicNul = boundToolOutputForStorage(dynamicNulItem);
+    expect(storedDynamicNul.type).toBe("dynamic_tool");
+    if (storedDynamicNul.type !== "dynamic_tool") return;
+    expect(Buffer.byteLength(JSON.stringify(storedDynamicNul.output), "utf8")).toBeLessThanOrEqual(
+      51_200,
+    );
+    expect(boundToolOutputForStorage(storedDynamicNul)).toBe(storedDynamicNul);
+
+    const servedImage = {
+      type: "image",
+      mimeType: "image/png",
+      data: Buffer.alloc(1_024, 3).toString("base64"),
+    };
+    const withServedImageCapped: OrchestrationV2TurnItem = {
+      ...base,
+      output: {
+        content: [{ type: "text", text: nulHeavy }, servedImage],
+      },
+    };
+    const storedWithImageCapped = boundToolOutputForStorage(withServedImageCapped);
+    expect(storedWithImageCapped.type).toBe("dynamic_tool");
+    if (storedWithImageCapped.type !== "dynamic_tool") return;
+    expect(
+      Buffer.byteLength(
+        JSON.stringify(omitToolOutputImageData(storedWithImageCapped.output)),
+        "utf8",
+      ),
+    ).toBeLessThanOrEqual(51_200);
+    expect(boundToolOutputForStorage(storedWithImageCapped)).toBe(storedWithImageCapped);
+
+    const rows = Array.from({ length: 4_000 }, (_, index) => ({ i: index, ok: true }));
+    const withServedImageFallback: OrchestrationV2TurnItem = {
+      ...base,
+      output: {
+        content: [servedImage, { type: "text", text: "summary" }],
+        rows,
+      },
+    };
+    const storedWithImageFallback = boundToolOutputForStorage(withServedImageFallback);
+    expect(storedWithImageFallback.type).toBe("dynamic_tool");
+    if (storedWithImageFallback.type !== "dynamic_tool") return;
+    expect(
+      Buffer.byteLength(
+        JSON.stringify(omitToolOutputImageData(storedWithImageFallback.output)),
+        "utf8",
+      ),
+    ).toBeLessThanOrEqual(51_200);
+    expect(boundToolOutputForStorage(storedWithImageFallback)).toBe(storedWithImageFallback);
+  });
+
+  it("normalizes MCP app envelopes, charges metadata against the budget, and bounds nested envelopes", () => {
+    const app = {
+      attachmentId: "att-1",
+      server: "docs",
+      tool: "chart",
+      resourceUri: "ui://docs/chart",
+    };
+    const withExtraFields: OrchestrationV2TurnItem = {
+      ...base,
+      toolName: "docs.chart",
+      output: {
+        [MCP_APP_OUTPUT_KEY]: { ...app, extraAppJunk: "z".repeat(80_000) },
+        result: "small",
+        extraEnvelopeJunk: "y".repeat(80_000),
+      },
+    };
+    const storedNormalized = boundToolOutputForStorage(withExtraFields);
+    expect(storedNormalized.type).toBe("dynamic_tool");
+    if (storedNormalized.type !== "dynamic_tool") return;
+    expect(storedNormalized.output).toEqual({
+      [MCP_APP_OUTPUT_KEY]: app,
+      result: "small",
+    });
+    expect(boundToolOutputForStorage(storedNormalized)).toBe(storedNormalized);
+
+    // Structured MCP app results up to the 256 KiB detail limit keep structuredContent intact.
+    const structuredAppResult = {
+      content: [],
+      structuredContent: { rows: Array.from({ length: 30_000 }, () => 1) },
+    };
+    const withStructuredAppResult: OrchestrationV2TurnItem = {
+      ...base,
+      toolName: "docs.chart",
+      output: {
+        [MCP_APP_OUTPUT_KEY]: app,
+        result: structuredAppResult,
+      },
+    };
+    const storedStructuredApp = boundToolOutputForStorage(withStructuredAppResult);
+    expect(storedStructuredApp).toBe(withStructuredAppResult);
+
+    // Oversized MCP app results (> 256 KiB) stay bounded to 256 KiB and keep an object CallToolResult shape.
+    const withHugeAppResult: OrchestrationV2TurnItem = {
+      ...base,
+      toolName: "docs.chart",
+      output: {
+        [MCP_APP_OUTPUT_KEY]: {
+          ...app,
+          resourceUri: `ui://docs/${"a".repeat(3_500)}`,
+        },
+        result: {
+          content: [],
+          structuredContent: { rows: Array.from({ length: 150_000 }, () => 1) },
+        },
+      },
+    };
+    const storedHugeApp = boundToolOutputForStorage(withHugeAppResult);
+    expect(storedHugeApp.type).toBe("dynamic_tool");
+    if (storedHugeApp.type !== "dynamic_tool") return;
+    expect(Buffer.byteLength(JSON.stringify(storedHugeApp.output), "utf8")).toBeLessThanOrEqual(
+      256 * 1024,
+    );
+    expect(storedHugeApp.output).toMatchObject({
+      [MCP_APP_OUTPUT_KEY]: { attachmentId: "att-1" },
+      result: { content: [{ type: "text", text: expect.any(String) }] },
+    });
+    expect(boundToolOutputForStorage(storedHugeApp)).toBe(storedHugeApp);
+
+    let nested: unknown = "x".repeat(300_000);
+    for (let depth = 0; depth < 40; depth += 1) {
+      nested = {
+        [MCP_APP_OUTPUT_KEY]: { ...app, attachmentId: `att-${depth}` },
+        result: nested,
+      };
+    }
+    const storedNested = boundToolOutputForStorage({
+      ...base,
+      toolName: "docs.chart",
+      output: nested,
+    });
+    expect(storedNested.type).toBe("dynamic_tool");
+    if (storedNested.type !== "dynamic_tool") return;
+    expect(Buffer.byteLength(JSON.stringify(storedNested.output), "utf8")).toBeLessThanOrEqual(
+      256 * 1024,
+    );
+    expect(boundToolOutputForStorage(storedNested)).toBe(storedNested);
+  });
+
+  it("preserves t3_thread_read metadata when 50-128 KiB JSON responses exceed storage caps", () => {
+    const threadReadJson = JSON.stringify({
+      thread: {
+        threadId: "thread-target",
+        title: "Investigate boot regression",
+        link: "t3code://thread/thread-target",
+      },
+      messages: Array.from({ length: 120 }, (_, index) => ({
+        id: `msg-${index}`,
+        text: `Detailed transcript entry ${index}: ${"x".repeat(600)}`,
+      })),
+    });
+    const rawBytes = Buffer.byteLength(threadReadJson, "utf8");
+    expect(rawBytes).toBeGreaterThan(51_200);
+    expect(rawBytes).toBeLessThan(128 * 1024);
+
+    // 1. Oversized raw JSON string output.
+    const rawStringItem: OrchestrationV2TurnItem = {
+      ...base,
+      toolName: "mcp__t3-code__t3_thread_read",
+      output: threadReadJson,
+    };
+    const storedRawString = boundToolOutputForStorage(rawStringItem);
+    expect(storedRawString.type).toBe("dynamic_tool");
+    if (storedRawString.type !== "dynamic_tool") return;
+    expect(Buffer.byteLength(JSON.stringify(storedRawString.output), "utf8")).toBeLessThanOrEqual(
+      51_200,
+    );
+    expect(boundToolOutputForStorage(storedRawString)).toBe(storedRawString);
+    expect(projectTurnItemForWire(storedRawString)).toMatchObject({
+      output: {
+        thread: {
+          threadId: "thread-target",
+          title: "Investigate boot regression",
+          link: "t3code://thread/thread-target",
+        },
+      },
+      outputOmitted: true,
+    });
+
+    // 2. Oversized nested MCP content text block output.
+    const contentBlockItem: OrchestrationV2TurnItem = {
+      ...base,
+      toolName: "mcp__t3-code__t3_thread_read",
+      output: {
+        content: [{ type: "text", text: threadReadJson }],
+      },
+    };
+    const storedContentBlock = boundToolOutputForStorage(contentBlockItem);
+    expect(storedContentBlock.type).toBe("dynamic_tool");
+    if (storedContentBlock.type !== "dynamic_tool") return;
+    expect(
+      Buffer.byteLength(JSON.stringify(storedContentBlock.output), "utf8"),
+    ).toBeLessThanOrEqual(51_200);
+    expect(boundToolOutputForStorage(storedContentBlock)).toBe(storedContentBlock);
+    expect(projectTurnItemForWire(storedContentBlock)).toMatchObject({
+      output: {
+        thread: {
+          threadId: "thread-target",
+          title: "Investigate boot regression",
+          link: "t3code://thread/thread-target",
+        },
+      },
+      outputOmitted: true,
+    });
   });
 });
 

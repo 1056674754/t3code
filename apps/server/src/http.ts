@@ -39,7 +39,6 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
-import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import * as Tracer from "effect/Tracer";
 import { cast, pipe } from "effect/Function";
@@ -67,6 +66,7 @@ import {
   validateAttachmentUploadToken,
 } from "./assets/AttachmentUpload.ts";
 import * as BrowserTraceCollector from "./observability/BrowserTraceCollector.ts";
+import * as ProjectionStoreV2 from "./orchestration-v2/ProjectionStore.ts";
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
 import { traceRelayRequest } from "./cloud/traceRelayRequest.ts";
 import {
@@ -612,35 +612,44 @@ export const layerDesktopReadinessProofRoute = HttpRouter.add(
 
 // Answers only for desktop-launched backends, so Desktop can check managed homes (including WSL)
 // for active agent runs before quitting on window-all-closed.
-export const layerDesktopActiveRunsRoute = HttpRouter.add(
-  "GET",
-  DESKTOP_ACTIVE_RUNS_PATH,
+export const layerDesktopActiveRunsRoute = Layer.unwrap(
   Effect.gen(function* () {
-    const config = yield* ServerConfig.ServerConfig;
-    const request = yield* HttpServerRequest.HttpServerRequest;
-    const sql = yield* SqlClient.SqlClient;
-    const secret = config.desktopBootstrapSecret;
-    const authorization = request.headers.authorization?.trim();
-    const token =
-      authorization !== undefined && /^Bearer\s+/i.test(authorization)
-        ? authorization.replace(/^Bearer\s+/i, "").trim()
-        : undefined;
-    if (
-      secret === undefined ||
-      !token ||
-      !(yield* isValidDesktopActiveRunsToken(secret, token, yield* Clock.currentTimeMillis))
-    ) {
-      return HttpServerResponse.empty({ status: 404 });
-    }
-    const rows = yield* sql<{ readonly active: number }>`
-      SELECT EXISTS (
-        SELECT 1 FROM orchestration_v2_projection_runs
-        WHERE status IN ('preparing', 'starting', 'running')
-      ) AS active
-    `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly active: number }>));
-    return HttpServerResponse.jsonUnsafe(
-      { active: rows[0]?.active === 1 },
-      { headers: { "cache-control": "no-store" } },
+    const projectionStore = yield* ProjectionStoreV2.ProjectionStoreV2;
+    return HttpRouter.add(
+      "GET",
+      DESKTOP_ACTIVE_RUNS_PATH,
+      Effect.gen(function* () {
+        const config = yield* ServerConfig.ServerConfig;
+        const request = yield* HttpServerRequest.HttpServerRequest;
+        const secret = config.desktopBootstrapSecret;
+        const authorization = request.headers.authorization?.trim();
+        const token =
+          authorization !== undefined && /^Bearer\s+/i.test(authorization)
+            ? authorization.replace(/^Bearer\s+/i, "").trim()
+            : undefined;
+        if (
+          !secret ||
+          !token ||
+          !(yield* isValidDesktopActiveRunsToken(secret, token, yield* Clock.currentTimeMillis))
+        ) {
+          return HttpServerResponse.empty({ status: 404 });
+        }
+        return yield* projectionStore.hasActiveRuns.pipe(
+          Effect.map((active) =>
+            HttpServerResponse.jsonUnsafe({ active }, { headers: { "cache-control": "no-store" } }),
+          ),
+          Effect.catch((cause) =>
+            Effect.logWarning("Failed to query active runs for desktop probe", { cause }).pipe(
+              Effect.as(
+                HttpServerResponse.empty({
+                  status: 503,
+                  headers: { "cache-control": "no-store" },
+                }),
+              ),
+            ),
+          ),
+        );
+      }),
     );
   }),
 );

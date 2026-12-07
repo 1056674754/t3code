@@ -1,5 +1,6 @@
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
+import { PROVIDER_SESSION_DEFAULT_IDLE_TIMEOUT_MS } from "@t3tools/shared/orchestrationTiming";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
   CommandId,
@@ -17,6 +18,7 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   ProviderSessionId,
+  resolveProjectProviderInstanceEnabled,
   type RunId,
   ThreadId,
   type OrchestrationV2TurnItem,
@@ -95,7 +97,7 @@ import * as ProjectionStore from "./ProjectionStore.ts";
 import * as RuntimePolicy from "./RuntimePolicy.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 
-const DEFAULT_IDLE_TIMEOUT_MS = 2 * 60 * 1000;
+const DEFAULT_IDLE_TIMEOUT_MS = PROVIDER_SESSION_DEFAULT_IDLE_TIMEOUT_MS;
 // A runtime that cannot restore its session comes back as a summary of the thread, so it stays longer.
 const NO_RESUME_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
 const DEFAULT_MAX_IDLE_PIN_MS = 4 * 60 * 60 * 1000;
@@ -128,12 +130,13 @@ type ProviderRetryItem = ProviderErrorItem & {
 };
 /** Suggestions outlive their sessions, so keep only the most recently updated threads. */
 const MAX_PROMPT_SUGGESTIONS = 256;
-const WORKING_RUN_STATUSES: ReadonlySet<string> = new Set([
+const WORKING_RUN_STATUS_LIST = [
   "preparing",
   "starting",
   "running",
   "waiting",
-]);
+] as const satisfies ReadonlyArray<OrchestrationV2Run["status"]>;
+const WORKING_RUN_STATUSES: ReadonlySet<string> = new Set(WORKING_RUN_STATUS_LIST);
 
 /** Matches planDelegatedCompletionDelivery: true while a delegated task's result still wakes the thread. */
 const delegatedTaskWillWake = (records: {
@@ -3899,7 +3902,9 @@ export const layerWithOptions = (
           return { warmed: false };
         }
         const records = yield* projectionStore
-          .getThreadRecords(threadId, ["runs", "providerThreads", "providerSessions"])
+          .getThreadRecords(threadId, ["runs", "providerThreads", "providerSessions"], {
+            runStatuses: WORKING_RUN_STATUS_LIST,
+          })
           .pipe(Effect.option);
         if (Option.isNone(records)) return { warmed: false };
         const { thread, runs, providerThreads, providerSessions } = records.value;
@@ -3947,16 +3952,32 @@ export const layerWithOptions = (
         }
         prewarmingSessions.add(key);
         return yield* Effect.gen(function* () {
+          if (Option.isSome(serverSettings)) {
+            const currentSettings = yield* serverSettings.value.getSettings;
+            if (
+              !resolveProjectProviderInstanceEnabled(
+                currentSettings,
+                thread.projectId,
+                thread.modelSelection.instanceId,
+              )
+            ) {
+              return { warmed: false };
+            }
+          }
           const adapter = yield* registry.get(thread.modelSelection.instanceId);
-          const capabilities = yield* adapter.getCapabilities();
-          if (capabilities.turns.supportsNativeResume !== true) {
+          const canPrewarmSession =
+            adapter.canResumeAfterRestart ??
+            (yield* adapter.getCapabilities()).turns.supportsNativeResume === true;
+          if (!canPrewarmSession) {
             return { warmed: false };
           }
           const resolvedRuntimePolicy = yield* runtimePolicyService.value.resolve({
             thread,
             modelSelection: thread.modelSelection,
           });
-          const latestRuns = yield* projectionStore.getThreadRecords(threadId, ["runs"]);
+          const latestRuns = yield* projectionStore.getThreadRecords(threadId, ["runs"], {
+            runStatuses: WORKING_RUN_STATUS_LIST,
+          });
           if (
             latestRuns.thread.archivedAt !== null ||
             latestRuns.thread.deletedAt !== null ||
@@ -3989,13 +4010,16 @@ export const layerWithOptions = (
           });
           return { warmed: true };
         }).pipe(
-          Effect.catchCause((cause) =>
-            Effect.logDebug("Provider session prewarm skipped after error", {
-              threadId,
-              providerSessionId,
-              cause,
-            }).pipe(Effect.as({ warmed: false })),
+          Effect.catchCauseIf(
+            (cause) => !Cause.hasInterruptsOnly(cause),
+            (cause) =>
+              Effect.logDebug("Provider session prewarm skipped after error", {
+                threadId,
+                providerSessionId,
+                cause,
+              }).pipe(Effect.as({ warmed: false })),
           ),
+          Effect.orDie,
           Effect.ensuring(
             Effect.sync(() => {
               prewarmingSessions.delete(key);

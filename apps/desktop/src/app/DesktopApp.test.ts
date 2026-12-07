@@ -86,6 +86,7 @@ interface StubbedDesktop {
   readonly record: (event: string) => Effect.Effect<void>;
   readonly windowStarted: Deferred.Deferred<void>;
   readonly registerLinuxUrlHandler: Effect.Effect<void>;
+  readonly configureMenu?: Effect.Effect<void>;
   readonly initializeSnapShot?: Effect.Effect<void>;
   readonly backends?: ReadonlyArray<{ readonly stop: () => Effect.Effect<void> }>;
   readonly flushRendererHistory?: Effect.Effect<void>;
@@ -151,7 +152,7 @@ const runStubbedDesktop = (stub: StubbedDesktop) =>
           configure: Effect.void,
         } as PreviewPasskeys.PreviewPasskeys["Service"]),
         Effect.provideService(DesktopApplicationMenu.DesktopApplicationMenu, {
-          configure: stub.record("menu"),
+          configure: stub.configureMenu ?? stub.record("menu"),
         }),
         Effect.provideService(DesktopUpdates.DesktopUpdates, {
           configure: Effect.void,
@@ -264,6 +265,7 @@ it.effect.each([false])(
     Effect.gen(function* () {
       const registrationStarted = yield* Deferred.make<void>();
       const releaseRegistration = yield* Deferred.make<void>();
+      const releaseMenu = yield* Deferred.make<void>();
       const releaseSnapShot = yield* Deferred.make<void>();
       const registrationStopped = yield* Deferred.make<void>();
       const windowStarted = yield* Deferred.make<void>();
@@ -284,6 +286,13 @@ it.effect.each([false])(
           }),
         windowStarted,
         tokenRequested,
+        configureMenu: Deferred.await(releaseMenu).pipe(
+          Effect.andThen(
+            Effect.sync(() => {
+              events.push("menu");
+            }),
+          ),
+        ),
         initializeSnapShot: Deferred.await(releaseSnapShot),
         registerLinuxUrlHandler: Deferred.succeed(registrationStarted, undefined).pipe(
           Effect.andThen(Deferred.await(releaseRegistration)),
@@ -310,13 +319,15 @@ it.effect.each([false])(
         ),
       });
       yield* Deferred.await(registrationStarted);
-      // Window creation must not wait on capture shortcut registration.
+      // Window creation opens after backend start without waiting on menus or capture shortcuts.
       yield* Deferred.await(windowStarted);
+      assert.deepEqual(
+        events.filter((event) => event !== "token"),
+        ["identity", "ready", "identity", "backend", "window"],
+      );
+      yield* Deferred.succeed(releaseMenu, undefined);
       yield* Deferred.succeed(releaseSnapShot, undefined);
       yield* Deferred.await(tokenRequested);
-      // The main window opens before backend startup and background menu configuration; the token is minted after backend start.
-      assert.deepEqual(events.slice(0, 4), ["identity", "ready", "identity", "window"]);
-      assert.isAbove(events.indexOf("backend"), events.indexOf("window"));
       assert.isAbove(events.indexOf("token"), events.indexOf("backend"));
       assert.isFalse(yield* Deferred.isDone(registrationStopped));
       const shutdown = yield* DesktopShutdown.DesktopShutdown;

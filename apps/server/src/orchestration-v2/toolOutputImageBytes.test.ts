@@ -149,4 +149,39 @@ describe("stripUnservedToolOutputImageBytes", () => {
 
     expect(stripUnservedToolOutputImageBytes(item)).toBe(item);
   });
+
+  it("strips uppercase inline image data URIs and unambiguous image-only base64 keys without sibling mime metadata", () => {
+    const largeBase64 = Buffer.alloc(20_000, 5).toString("base64");
+    const upperDataUri = `prefix DATA:IMAGE/PNG;BASE64,${largeBase64} suffix`;
+    const commandItem: OrchestrationV2TurnItem = {
+      ...itemBase,
+      type: "command_execution",
+      input: "cat image.txt",
+      output: upperDataUri,
+    };
+    const strippedCommand = stripUnservedToolOutputImageBytes(commandItem);
+    expect(strippedCommand.type).toBe("command_execution");
+    if (strippedCommand.type === "command_execution") {
+      expect(strippedCommand.output).toBe("prefix [omitted inline image/png image (20 KB)] suffix");
+    }
+
+    const toolWithImageKeys = toolItem({
+      openai: { b64_json: PNG_BASE64 },
+      snake: { image_base64: PNG_BASE64 },
+      camel: { imageBase64: PADDED_BASE64 },
+      rawData: { imageData: PNG_BASE64 },
+      keepShort: { b64_json: "AA==" },
+      keepText: { imageData: "not base64 content!" },
+      inlineUpper: upperDataUri,
+    });
+    expect(outputOf(stripUnservedToolOutputImageBytes(toolWithImageKeys))).toEqual({
+      openai: { sizeBytes: PNG_BYTES },
+      snake: { sizeBytes: PNG_BYTES },
+      camel: { sizeBytes: PNG_BYTES + 1 },
+      rawData: { sizeBytes: PNG_BYTES },
+      keepShort: { b64_json: "AA==" },
+      keepText: { imageData: "not base64 content!" },
+      inlineUpper: "prefix [omitted inline image/png image (20 KB)] suffix",
+    });
+  });
 });

@@ -30,6 +30,7 @@ const isValidWindowToken = Effect.fnUntraced(function* (
   nowMs: number,
   purpose: string,
 ) {
+  if (secret.length === 0 || token.length === 0) return false;
   const presented = utf8(token);
   const current = windowIndex(nowMs);
   for (const window of [current - 1, current, current + 1]) {

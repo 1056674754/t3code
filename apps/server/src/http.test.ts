@@ -56,6 +56,7 @@ import { openMediaFile } from "./assets/MediaFile.ts";
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
 import * as ServerConfig from "./config.ts";
 import * as BrowserTraceCollector from "./observability/BrowserTraceCollector.ts";
+import * as ProjectionStoreV2 from "./orchestration-v2/ProjectionStore.ts";
 import * as SqlitePersistence from "./persistence/Sqlite.ts";
 
 import { assetResponseHeaders, assetFileResponse, downloadContentDisposition } from "./http.ts";
@@ -411,7 +412,13 @@ describe("desktop active runs probe", () => {
                 ),
               ),
             ),
-            Layer.provideMerge(Layer.succeed(SqlClient.SqlClient, sql)),
+            Layer.provideMerge(
+              ProjectionStoreV2.layer.pipe(
+                Layer.provide(
+                  Layer.merge(Layer.succeed(SqlClient.SqlClient, sql), NodeCrypto.layerDigest),
+                ),
+              ),
+            ),
             Layer.provideMerge(NodeCrypto.layerMac),
             Layer.provide(NodeServices.layer),
           ),
@@ -478,6 +485,15 @@ describe("desktop active runs probe", () => {
 
       const standalone = yield* serveRoute(sql, { desktopBootstrapSecret: undefined });
       expect((yield* standalone(token)).status).toBe(404);
+
+      const emptySecret = yield* serveRoute(sql, { desktopBootstrapSecret: "" });
+      expect((yield* emptySecret(token)).status).toBe(404);
+
+      // SQLite query failures must return 503 rather than claiming { active: false }.
+      yield* sql`DROP TABLE orchestration_v2_projection_runs`;
+      const failedProbe = yield* get(token);
+      expect(failedProbe.status).toBe(503);
+      expect(failedProbe.headers.get("cache-control")).toBe("no-store");
     }).pipe(
       Effect.scoped,
       Effect.provide(Layer.mergeAll(SqlitePersistence.layerMemory, NodeCrypto.layerMac)),

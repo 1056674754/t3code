@@ -7,26 +7,28 @@ import {
 } from "@t3tools/shared/toolOutput";
 
 const IMAGE_MIME_KEYS = ["mimeType", "mime_type", "media_type", "type"] as const;
-const IMAGE_BODY_KEYS = new Set([
-  "data",
-  "blob",
-  "base64",
+const UNAMBIGUOUS_IMAGE_BODY_KEYS = new Set([
+  "b64_json",
   "image_base64",
   "imageBase64",
-  "b64_json",
   "imageData",
 ]);
+const IMAGE_BODY_KEYS = new Set(["data", "blob", "base64", ...UNAMBIGUOUS_IMAGE_BODY_KEYS]);
 const MAX_DEPTH = 32;
 const MIN_BODY_LENGTH = 64;
 const MAX_INLINE_IMAGE_DATA_URI_BYTES = 16_384;
 const BASE64_BODY = /^[A-Za-z0-9+/_-]+={0,2}$/;
+const INLINE_IMAGE_DATA_URI_PREFIX = /data:image\//i;
 const INLINE_IMAGE_DATA_URI =
   /data:(image\/[a-z0-9.+-]+)(?:;[a-z0-9.=+-]+)*;base64,([A-Za-z0-9+/_=-]+)/gi;
 
 type UnknownRecord = Record<string, unknown>;
 
 function stripLargeInlineImageDataUris(value: string): string {
-  if (value.length <= MAX_INLINE_IMAGE_DATA_URI_BYTES || !value.includes("data:image/")) {
+  if (
+    value.length <= MAX_INLINE_IMAGE_DATA_URI_BYTES ||
+    !INLINE_IMAGE_DATA_URI_PREFIX.test(value)
+  ) {
     return value;
   }
   let changed = false;
@@ -115,7 +117,10 @@ function strip(
   for (const entryKey in record) {
     if (!Object.hasOwn(record, entryKey)) continue;
     const entry = record[entryKey];
-    if (imageBody && IMAGE_BODY_KEYS.has(entryKey) && isBase64Body(entry)) {
+    if (
+      (imageBody ? IMAGE_BODY_KEYS.has(entryKey) : UNAMBIGUOUS_IMAGE_BODY_KEYS.has(entryKey)) &&
+      isBase64Body(entry)
+    ) {
       next ??= { ...record };
       delete next[entryKey];
       removedBody = entry;

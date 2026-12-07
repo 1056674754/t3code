@@ -66,6 +66,7 @@ import * as PortScanner from "../preview/PortScanner.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
+import * as RuntimePolicy from "./RuntimePolicy.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as CommandOutputHub from "./CommandOutputHub.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -563,6 +564,9 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
   return ProviderAdapter.ProviderAdapterV2.of({
     instanceId: ProviderInstanceId.make("codex"),
     driver: CODEX_DRIVER,
+    ...(options.canResumeAfterRestart === undefined
+      ? {}
+      : { canResumeAfterRestart: options.canResumeAfterRestart }),
     getCapabilities: () => Effect.succeed(options.capabilities ?? CodexCapabilities),
     planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
     openSession: (input) =>
@@ -747,6 +751,7 @@ function layerTest(input: {
   readonly projectServiceLayer?: Layer.Layer<ProjectService.ProjectService>;
   readonly installationGateLayer?: Layer.Layer<ProviderInstallationGate.ProviderInstallationGate>;
   readonly portDiscoveryLayer?: Layer.Layer<PortScanner.PortDiscovery>;
+  readonly runtimePolicyLayer?: Layer.Layer<RuntimePolicy.RuntimePolicyV2>;
 }) {
   const layerConfiguredEventSink =
     input.flakyReleaseWrites !== undefined
@@ -864,6 +869,7 @@ function layerTest(input: {
           ...(input.serverSettingsLayer === undefined ? [] : [input.serverSettingsLayer]),
           ...(input.projectServiceLayer === undefined ? [] : [input.projectServiceLayer]),
           ...(input.portDiscoveryLayer === undefined ? [] : [input.portDiscoveryLayer]),
+          ...(input.runtimePolicyLayer === undefined ? [] : [input.runtimePolicyLayer]),
         ),
       ),
     ),
@@ -5507,5 +5513,176 @@ it.effect(
         ),
         Effect.scoped,
       );
+    }),
+);
+
+it.effect(
+  "prewarmThread enforces project enablement, honors adapter restart-resume capability, and propagates fiber interruption",
+  () =>
+    Effect.gen(function* () {
+      const layerRuntimePolicy = Layer.succeed(RuntimePolicy.RuntimePolicyV2, {
+        resolve: () => Effect.succeed(runtimePolicy),
+      });
+
+      const seedReleasedThread = Effect.fnUntraced(function* (
+        threadId: ThreadId,
+        projectId?: ProjectId,
+      ) {
+        const now = yield* DateTime.now;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const providerSessionId = yield* idAllocator.allocate.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+          threadId,
+        });
+        const providerThread = makeProviderThread({
+          idAllocator,
+          threadId,
+          providerSessionId,
+          nativeThreadId: `native-${threadId}`,
+          now,
+        });
+        const providerSession = makeProviderSession({ providerSessionId, now });
+        const threadCreated = yield* makeThreadCreatedEvent({
+          idAllocator,
+          threadId,
+          now,
+          ...(projectId === undefined ? {} : { projectId }),
+        });
+        yield* eventSink.write({
+          events: [
+            {
+              ...threadCreated,
+              payload: {
+                ...threadCreated.payload,
+                activeProviderThreadId: providerThread.id,
+              },
+            },
+            {
+              id: yield* idAllocator.allocate.event({ threadId }),
+              threadId,
+              occurredAt: now,
+              type: "provider-session.updated",
+              payload: { ...providerSession, status: "stopped" },
+            },
+            {
+              id: yield* idAllocator.allocate.event({ threadId }),
+              threadId,
+              occurredAt: now,
+              type: "provider-thread.updated",
+              payload: providerThread,
+            },
+          ],
+        });
+        return providerSessionId;
+      });
+
+      // 1. Project-disabled provider is not opened by prewarmThread.
+      {
+        const state = yield* Ref.make(emptyState);
+        const threadId = ThreadId.make("thread-prewarm-disabled");
+        const projectId = ProjectId.make("project-prewarm-disabled");
+        yield* Effect.gen(function* () {
+          yield* seedReleasedThread(threadId, projectId);
+          const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+          const result = yield* manager.prewarmThread({ threadId });
+          assert.deepEqual(result, { warmed: false });
+          assert.equal((yield* Ref.get(state)).openCount, 0);
+        }).pipe(
+          Effect.provide(
+            layerTest({
+              state,
+              runtimePolicyLayer: layerRuntimePolicy,
+              serverSettingsLayer: ServerSettings.layerTest({
+                projectSettingsOverrides: {
+                  [projectId]: {
+                    providerInstances: {
+                      [modelSelection.instanceId]: { enabled: false },
+                    },
+                  },
+                },
+              }),
+            }),
+          ),
+          Effect.scoped,
+        );
+      }
+
+      // 2. Restart-resumable adapter (e.g. Pi: supportsNativeResume=false, canResumeAfterRestart=true) prewarms,
+      // while non-resumable adapters (supportsNativeResume=false, canResumeAfterRestart omitted) skip prewarm.
+      for (const scenario of [
+        { canResumeAfterRestart: true, expectedWarmed: true, expectedOpens: 1 },
+        { canResumeAfterRestart: undefined, expectedWarmed: false, expectedOpens: 0 },
+        { canResumeAfterRestart: false, expectedWarmed: false, expectedOpens: 0 },
+      ] as const) {
+        const state = yield* Ref.make(emptyState);
+        const threadId = ThreadId.make(
+          `thread-prewarm-cap-${String(scenario.canResumeAfterRestart)}`,
+        );
+        yield* Effect.gen(function* () {
+          yield* seedReleasedThread(threadId);
+          const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+          const result = yield* manager.prewarmThread({ threadId });
+          assert.deepEqual(result, { warmed: scenario.expectedWarmed });
+          assert.equal((yield* Ref.get(state)).openCount, scenario.expectedOpens);
+        }).pipe(
+          Effect.provide(
+            layerTest({
+              state,
+              capabilities: {
+                ...CodexCapabilities,
+                turns: { ...CodexCapabilities.turns, supportsNativeResume: false },
+              },
+              ...(scenario.canResumeAfterRestart === undefined
+                ? {}
+                : { canResumeAfterRestart: scenario.canResumeAfterRestart }),
+              runtimePolicyLayer: layerRuntimePolicy,
+            }),
+          ),
+          Effect.scoped,
+        );
+      }
+
+      // 3. Interrupting prewarmThread propagates interruption and clears the in-flight dedupe lock.
+      {
+        const state = yield* Ref.make(emptyState);
+        const openStarted = yield* Deferred.make<void>();
+        const releaseOpen = yield* Deferred.make<void>();
+        const blockFirstOpen = yield* Ref.make(true);
+        const threadId = ThreadId.make("thread-prewarm-interrupt");
+        yield* Effect.gen(function* () {
+          yield* seedReleasedThread(threadId);
+          const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+          const fiber = yield* Effect.forkChild(manager.prewarmThread({ threadId }));
+          yield* Deferred.await(openStarted);
+          yield* Fiber.interrupt(fiber);
+          const exit = yield* Fiber.await(fiber);
+          assert.isTrue(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause));
+
+          // Prewarm dedupe entry was cleaned up by Effect.ensuring, so a follow-up prewarm succeeds.
+          yield* Ref.set(blockFirstOpen, false);
+          yield* Deferred.succeed(releaseOpen, undefined);
+          const retry = yield* manager.prewarmThread({ threadId });
+          assert.deepEqual(retry, { warmed: true });
+        }).pipe(
+          Effect.provide(
+            layerTest({
+              state,
+              runtimePolicyLayer: layerRuntimePolicy,
+              beforeOpen: () =>
+                Ref.get(blockFirstOpen).pipe(
+                  Effect.flatMap((shouldBlock) =>
+                    shouldBlock
+                      ? Deferred.succeed(openStarted, undefined).pipe(
+                          Effect.andThen(Deferred.await(releaseOpen)),
+                        )
+                      : Effect.void,
+                  ),
+                ),
+            }),
+          ),
+          Effect.scoped,
+        );
+      }
     }),
 );

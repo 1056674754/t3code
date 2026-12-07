@@ -291,22 +291,14 @@ export function resolvePrimaryEnvironmentHttpUrl(
   return url.toString();
 }
 
-/** Null for desktop when its local environment is disabled or still starting; other hosts fall back to page origin. */
+/** Null only for desktop with its local environment disabled; other hosts fall back to page origin. */
 export function readPrimaryEnvironmentTarget(): PrimaryEnvironmentTarget | null {
   if (isLocalEnvironmentDisabled()) {
     return null;
   }
-  const desktopTarget = resolveDesktopPrimaryTarget();
-  if (desktopTarget !== null) {
-    return desktopTarget;
-  }
-  const configuredTarget = resolveConfiguredPrimaryTarget();
-  if (configuredTarget !== null) {
-    return configuredTarget;
-  }
-  // When Electron renders the main shell before the local backend finishes port/config setup, wait instead of falling back to t3code://.
-  if (window.desktopBridge !== undefined) {
-    return null;
-  }
-  return resolveWindowOriginPrimaryTarget();
+  return (
+    resolveDesktopPrimaryTarget() ??
+    resolveConfiguredPrimaryTarget() ??
+    resolveWindowOriginPrimaryTarget()
+  );
 }
