@@ -50,6 +50,8 @@ export function reconcileWarmThreadCache(
   const maxEntries = input.maxEntries ?? MAX_WARM_THREADS;
   const activeTarget = input.activeTarget;
   const activeTargetKey = activeTarget ? warmThreadTargetKey(activeTarget) : null;
+  const activeServerDraftId =
+    activeTarget?.kind === "server" ? input.draftIdForServerRef(activeTarget.threadRef) : null;
   const nextEntries: WarmThreadCacheEntry[] = [];
   let seq = state.seq;
 
@@ -74,6 +76,10 @@ export function reconcileWarmThreadCache(
           lastUsedSeq: entry.lastUsedSeq,
           seenInLiveShell: inLive,
         });
+        continue;
+      }
+      // Evict inactive drafts; they have no timeline to keep warm and would leave hidden draft DOM behind.
+      if (entry.targetKey !== activeTargetKey && entry.target.draftId !== activeServerDraftId) {
         continue;
       }
       if (!input.draftExists(entry.target.draftId) && entry.targetKey !== activeTargetKey) {
@@ -120,12 +126,9 @@ export function reconcileWarmThreadCache(
 
   if (activeTarget !== null && activeTargetKey !== null) {
     let activeIndex = deduped.findIndex((entry) => entry.targetKey === activeTargetKey);
-    if (activeIndex === -1 && activeTarget.kind === "server") {
-      const matchingDraftId = input.draftIdForServerRef(activeTarget.threadRef);
-      if (matchingDraftId !== null) {
-        const draftKey = `draft:${matchingDraftId}`;
-        activeIndex = deduped.findIndex((entry) => entry.targetKey === draftKey);
-      }
+    if (activeIndex === -1 && activeServerDraftId !== null) {
+      const draftKey = `draft:${activeServerDraftId}`;
+      activeIndex = deduped.findIndex((entry) => entry.targetKey === draftKey);
     }
 
     const activeSeenInLive =

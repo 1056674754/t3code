@@ -1,7 +1,7 @@
 import { useGT } from "gt-react";
 import { PlayIcon, WrapTextIcon, CheckIcon, CopyIcon } from "lucide-react";
 import { toHtml } from "hast-util-to-html";
-import React, { use, useEffect, useId, useState, type ReactNode } from "react";
+import React, { Suspense, use, useEffect, useId, useState, type ReactNode } from "react";
 
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import { useClientSettings } from "../../hooks/useSettings";
@@ -290,6 +290,9 @@ export function SuspenseShikiCodeBlock({
 }: SuspenseShikiCodeBlockProps) {
   const [hasStreamed, setHasStreamed] = useState(isStreaming);
   if (isStreaming && !hasStreamed) setHasStreamed(true);
+  // Pin worker mode per mount so a late worker failure never swaps committed DOM
+  // for a bare suspending child under the outer Suspense boundary.
+  const [useWorker] = useState(isMarkdownWorkerAvailable);
   const language = extractFenceLanguage(className);
   const cacheKey = createHighlightCacheKey(code, language, themeName);
   // Once lines are mounted individually, keep that renderer when streaming
@@ -306,7 +309,7 @@ export function SuspenseShikiCodeBlock({
     );
   }
 
-  if (isMarkdownWorkerAvailable()) {
+  if (useWorker) {
     return (
       <WorkerShikiCodeBlock
         code={code}
@@ -395,15 +398,25 @@ function WorkerShikiCodeBlock({
   useEffect(() => () => disposeHighlightInWorker(streamKey), [streamKey]);
 
   if (fallbackToMainThread) {
+    // Isolate fallback suspension so React unmounts the worker placeholder
+    // instead of hiding it beside the outer Suspense boundary's fallback.
     return (
-      <UncachedShikiCodeBlock
-        code={code}
-        language={language}
-        themeName={themeName}
-        cacheKey={cacheKey}
-        isStreaming={isStreaming}
-        preserveLines={preserveLines}
-      />
+      <Suspense
+        fallback={
+          <pre className="diffs" tabIndex={0}>
+            <code>{code}</code>
+          </pre>
+        }
+      >
+        <UncachedShikiCodeBlock
+          code={code}
+          language={language}
+          themeName={themeName}
+          cacheKey={cacheKey}
+          isStreaming={isStreaming}
+          preserveLines={preserveLines}
+        />
+      </Suspense>
     );
   }
 
