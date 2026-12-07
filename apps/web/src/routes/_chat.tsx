@@ -174,9 +174,10 @@ function ChatRouteLayout() {
   const [optimisticBlobPreviews] = useState(createOptimisticBlobPreviews);
   const previousWarmThreadIdsRef = useRef<ReadonlySet<ThreadId>>(new Set());
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- revokes optimistic attachment blob URLs only when a thread leaves the warm Activity cache
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tracks warm threads and revokes optimistic attachment blob URLs only when a thread leaves the warm Activity cache
   useEffect(() => {
     const current = new Set(JSON.parse(warmThreadIdsKey) as ThreadId[]);
+    optimisticBlobPreviews.setRetainedThreads(current);
     for (const previousThreadId of previousWarmThreadIdsRef.current) {
       if (!current.has(previousThreadId)) {
         optimisticBlobPreviews.revokeThread(previousThreadId, current);

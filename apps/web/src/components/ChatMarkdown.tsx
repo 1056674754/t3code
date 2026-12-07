@@ -2349,6 +2349,9 @@ function transitionWorkerMarkdown(
         return { state, effects: [] };
       }
       if (event.outcome.status === "unavailable") {
+        if (event.attemptId !== state.activeAttemptId) {
+          return { state, effects: [] };
+        }
         return {
           state: { phase: "fallback", snapshot: FALLBACK_MARKDOWN_SNAPSHOT },
           effects: [{ type: "dispose_worker", key: state.workerKey }],

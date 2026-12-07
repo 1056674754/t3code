@@ -3405,6 +3405,7 @@ export default function ChatView(props: ChatViewProps) {
     optimisticBlobPreviews: {
       track: (message) => optimisticBlobPreviews.track(threadId, message),
       release: (message) => optimisticBlobPreviews.release(threadId, message),
+      isRetained: () => hostedBlobPreviews?.isThreadRetained(threadId) === true,
     },
     setFeedbackSubmissionsByThreadKey,
     setThreadError,

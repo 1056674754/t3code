@@ -81,6 +81,8 @@ export interface OptimisticBlobPreviews {
   readonly revoke: (threadId: ThreadId, previewUrls: ReadonlyArray<string>) => void;
   readonly release: (threadId: ThreadId, message: ChatMessage) => void;
   readonly attachChild: (parentThreadId: ThreadId, childThreadId: ThreadId) => void;
+  readonly setRetainedThreads: (retainedThreadIds: ReadonlySet<ThreadId>) => void;
+  readonly isThreadRetained: (threadId: ThreadId) => boolean;
   readonly revokeThread: (threadId: ThreadId, retainedThreadIds?: ReadonlySet<ThreadId>) => void;
   readonly revokeAll: () => void;
 }
@@ -89,12 +91,20 @@ export function createOptimisticBlobPreviews(): OptimisticBlobPreviews {
   const ownedByThread = new Map<ThreadId, Set<string>>();
   const childrenByParent = new Map<ThreadId, Set<ThreadId>>();
   const handedOff = new Set<string>();
+  let retainedThreads = new Set<ThreadId>();
   const revoke = (threadId: ThreadId, previewUrls: ReadonlyArray<string>) => {
     const owned = ownedByThread.get(threadId);
     for (const previewUrl of previewUrls) {
       owned?.delete(previewUrl);
       handedOff.delete(previewUrl);
       if (typeof URL !== "undefined") URL.revokeObjectURL(previewUrl);
+    }
+  };
+  const detachChildFromParents = (childThreadId: ThreadId) => {
+    for (const [parentId, children] of childrenByParent) {
+      if (children.delete(childThreadId) && children.size === 0) {
+        childrenByParent.delete(parentId);
+      }
     }
   };
   const collectProtectedThreads = (retainedThreadIds?: ReadonlySet<ThreadId>): Set<ThreadId> => {
@@ -120,6 +130,7 @@ export function createOptimisticBlobPreviews(): OptimisticBlobPreviews {
       visited.add(currentThreadId);
       revoke(currentThreadId, Array.from(ownedByThread.get(currentThreadId) ?? []));
       ownedByThread.delete(currentThreadId);
+      detachChildFromParents(currentThreadId);
       const children = childrenByParent.get(currentThreadId);
       if (children !== undefined) {
         childrenByParent.delete(currentThreadId);
@@ -155,8 +166,13 @@ export function createOptimisticBlobPreviews(): OptimisticBlobPreviews {
       children.add(childThreadId);
       childrenByParent.set(parentThreadId, children);
     },
+    setRetainedThreads: (retainedThreadIds) => {
+      retainedThreads = new Set(retainedThreadIds);
+    },
+    isThreadRetained: (threadId) => collectProtectedThreads(retainedThreads).has(threadId),
     revokeThread,
     revokeAll: () => {
+      retainedThreads = new Set();
       for (const threadId of Array.from(ownedByThread.keys())) {
         revokeThread(threadId);
       }

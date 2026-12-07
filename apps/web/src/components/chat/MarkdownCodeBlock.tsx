@@ -17,6 +17,7 @@ import { resolveWorkerSyntaxTheme, type DiffThemeName } from "../../lib/diffRend
 import {
   createIncrementalHighlightedDocument,
   highlightCodeToHast,
+  type HighlightedRoot,
 } from "../../lib/incrementalHighlighting";
 import { LRUCache } from "../../lib/lruCache";
 import { getSyntaxHighlighterPromise } from "../../lib/syntaxHighlighting";
@@ -465,6 +466,9 @@ function transitionWorkerCodeHighlight(
         return { state, effects: [] };
       }
       if (event.outcome.status === "unavailable") {
+        if (event.attemptId !== state.activeAttemptId) {
+          return { state, effects: [] };
+        }
         return {
           state: { phase: "fallback", snapshot: FALLBACK_HIGHLIGHT_SNAPSHOT },
           effects: [{ type: "dispose_worker" }],
@@ -518,6 +522,14 @@ function transitionWorkerCodeHighlight(
   }
 }
 
+type ActiveWorkerHighlight =
+  | { readonly kind: "html"; readonly html: string }
+  | {
+      readonly kind: "root";
+      readonly root: HighlightedRoot;
+      readonly trailingCode: string;
+    };
+
 function selectActiveWorkerHighlight(
   snapshot: WorkerCodeHighlightSnapshot,
   input: {
@@ -525,10 +537,24 @@ function selectActiveWorkerHighlight(
     readonly configKey: string;
     readonly preserveLines: boolean;
   },
-): WorkerHighlightResult | null {
+): ActiveWorkerHighlight | null {
   if (snapshot.phase !== "ready" || snapshot.configKey !== input.configKey) return null;
-  if (snapshot.code === input.code) return snapshot.result;
-  if (input.preserveLines && input.code.startsWith(snapshot.code)) return snapshot.result;
+  if (snapshot.code === input.code) {
+    return snapshot.result.kind === "html"
+      ? snapshot.result
+      : { kind: "root", root: snapshot.result.root, trailingCode: "" };
+  }
+  if (
+    input.preserveLines &&
+    snapshot.result.kind === "root" &&
+    input.code.startsWith(snapshot.code)
+  ) {
+    return {
+      kind: "root",
+      root: snapshot.result.root,
+      trailingCode: input.code.slice(snapshot.code.length),
+    };
+  }
   return null;
 }
 
@@ -687,7 +713,7 @@ function WorkerShikiCodeBlock({
     <div className="chat-markdown-shiki" dangerouslySetInnerHTML={{ __html: activeResult.html }} />
   ) : (
     <div className="chat-markdown-shiki">
-      <HighlightedCodeLines root={activeResult.root} />
+      <HighlightedCodeLines root={activeResult.root} trailingCode={activeResult.trailingCode} />
     </div>
   );
 }
