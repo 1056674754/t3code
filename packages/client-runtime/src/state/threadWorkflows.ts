@@ -240,6 +240,26 @@ export function deriveThreadQueueWorkflowState(
   };
 }
 
+export type QueuedRunReorderDirection = "up" | "down";
+
+/**
+ * Resolves the `beforeRunId` target for `queued-run.reorder` when moving `runId`
+ * one slot earlier (`"up"`) or later (`"down"`). Returns `null` to move to the end
+ * of the queue, or `undefined` when the move is out of bounds.
+ */
+export function resolveQueuedRunReorderTarget(
+  queuedRunIds: ReadonlyArray<Run["id"]>,
+  runId: Run["id"],
+  direction: QueuedRunReorderDirection,
+): Run["id"] | null | undefined {
+  const index = queuedRunIds.indexOf(runId);
+  if (index === -1) return undefined;
+  if (direction === "up") {
+    return index > 0 ? queuedRunIds[index - 1]! : undefined;
+  }
+  return index < queuedRunIds.length - 1 ? (queuedRunIds[index + 2] ?? null) : undefined;
+}
+
 export function canForkProjectedAssistantItem(input: {
   readonly projectedItem: OrchestrationV2ProjectedTurnItem;
   readonly capabilities?: OrchestrationV2ProviderCapabilities | undefined;

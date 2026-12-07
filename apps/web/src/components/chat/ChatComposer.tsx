@@ -4167,16 +4167,18 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       },
     },
   );
-  const stopShortcutLabel = shortcutLabelForCommand(keybindings, "thread.stop", {
-    context: {
-      terminalFocus: false,
-      previewFocus: false,
-      editableFocus: false,
-      composerFocus: true,
-      composerEmpty: true,
-      turnRunning: true,
-    },
-  });
+  const stopShortcutLabel = backgroundThread
+    ? null
+    : shortcutLabelForCommand(keybindings, "thread.stop", {
+        context: {
+          terminalFocus: false,
+          previewFocus: false,
+          editableFocus: false,
+          composerFocus: false,
+          composerEmpty: true,
+          turnRunning: true,
+        },
+      });
   return (
     <form
       ref={composerFormRef}

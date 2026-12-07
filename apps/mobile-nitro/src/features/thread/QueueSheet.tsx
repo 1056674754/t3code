@@ -1,6 +1,7 @@
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import { collectComposerModelMentions } from "@t3tools/client-runtime/composer-model-mentions";
 import { queuedRunEditBlockedReason } from "@t3tools/client-runtime/queued-run-edit";
+import { resolveQueuedRunReorderTarget } from "@t3tools/client-runtime/state/thread-workflows";
 import { resolveUserMessagePresentation } from "@t3tools/client-runtime/user-message";
 import type { EnvironmentId, RunId, ThreadId } from "@t3tools/contracts";
 import { assistantCitationsToPlainText } from "@t3tools/shared/assistantCitations";
@@ -27,6 +28,7 @@ import { appAtomRegistry } from "../../state/registry.ts";
 import {
   beginQueuedRunEdit,
   removeQueuedRun,
+  reorderQueuedRun,
   resumeQueue,
   sendQueuedRunNow,
   useQueuedRunEdit,
@@ -42,6 +44,15 @@ import { loadComposerDraft } from "./Composer.tsx";
 import { useMissingWorkspace } from "./useThreadWorkspace.ts";
 
 type QueueTarget = { readonly environmentId: EnvironmentId; readonly threadId: ThreadId };
+type QueueAction = "steer" | "edit" | "moveUp" | "moveDown" | "remove";
+type QueueMutationState =
+  | { readonly phase: "idle" }
+  | { readonly phase: "resuming-queue" }
+  | { readonly phase: "sending"; readonly runId: RunId }
+  | { readonly phase: "reordering"; readonly runId: RunId }
+  | { readonly phase: "removing"; readonly runId: RunId };
+
+const IDLE_QUEUE_MUTATION: QueueMutationState = { phase: "idle" };
 
 const targetAtom = Atom.make<QueueTarget | null>(null).pipe(Atom.keepAlive);
 
@@ -71,10 +82,25 @@ function ThreadQueue(props: { readonly target: QueueTarget }) {
   const shell = useAtomValue(environmentThreadShells.threadShellAtom(target));
   const workspaceMissing = useMissingWorkspace(shell) !== null;
   const editing = useQueuedRunEdit(target);
-  const [busyRunId, setBusyRunId] = useState<RunId | null>(null);
-  const [resuming, setResuming] = useState(false);
-  const [failure, setFailure] = useState<string | null>(null);
+  const [mutation, setMutation] = useState<QueueMutationState>(IDLE_QUEUE_MUTATION);
+  const activeMutationRef = useRef<QueueMutationState>(IDLE_QUEUE_MUTATION);
+  const [failure, setFailure] = useState<{
+    readonly kind: "send" | "reorder";
+    readonly reason: string;
+  } | null>(null);
+  const beginMutation = (next: Exclude<QueueMutationState, { readonly phase: "idle" }>) => {
+    if (activeMutationRef.current.phase !== "idle") return false;
+    activeMutationRef.current = next;
+    setMutation(next);
+    return true;
+  };
+  const endMutation = () => {
+    activeMutationRef.current = IDLE_QUEUE_MUTATION;
+    setMutation(IDLE_QUEUE_MUTATION);
+  };
+  const isMutating = mutation.phase !== "idle";
   const queuedRuns = workflow?.queuedRuns ?? [];
+  const queuedRunIds = queuedRuns.map(({ run }) => run.id);
   const editBlockedReason = queuedRunEditBlockedReason(
     { openQuestionCount: pendingRequests?.userInputs.length ?? 0 },
     m,
@@ -88,8 +114,8 @@ function ThreadQueue(props: { readonly target: QueueTarget }) {
     else if (hadQueuedRuns.current) uikit().dismissSheet();
   }, [queuedRuns.length]);
 
-  const act = async (runId: RunId, action: "steer" | "edit" | "remove") => {
-    if (busyRunId !== null) return;
+  const act = async (runId: RunId, action: QueueAction) => {
+    if (activeMutationRef.current.phase !== "idle") return;
     const entry = queuedRuns.find(({ run }) => run.id === runId);
     if (entry === undefined) return;
     if (action === "edit") {
@@ -119,16 +145,42 @@ function ThreadQueue(props: { readonly target: QueueTarget }) {
       uikit().dismissSheet();
       return;
     }
-    if (action === "steer" && workspaceMissing) return;
-    setBusyRunId(runId);
+    if (action === "moveUp" || action === "moveDown") {
+      const beforeRunId = resolveQueuedRunReorderTarget(
+        queuedRunIds,
+        runId,
+        action === "moveUp" ? "up" : "down",
+      );
+      if (beforeRunId === undefined) return;
+      if (!beginMutation({ phase: "reordering", runId })) return;
+      setFailure(null);
+      const result = await reorderQueuedRun(target, runId, beforeRunId);
+      endMutation();
+      if (result._tag === "Failure") {
+        setFailure({
+          kind: "reorder",
+          reason: Cause.pretty(result.cause).split("\n")[0] ?? mNow(msg("Try again.")),
+        });
+      }
+      return;
+    }
+    if (action === "remove") {
+      if (!beginMutation({ phase: "removing", runId })) return;
+      setFailure(null);
+      await removeQueuedRun(target, runId);
+      endMutation();
+      return;
+    }
+    if (action !== "steer" || workspaceMissing) return;
+    if (!beginMutation({ phase: "sending", runId })) return;
     setFailure(null);
-    const result =
-      action === "remove"
-        ? await removeQueuedRun(target, runId)
-        : await sendQueuedRunNow(target, runId);
-    setBusyRunId(null);
-    if (action === "steer" && result?._tag === "Failure") {
-      setFailure(Cause.pretty(result.cause).split("\n")[0] ?? mNow(msg("Try again.")));
+    const result = await sendQueuedRunNow(target, runId);
+    endMutation();
+    if (result?._tag === "Failure") {
+      setFailure({
+        kind: "send",
+        reason: Cause.pretty(result.cause).split("\n")[0] ?? mNow(msg("Try again.")),
+      });
     }
   };
 
@@ -141,14 +193,19 @@ function ThreadQueue(props: { readonly target: QueueTarget }) {
           </Text>
           <Button
             label={m(msg("Resume queue"))}
-            disabled={workspaceMissing || resuming || busyRunId !== null}
+            disabled={workspaceMissing || isMutating}
             onPress={() => {
               if (workspaceMissing) return;
-              setResuming(true);
+              if (!beginMutation({ phase: "resuming-queue" })) return;
+              setFailure(null);
               void resumeQueue(target).then((result) => {
-                setResuming(false);
-                if (result._tag === "Failure")
-                  setFailure(Cause.pretty(result.cause).split("\n")[0] ?? mNow(msg("Try again.")));
+                endMutation();
+                if (result._tag === "Failure") {
+                  setFailure({
+                    kind: "send",
+                    reason: Cause.pretty(result.cause).split("\n")[0] ?? mNow(msg("Try again.")),
+                  });
+                }
               });
             }}
           />
@@ -156,7 +213,9 @@ function ThreadQueue(props: { readonly target: QueueTarget }) {
       ) : null}
       {failure === null ? null : (
         <Text key="failure" fontSize={14} color={theme.danger} layout={{ paddingTop: 12 }}>
-          {m(msg`Could not send queued message. ${{ reason: failure }}`)}
+          {failure.kind === "reorder"
+            ? m(msg`Could not reorder queued message. ${{ reason: failure.reason }}`)
+            : m(msg`Could not send queued message. ${{ reason: failure.reason }}`)}
         </Text>
       )}
       {editBlockedReason !== null && queuedRuns.length > 0 ? (
@@ -182,7 +241,7 @@ function ThreadQueue(props: { readonly target: QueueTarget }) {
       ) : null}
       {queuedRuns.map(({ run, text, attachments, context, message }, index) => {
         const isEditing = editing?.runId === run.id;
-        const busy = busyRunId !== null;
+        const busy = isMutating;
         const canSteer =
           !workspaceMissing &&
           (workflow?.canPromoteToSteer ?? false) &&
@@ -191,6 +250,10 @@ function ThreadQueue(props: { readonly target: QueueTarget }) {
           !busy && !workspaceMissing && (canSteer || (workflow?.canSendNow ?? false)) && !isEditing;
         const canEdit =
           !busy && !isEditing && context?.guest === undefined && editBlockedReason === null;
+        const showReorderControls = queuedRunIds.length >= 2;
+        const canMoveUp = showReorderControls && !isEditing && !busy && index > 0;
+        const canMoveDown =
+          showReorderControls && !isEditing && !busy && index < queuedRunIds.length - 1;
         const displayText = queuedDisplayText(text);
         const title =
           displayText ||
@@ -247,6 +310,26 @@ function ThreadQueue(props: { readonly target: QueueTarget }) {
                           },
                         ]
                       : []),
+                    ...(showReorderControls
+                      ? [
+                          {
+                            id: "moveUp",
+                            title: m(msg("Move up")),
+                            systemImage: "chevron.up",
+                            disabled: !canMoveUp,
+                            group: "",
+                            on: false,
+                          },
+                          {
+                            id: "moveDown",
+                            title: m(msg("Move down")),
+                            systemImage: "chevron.down",
+                            disabled: !canMoveDown,
+                            group: "",
+                            on: false,
+                          },
+                        ]
+                      : []),
                     {
                       id: "edit",
                       title: m(msg({ context: "verb, menu action" })`Edit`),
@@ -264,10 +347,44 @@ function ThreadQueue(props: { readonly target: QueueTarget }) {
                       on: false,
                     },
                   ]}
-                  onSelect={(id) => void act(run.id, id as "steer" | "edit" | "remove")}
+                  onSelect={(id) => void act(run.id, id as QueueAction)}
                   onPress={() => void act(run.id, "edit")}
                 />
               </Pressable>
+              {showReorderControls && !isEditing ? (
+                <View
+                  layout={{ flexDirection: "row", alignItems: "center", gap: 2, paddingLeft: 8 }}
+                >
+                  <Pressable
+                    onPress={() => {
+                      if (canMoveUp) void act(run.id, "moveUp");
+                    }}
+                    layout={{
+                      width: 32,
+                      height: 36,
+                      alignItems: "center",
+                      justifyContent: "center",
+                    }}
+                    style={{ opacity: canMoveUp ? 1 : 0.35 }}
+                  >
+                    <Icon name="chevron.up" size={14} color={theme.muted} />
+                  </Pressable>
+                  <Pressable
+                    onPress={() => {
+                      if (canMoveDown) void act(run.id, "moveDown");
+                    }}
+                    layout={{
+                      width: 32,
+                      height: 36,
+                      alignItems: "center",
+                      justifyContent: "center",
+                    }}
+                    style={{ opacity: canMoveDown ? 1 : 0.35 }}
+                  >
+                    <Icon name="chevron.down" size={14} color={theme.muted} />
+                  </Pressable>
+                </View>
+              ) : null}
               {offersSend ? (
                 <Pressable
                   onPress={() => {

@@ -174,7 +174,7 @@ function StopGenerationButton({
             insidePendingAction
               ? "size-8 sm:size-7"
               : showShortcutHint
-                ? "h-8 gap-1.5 px-2.5"
+                ? "h-8 gap-1.5 px-2.5 pointer-coarse:size-8 pointer-coarse:gap-0 pointer-coarse:px-0"
                 : "size-8 sm:h-8 sm:w-8",
           )}
           onPointerDown={preserveComposerFocusOnPointerDown ? preventPointerFocus : undefined}
@@ -201,7 +201,7 @@ function StopGenerationButton({
       {showShortcutHint ? (
         <kbd
           aria-hidden="true"
-          className="font-sans text-2xs leading-none font-medium text-white/80"
+          className="font-sans text-2xs leading-none font-medium text-white/80 pointer-coarse:hidden"
         >
           {stopShortcutLabel}
         </kbd>

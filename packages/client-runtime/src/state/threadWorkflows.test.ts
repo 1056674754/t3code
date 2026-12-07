@@ -1,10 +1,11 @@
 import { describe, expect, it } from "vite-plus/test";
-import type { OrchestrationV2ThreadProjection } from "@t3tools/contracts";
+import { RunId, type OrchestrationV2ThreadProjection } from "@t3tools/contracts";
 
 import {
   canForkProjectedAssistantItem,
   deriveThreadQueueWorkflowState,
   resolveLatestMergeBackRun,
+  resolveQueuedRunReorderTarget,
   threadCanSteer,
   threadSupportsProviderHandoff,
 } from "./threadWorkflows.ts";
@@ -456,4 +457,19 @@ describe("thread workflows", () => {
       expect(resolveLatestMergeBackRun(projection)).toBeNull();
     },
   );
+
+  it("resolves queued run reorder targets for move up and move down", () => {
+    const a = RunId.make("run-a");
+    const b = RunId.make("run-b");
+    const c = RunId.make("run-c");
+    const ids = [a, b, c];
+
+    expect(resolveQueuedRunReorderTarget(ids, a, "up")).toBeUndefined();
+    expect(resolveQueuedRunReorderTarget(ids, b, "up")).toBe(a);
+    expect(resolveQueuedRunReorderTarget(ids, c, "up")).toBe(b);
+    expect(resolveQueuedRunReorderTarget(ids, a, "down")).toBe(c);
+    expect(resolveQueuedRunReorderTarget(ids, b, "down")).toBeNull();
+    expect(resolveQueuedRunReorderTarget(ids, c, "down")).toBeUndefined();
+    expect(resolveQueuedRunReorderTarget(ids, RunId.make("missing"), "up")).toBeUndefined();
+  });
 });

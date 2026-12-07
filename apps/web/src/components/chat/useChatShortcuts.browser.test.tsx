@@ -299,3 +299,108 @@ it("runs right panel commands from inside a side chat pane, but not thread comma
 
   expect(ran).toEqual(["toggle", "close", "toggle"]);
 });
+
+const escapeStopKeybindings: ResolvedKeybindingsConfig = compileResolvedKeybindingsConfig([
+  {
+    key: "escape",
+    command: "thread.stop",
+    when: "!terminalFocus && !previewFocus && (!editableFocus || (composerFocus && composerEmpty))",
+  },
+]);
+
+function EscapeStopHost(props: {
+  stops: string[];
+  dismissals: string[];
+  claimInBubble?: boolean;
+  claimInLateCapture?: boolean;
+  stashOpen?: boolean;
+  findCloses?: string[];
+  composerEmpty?: boolean;
+}) {
+  useChatShortcuts({
+    enabled: true,
+    keybindings: escapeStopKeybindings,
+    scriptKeybindings: [],
+    getShortcutContext: (target) => ({
+      ...shortcutContext,
+      composerFocus:
+        target instanceof Element && target.getAttribute("aria-label") === "Empty composer",
+      composerEmpty: props.composerEmpty ?? true,
+    }),
+    threadFindActive: props.findCloses !== undefined,
+    composerRef: { current: null },
+    branchToolbarRef: { current: null },
+    closeThreadFind: () => void props.findCloses?.push("closed"),
+    commands: {
+      "thread.stop": () => void props.stops.push("stop"),
+    },
+    fallback: () => undefined,
+  });
+
+  useEffect(() => {
+    if (!props.claimInLateCapture) return;
+    const onCapture = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      props.dismissals.push("late-capture");
+    };
+    window.addEventListener("keydown", onCapture, true);
+    return () => window.removeEventListener("keydown", onCapture, true);
+  }, [props.claimInLateCapture, props.dismissals]);
+
+  return (
+    <div
+      onKeyDown={(event) => {
+        if (!props.claimInBubble || event.key !== "Escape") return;
+        event.preventDefault();
+        props.dismissals.push("bubble");
+      }}
+    >
+      <button type="button">Action</button>
+      <textarea aria-label="Empty composer" />
+      {props.stashOpen ? <div data-composer-stash-drawer="true" /> : null}
+    </div>
+  );
+}
+
+it("runs bare Escape stop only after inner Escape dismissals decline it", async () => {
+  const stops: string[] = [];
+  const dismissals: string[] = [];
+  const findCloses: string[] = [];
+  await using screen = await render(
+    <EscapeStopHost stops={stops} dismissals={dismissals} claimInBubble />,
+    options,
+  );
+
+  await userEvent.click(screen.getByRole("button", { name: "Action" }));
+  await userEvent.keyboard("{Escape}");
+  expect(dismissals).toEqual(["bubble"]);
+  expect(stops).toEqual([]);
+
+  await screen.rerender(
+    <EscapeStopHost stops={stops} dismissals={dismissals} claimInLateCapture />,
+  );
+  await userEvent.keyboard("{Escape}");
+  expect(dismissals).toEqual(["bubble", "late-capture"]);
+  expect(stops).toEqual([]);
+
+  await screen.rerender(<EscapeStopHost stops={stops} dismissals={dismissals} stashOpen />);
+  await userEvent.keyboard("{Escape}");
+  expect(stops).toEqual([]);
+
+  await screen.rerender(
+    <EscapeStopHost stops={stops} dismissals={dismissals} findCloses={findCloses} />,
+  );
+  await userEvent.keyboard("{Escape}");
+  expect(findCloses).toEqual(["closed"]);
+  expect(stops).toEqual([]);
+
+  await screen.rerender(<EscapeStopHost stops={stops} dismissals={dismissals} />);
+  await userEvent.keyboard("{Escape}");
+  expect(stops).toEqual(["stop"]);
+
+  await userEvent.click(screen.getByLabelText("Empty composer"));
+  await userEvent.keyboard("{Escape}");
+  expect(stops).toEqual(["stop", "stop"]);
+});

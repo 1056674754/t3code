@@ -3,7 +3,10 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import { deriveThreadQueueWorkflowState } from "@t3tools/client-runtime/state/thread-workflows";
+import {
+  deriveThreadQueueWorkflowState,
+  resolveQueuedRunReorderTarget,
+} from "@t3tools/client-runtime/state/thread-workflows";
 import {
   assistantCitationsToPlainText,
   collectAssistantCitations,
@@ -72,6 +75,14 @@ export interface EditQueuedRunRequest {
 // A longer queue shows its first messages and a button that shows the rest.
 const QUEUE_VISIBLE_ROWS = 3;
 
+type QueueMutationState =
+  | { readonly phase: "idle" }
+  | { readonly phase: "sending"; readonly runId: RunId }
+  | { readonly phase: "reordering"; readonly runId: RunId }
+  | { readonly phase: "removing"; readonly runId: RunId };
+
+const IDLE_QUEUE_MUTATION: QueueMutationState = { phase: "idle" };
+
 export interface QueuedRunsControlHandle {
   steerNext: (repeat: boolean) => boolean;
   editLatest: (repeat: boolean) => boolean;
@@ -127,8 +138,19 @@ export function QueuedRunsControl({
   const reorder = useAtomCommand(threadEnvironment.reorderQueuedRun);
   const [showAll, setShowAll] = useState(false);
   const queueListId = useId();
-  const [busyRunId, setBusyRunId] = useState<RunId | null>(null);
-  const steerInFlightRef = useRef(false);
+  const [mutation, setMutation] = useState<QueueMutationState>(IDLE_QUEUE_MUTATION);
+  const activeMutationRef = useRef<QueueMutationState>(IDLE_QUEUE_MUTATION);
+  const beginMutation = (next: Exclude<QueueMutationState, { readonly phase: "idle" }>) => {
+    if (activeMutationRef.current.phase !== "idle") return false;
+    activeMutationRef.current = next;
+    setMutation(next);
+    return true;
+  };
+  const endMutation = () => {
+    activeMutationRef.current = IDLE_QUEUE_MUTATION;
+    setMutation(IDLE_QUEUE_MUTATION);
+  };
+  const isMutating = mutation.phase !== "idle";
   // Run-only acknowledgements can resurrect pending rows after cancellation or startup.
   const acknowledgedMessageIds = new Set((projection?.messages ?? []).map((message) => message.id));
   const queuedImageAttachmentResources = queuedImageResources(projection);
@@ -198,23 +220,20 @@ export function QueuedRunsControl({
     const freshContext = queued.some(
       ({ run }) => run.id === queuedRunId && run.freshContext === true,
     );
-    if (!canSendRun(freshContext) || steerInFlightRef.current) return;
-    steerInFlightRef.current = true;
-    setBusyRunId(queuedRunId);
+    if (!canSendRun(freshContext)) return;
+    if (!workflow?.canSendNow && activeRun === null) return;
+    if (!beginMutation({ phase: "sending", runId: queuedRunId })) return;
     const result = workflow?.canSendNow
       ? await resume({
           environmentId: props.environmentId,
           input: { threadId: props.threadId, runId: queuedRunId },
         })
-      : activeRun !== null
-        ? await promote({
-            environmentId: props.environmentId,
-            input: { threadId: props.threadId, queuedRunId, targetRunId: activeRun.id },
-          })
-        : null;
-    steerInFlightRef.current = false;
-    setBusyRunId(null);
-    if (result?._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+      : await promote({
+          environmentId: props.environmentId,
+          input: { threadId: props.threadId, queuedRunId, targetRunId: activeRun!.id },
+        });
+    endMutation();
+    if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
       const error = squashAtomCommandFailure(result);
       toastManager.add({
         type: "error",
@@ -239,7 +258,9 @@ export function QueuedRunsControl({
       ) {
         return true;
       }
-      if (!repeat && busyRunId === null) void sendQueuedMessage(next.run.id);
+      if (!repeat && activeMutationRef.current.phase === "idle") {
+        void sendQueuedMessage(next.run.id);
+      }
       return true;
     },
     // Leave the key to caret navigation while editing.
@@ -250,7 +271,7 @@ export function QueuedRunsControl({
         latest.context?.guest !== undefined ||
         props.editingRunId !== null ||
         props.editBlockedReason !== null ||
-        busyRunId !== null
+        activeMutationRef.current.phase !== "idle"
       ) {
         return false;
       }
@@ -269,42 +290,32 @@ export function QueuedRunsControl({
 
   if (items.length === 0) return null;
 
-  const reorderableRunIds = queued
-    .filter(
-      (entry) =>
-        entry.message?.delegatedCompletion === undefined &&
-        entry.message?.notification === undefined,
-    )
-    .map(({ run }) => run.id);
+  const queuedRunIds = queued.map(({ run }) => run.id);
+  const collapsible = items.length > QUEUE_VISIBLE_ROWS;
+  const visibleItems = collapsible && !showAll ? items.slice(0, QUEUE_VISIBLE_ROWS - 1) : items;
 
   const remove = async (runId: RunId) => {
-    setBusyRunId(runId);
+    if (!beginMutation({ phase: "removing", runId })) return;
     await cancel({
       environmentId: props.environmentId,
       input: { threadId: props.threadId, runId },
     });
-    setBusyRunId(null);
+    endMutation();
   };
 
   const move = async (runId: RunId, direction: "up" | "down") => {
-    if (busyRunId !== null) return;
-    const reorderIndex = reorderableRunIds.indexOf(runId);
-    if (reorderIndex === -1) return;
-    const beforeRunId =
-      direction === "up"
-        ? reorderIndex > 0
-          ? reorderableRunIds[reorderIndex - 1]!
-          : undefined
-        : reorderIndex < reorderableRunIds.length - 1
-          ? (reorderableRunIds[reorderIndex + 2] ?? null)
-          : undefined;
+    const beforeRunId = resolveQueuedRunReorderTarget(queuedRunIds, runId, direction);
     if (beforeRunId === undefined) return;
-    setBusyRunId(runId);
+    if (!beginMutation({ phase: "reordering", runId })) return;
+    const reorderIndex = queuedRunIds.indexOf(runId);
+    if (direction === "down" && collapsible && !showAll && reorderIndex >= QUEUE_VISIBLE_ROWS - 2) {
+      setShowAll(true);
+    }
     const result = await reorder({
       environmentId: props.environmentId,
       input: { threadId: props.threadId, runId, beforeRunId },
     });
-    setBusyRunId(null);
+    endMutation();
     if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
       const error = squashAtomCommandFailure(result);
       toastManager.add({
@@ -317,9 +328,6 @@ export function QueuedRunsControl({
       });
     }
   };
-
-  const collapsible = items.length > QUEUE_VISIBLE_ROWS;
-  const visibleItems = collapsible && !showAll ? items.slice(0, QUEUE_VISIBLE_ROWS - 1) : items;
 
   return (
     <section
@@ -353,10 +361,10 @@ export function QueuedRunsControl({
                 ),
               );
           const isEditing = item.runId !== null && item.runId === props.editingRunId;
-          const reorderIndex = item.runId !== null ? reorderableRunIds.indexOf(item.runId) : -1;
-          const showReorderControls = reorderableRunIds.length >= 2 && reorderIndex !== -1;
+          const reorderIndex = item.runId !== null ? queuedRunIds.indexOf(item.runId) : -1;
+          const showReorderControls = queuedRunIds.length >= 2 && reorderIndex !== -1;
           const canMoveUp = showReorderControls && reorderIndex > 0;
-          const canMoveDown = showReorderControls && reorderIndex < reorderableRunIds.length - 1;
+          const canMoveDown = showReorderControls && reorderIndex < queuedRunIds.length - 1;
           // The server decides on the agent's text, and a goal command can stop the turn.
           const sentText = { text: item.message?.text ?? item.text, attachments: item.attachments };
           const movesCommandFirst = isSlashCommand(sentText) && parseGoalCommand(sentText) === null;
@@ -404,7 +412,7 @@ export function QueuedRunsControl({
                       <Button
                         size="xs"
                         variant="ghost-muted"
-                        disabled={item.runId === null || busyRunId !== null}
+                        disabled={item.runId === null || isMutating}
                         onClick={() => {
                           if (item.runId !== null) {
                             void sendQueuedMessage(item.runId);
@@ -461,8 +469,8 @@ export function QueuedRunsControl({
                           <Button
                             size="icon-xs"
                             variant="ghost-muted"
-                            aria-label={gt`Move queued message up`}
-                            disabled={!canMoveUp || busyRunId !== null}
+                            aria-label={gt`Move queued message ${{ number: position + 1 }} up`}
+                            disabled={!canMoveUp || isMutating}
                             onClick={() => {
                               if (item.runId !== null) void move(item.runId, "up");
                             }}
@@ -477,8 +485,8 @@ export function QueuedRunsControl({
                           <Button
                             size="icon-xs"
                             variant="ghost-muted"
-                            aria-label={gt`Move queued message down`}
-                            disabled={!canMoveDown || busyRunId !== null}
+                            aria-label={gt`Move queued message ${{ number: position + 1 }} down`}
+                            disabled={!canMoveDown || isMutating}
                             onClick={() => {
                               if (item.runId !== null) void move(item.runId, "down");
                             }}
@@ -505,7 +513,7 @@ export function QueuedRunsControl({
                         disabled={
                           item.runId === null ||
                           !item.editable ||
-                          busyRunId !== null ||
+                          isMutating ||
                           props.editBlockedReason !== null
                         }
                         onClick={() => {
@@ -528,7 +536,7 @@ export function QueuedRunsControl({
                           size="icon-xs"
                           variant="ghost-muted"
                           aria-label={gt`Remove queued message`}
-                          disabled={item.runId === null || busyRunId !== null}
+                          disabled={item.runId === null || isMutating}
                           onClick={() => {
                             if (item.runId !== null) void remove(item.runId);
                           }}

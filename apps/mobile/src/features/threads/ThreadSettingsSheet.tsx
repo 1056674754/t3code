@@ -1,7 +1,6 @@
 import {
-  deriveContextWindowBreakdown,
-  deriveLatestContextWindowSnapshot,
-  latestProviderTurnTokenUsage,
+  contextWindowSharePercent,
+  deriveThreadContextWindowBreakdown,
   type ContextWindowBreakdown,
 } from "@t3tools/client-runtime/state/context-window";
 import {
@@ -1045,25 +1044,21 @@ function ThreadSettingsContextSection({
   const maxTokens = breakdown.maxTokens;
   const usedPercent =
     breakdown.usedPercentage !== null ? Math.round(breakdown.usedPercentage) : null;
-  const openingPercent =
-    breakdown.openingPromptPercentage !== null
-      ? Math.round(breakdown.openingPromptPercentage)
-      : null;
-  const sharePercent = (tokens: number) =>
-    maxTokens !== null && maxTokens > 0
-      ? Math.round(Math.max(0, Math.min(100, (tokens / maxTokens) * 100)))
-      : null;
   const usedLabel = formatTokens(breakdown.usedTokens, formattingLocale);
   const summaryValue =
     maxTokens !== null ? `${usedLabel} / ${formatTokens(maxTokens, formattingLocale)}` : usedLabel;
   const barColorClass =
-    usedPercent === null
-      ? "bg-foreground"
-      : usedPercent >= 90
-        ? "bg-danger"
-        : usedPercent >= 80
-          ? "bg-warning"
-          : "bg-foreground";
+    breakdown.severity === "danger"
+      ? "bg-danger-foreground"
+      : breakdown.severity === "warning"
+        ? "bg-warning-foreground"
+        : "bg-foreground";
+  const hasSnapshotCounters =
+    breakdown.inputTokens !== null ||
+    breakdown.cachedInputTokens !== null ||
+    breakdown.outputTokens !== null ||
+    breakdown.remainingTokens !== null;
+  const latestTurnTotals = breakdown.latestTurnTotals;
 
   const summaryHeader = (
     <View className="gap-2 px-4 py-3">
@@ -1123,54 +1118,94 @@ function ThreadSettingsContextSection({
         )}
         {expanded && breakdown.hasDetails ? (
           <View className="border-t border-border-subtle px-4 py-2.5">
-            {breakdown.openingPromptTokens !== null ? (
-              <View className="mb-1.5 flex-row items-baseline justify-between gap-2 rounded-lg bg-subtle px-2.5 py-2">
-                <Text className="text-xs text-foreground-muted">
-                  <T>Loaded before first message</T>
-                </Text>
-                <Text className="font-t3-medium text-xs tabular-nums text-foreground">
-                  {openingPercent !== null
-                    ? gt`${{ tokens: breakdown.openingPromptTokens.toLocaleString(formattingLocale) }} (${{ percent: openingPercent }}%)`
-                    : breakdown.openingPromptTokens.toLocaleString(formattingLocale)}
-                </Text>
+            {hasSnapshotCounters ? (
+              <View>
+                {breakdown.inputTokens !== null ? (
+                  <ContextBreakdownLine
+                    label={gt`Input tokens`}
+                    tokens={breakdown.inputTokens}
+                    percent={contextWindowSharePercent(breakdown.inputTokens, maxTokens)}
+                    locale={formattingLocale}
+                  />
+                ) : null}
+                {breakdown.cachedInputTokens !== null ? (
+                  <ContextBreakdownLine
+                    label={gt`Cached input`}
+                    tokens={breakdown.cachedInputTokens}
+                    percent={contextWindowSharePercent(breakdown.cachedInputTokens, maxTokens)}
+                    locale={formattingLocale}
+                  />
+                ) : null}
+                {breakdown.outputTokens !== null ? (
+                  <ContextBreakdownLine
+                    label={gt`Output tokens`}
+                    tokens={breakdown.outputTokens}
+                    percent={contextWindowSharePercent(breakdown.outputTokens, maxTokens)}
+                    detail={
+                      breakdown.reasoningOutputTokens !== null &&
+                      breakdown.reasoningOutputTokens > 0
+                        ? gt`incl. ${{ tokens: breakdown.reasoningOutputTokens.toLocaleString(formattingLocale) }} reasoning`
+                        : null
+                    }
+                    locale={formattingLocale}
+                  />
+                ) : null}
+                {breakdown.remainingTokens !== null ? (
+                  <ContextBreakdownLine
+                    label={gt({ context: "context window remaining tokens row label" })`Remaining`}
+                    tokens={breakdown.remainingTokens}
+                    percent={contextWindowSharePercent(breakdown.remainingTokens, maxTokens)}
+                    locale={formattingLocale}
+                  />
+                ) : null}
               </View>
             ) : null}
-            {breakdown.inputTokens !== null ? (
-              <ContextBreakdownLine
-                label={gt`Input tokens`}
-                tokens={breakdown.inputTokens}
-                percent={sharePercent(breakdown.inputTokens)}
-                locale={formattingLocale}
-              />
-            ) : null}
-            {breakdown.cachedReadTokens !== null ? (
-              <ContextBreakdownLine
-                label={gt`Cached read`}
-                tokens={breakdown.cachedReadTokens}
-                percent={sharePercent(breakdown.cachedReadTokens)}
-                locale={formattingLocale}
-              />
-            ) : null}
-            {breakdown.cacheWriteTokens !== null ? (
-              <ContextBreakdownLine
-                label={gt`Cache write`}
-                tokens={breakdown.cacheWriteTokens}
-                percent={sharePercent(breakdown.cacheWriteTokens)}
-                locale={formattingLocale}
-              />
-            ) : null}
-            {breakdown.outputTokens !== null ? (
-              <ContextBreakdownLine
-                label={gt`Output tokens`}
-                tokens={breakdown.outputTokens}
-                percent={sharePercent(breakdown.outputTokens)}
-                detail={
-                  breakdown.reasoningOutputTokens !== null && breakdown.reasoningOutputTokens > 0
-                    ? gt`incl. ${{ tokens: breakdown.reasoningOutputTokens.toLocaleString(formattingLocale) }} reasoning`
-                    : null
-                }
-                locale={formattingLocale}
-              />
+            {latestTurnTotals !== null ? (
+              <View
+                className={cn(hasSnapshotCounters && "mt-1.5 border-t border-border-subtle pt-1.5")}
+              >
+                <Text className="pb-0.5 text-2xs font-t3-medium text-foreground-muted">
+                  {gt`Latest turn total`}
+                </Text>
+                {latestTurnTotals.inputTokens !== null ? (
+                  <ContextBreakdownLine
+                    label={gt`Input tokens`}
+                    tokens={latestTurnTotals.inputTokens}
+                    percent={null}
+                    locale={formattingLocale}
+                  />
+                ) : null}
+                {latestTurnTotals.cachedInputTokens !== null ? (
+                  <ContextBreakdownLine
+                    label={gt`Cached input`}
+                    tokens={latestTurnTotals.cachedInputTokens}
+                    percent={null}
+                    locale={formattingLocale}
+                  />
+                ) : null}
+                {latestTurnTotals.cacheWriteTokens !== null ? (
+                  <ContextBreakdownLine
+                    label={gt`Cache write`}
+                    tokens={latestTurnTotals.cacheWriteTokens}
+                    percent={null}
+                    locale={formattingLocale}
+                  />
+                ) : null}
+                {latestTurnTotals.outputTokens !== null ? (
+                  <ContextBreakdownLine
+                    label={gt`Output tokens`}
+                    tokens={latestTurnTotals.outputTokens}
+                    percent={null}
+                    detail={
+                      latestTurnTotals.reasoningTokens !== null &&
+                      latestTurnTotals.reasoningTokens > 0
+                        ? gt`incl. ${{ tokens: latestTurnTotals.reasoningTokens.toLocaleString(formattingLocale) }} reasoning`
+                        : null
+                    }
+                    locale={formattingLocale}
+                  />
+                ) : null}
+              </View>
             ) : null}
             {breakdown.autoCompactThreshold !== null && breakdown.autoCompactThreshold > 0 ? (
               <View className="mt-1 border-t border-border-subtle pt-1.5">
@@ -1758,29 +1793,7 @@ export function ExistingThreadSettingsRouteScreen({
     ) ?? null;
   const updateModelSelection = (selection: ModelSelection) =>
     selectThreadModel(route.params, selection);
-  const projection = structure?.projection;
-  const activeProviderThread =
-    projection?.providerThreads.find(
-      (thread) => thread.id === projection.thread.activeProviderThreadId,
-    ) ?? null;
-  const liveUsage = projection
-    ? latestProviderTurnTokenUsage(projection.providerTurns, projection, activeProviderThread)
-    : null;
-  const contextSnapshot = projection
-    ? deriveLatestContextWindowSnapshot(
-        projection.visibleTurnItems,
-        liveUsage,
-        activeProviderThread,
-      )
-    : null;
-  const contextBreakdown =
-    contextSnapshot && projection
-      ? deriveContextWindowBreakdown(
-          contextSnapshot,
-          projection.providerTurns,
-          activeProviderThread,
-        )
-      : null;
+  const contextBreakdown = deriveThreadContextWindowBreakdown(structure?.projection);
 
   return (
     <ThreadSettingsPickerScreen

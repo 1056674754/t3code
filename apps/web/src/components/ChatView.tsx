@@ -395,10 +395,8 @@ import { ComposerSurface } from "./chat/ComposerSurface";
 import { resolveThreadSyncPhase } from "../threadSync";
 import { hasAvailableCompactionProvider } from "./chat/compaction.logic";
 import {
-  deriveContextWindowBreakdown,
-  deriveLatestContextWindowSnapshot,
+  deriveThreadContextWindowState,
   hasDismissedResumeCompaction,
-  latestProviderTurnTokenUsage,
   shouldOfferResumeCompaction,
 } from "@t3tools/client-runtime/state/context-window";
 import {
@@ -677,14 +675,6 @@ export default function ChatView(props: ChatViewProps) {
   const threadDetailLoading = threadSyncPhase === "loading";
   // Held back briefly, so a quick sync does not flash a status line at the end of the timeline.
   const delayedThreadSyncPhase = useDelayedStatus(routeThreadKey, threadSyncPhase);
-  const activeProviderThread = serverProjection?.providerThreads.find(
-    (thread) => thread.id === serverProjection.thread.activeProviderThreadId,
-  );
-  const activeThreadLiveTokenUsage = latestProviderTurnTokenUsage(
-    serverProjection?.providerTurns ?? [],
-    serverProjection,
-    activeProviderThread,
-  );
   const serverVisibleTurnItems = useQuietThreadVisibleTurnItems(routeThreadDetailRef);
   const serverThreadHistory = useThreadHistory(routeThreadDetailRef);
   const hasDeferredTurnWork = serverVisibleTurnItems.some(
@@ -1736,18 +1726,11 @@ export default function ChatView(props: ChatViewProps) {
     isCompacting,
     runlessWorkStartedAt,
   });
-  const activeContextWindow = deriveLatestContextWindowSnapshot(
-    serverVisibleTurnItems ?? [],
-    activeThreadLiveTokenUsage,
-    activeProviderThread,
-  );
-  const activeContextBreakdown = activeContextWindow
-    ? deriveContextWindowBreakdown(
-        activeContextWindow,
-        serverProjection?.providerTurns ?? [],
-        activeProviderThread,
-      )
-    : null;
+  const {
+    liveUsage: activeThreadLiveTokenUsage,
+    snapshot: activeContextWindow,
+    breakdown: activeContextBreakdown,
+  } = deriveThreadContextWindowState(serverProjection, serverVisibleTurnItems);
   const pendingBackgroundTasks = deriveThreadPendingBackgroundTasks(
     serverProjection,
     serverThreadShell,
@@ -3180,7 +3163,13 @@ export default function ChatView(props: ChatViewProps) {
         composerRef.current?.isCaretAtStart() === true &&
         queuedRunsControlRef.current?.editLatest(event.repeat) === true,
       "thread.stop": ({ event }) => {
-        if (!canInterruptRunningThread) return false;
+        if (
+          !canInterruptRunningThread ||
+          (event.key === "Escape" &&
+            (composerRef.current?.isVoiceInputActive() || hasPresentedActiveVoiceInput()))
+        ) {
+          return false;
+        }
         if (!event.repeat) void onInterruptStable();
       },
     },

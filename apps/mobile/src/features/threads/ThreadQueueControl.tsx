@@ -10,6 +10,7 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
+import { resolveQueuedRunReorderTarget } from "@t3tools/client-runtime/state/thread-workflows";
 import { resolveUserMessagePresentation } from "@t3tools/client-runtime/user-message";
 import type { ChatAttachment, EnvironmentId, RunId, ThreadId } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
@@ -48,7 +49,6 @@ import {
   REMOVE_QUEUED_MESSAGE_ACCESSIBILITY_LABEL,
   buildCancelQueuedRunCommand,
   buildReorderQueuedRunCommand,
-  resolveQueuedRunReorderTarget,
   resolveThreadQueueRowControls,
 } from "./threadQueueControlPresentation";
 
@@ -60,6 +60,14 @@ const EMPTY_QUEUED_COUNT_ATOM = Atom.make(0).pipe(
 
 type QueueTarget = { readonly environmentId: EnvironmentId; readonly threadId: ThreadId };
 type QueueAction = "steer" | "edit" | "moveUp" | "moveDown" | "remove";
+type QueueMutationState =
+  | { readonly phase: "idle" }
+  | { readonly phase: "resuming-queue" }
+  | { readonly phase: "sending"; readonly runId: RunId }
+  | { readonly phase: "reordering"; readonly runId: RunId }
+  | { readonly phase: "removing"; readonly runId: RunId };
+
+const IDLE_QUEUE_MUTATION: QueueMutationState = { phase: "idle" };
 
 function useThreadQueueWorkflow(target: QueueTarget) {
   return useAtomValue(environmentThreadDetails.queueWorkflowAtom(target));
@@ -156,18 +164,22 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
     label: "resume queue",
     reportFailure: false,
   });
-  const [resuming, setResuming] = useState(false);
-  const [busyRunId, setBusyRunId] = useState<RunId | null>(null);
+  const [mutation, setMutation] = useState<QueueMutationState>(IDLE_QUEUE_MUTATION);
+  const activeMutationRef = useRef<QueueMutationState>(IDLE_QUEUE_MUTATION);
   const [previewFile, setPreviewFile] = useState<FilePreviewSource | null>(null);
-  const busyRef = useRef(false);
+  const beginMutation = (next: Exclude<QueueMutationState, { readonly phase: "idle" }>) => {
+    if (activeMutationRef.current.phase !== "idle") return false;
+    activeMutationRef.current = next;
+    setMutation(next);
+    return true;
+  };
+  const endMutation = () => {
+    activeMutationRef.current = IDLE_QUEUE_MUTATION;
+    setMutation(IDLE_QUEUE_MUTATION);
+  };
+  const isMutating = mutation.phase !== "idle";
   const queuedRuns = workflow?.queuedRuns ?? [];
-  const reorderableRunIds = queuedRuns
-    .filter(
-      (entry) =>
-        entry.message?.delegatedCompletion === undefined &&
-        entry.message?.notification === undefined,
-    )
-    .map(({ run }) => run.id);
+  const queuedRunIds = queuedRuns.map(({ run }) => run.id);
 
   const hadQueuedRuns = useRef(queuedRuns.length > 0);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- pops the navigator once the server-side queue empties after it had runs
@@ -180,7 +192,7 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
   }, [navigation, queuedRuns.length]);
 
   const act = async (runId: RunId, action: QueueAction) => {
-    if (busyRef.current) return;
+    if (activeMutationRef.current.phase !== "idle") return;
     const index = queuedRuns.findIndex(({ run }) => run.id === runId);
     if (index < 0) return;
     if (action === "edit") {
@@ -215,17 +227,15 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
     }
     if (action === "moveUp" || action === "moveDown") {
       const beforeRunId = resolveQueuedRunReorderTarget(
-        reorderableRunIds,
+        queuedRunIds,
         runId,
         action === "moveUp" ? "up" : "down",
       );
       if (beforeRunId === undefined) return;
-      busyRef.current = true;
-      setBusyRunId(runId);
+      if (!beginMutation({ phase: "reordering", runId })) return;
       void Haptics.selectionAsync();
       const result = await reorder(buildReorderQueuedRunCommand({ ...target, runId, beforeRunId }));
-      busyRef.current = false;
-      setBusyRunId(null);
+      endMutation();
       if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
         const error = squashAtomCommandFailure(result);
         Dialog.alert(
@@ -235,29 +245,34 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
       }
       return;
     }
-    if (action !== "steer" && action !== "remove") return;
-    if (action === "steer" && workspaceMissing) return;
-    busyRef.current = true;
-    setBusyRunId(runId);
+    if (action === "remove") {
+      if (!beginMutation({ phase: "removing", runId })) return;
+      void Haptics.selectionAsync();
+      await cancel(buildCancelQueuedRunCommand({ ...target, runId }));
+      endMutation();
+      return;
+    }
+    if (action !== "steer" || workspaceMissing) return;
+    const canSendNow = workflow?.canSendNow === true;
+    const targetActiveRunId =
+      !canSendNow && workflow?.activeRun && workflow.canPromoteToSteer
+        ? workflow.activeRun.id
+        : null;
+    if (!canSendNow && targetActiveRunId === null) return;
+    if (!beginMutation({ phase: "sending", runId })) return;
     void Haptics.selectionAsync();
-    const result =
-      action === "remove"
-        ? await cancel(buildCancelQueuedRunCommand({ ...target, runId }))
-        : workflow?.canSendNow
-          ? await resume({ ...target, input: { threadId: target.threadId, runId } })
-          : workflow?.activeRun && workflow.canPromoteToSteer
-            ? await promote({
-                ...target,
-                input: {
-                  threadId: target.threadId,
-                  queuedRunId: runId,
-                  targetRunId: workflow.activeRun.id,
-                },
-              })
-            : null;
-    busyRef.current = false;
-    setBusyRunId(null);
-    if (action === "steer" && result?._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+    const result = canSendNow
+      ? await resume({ ...target, input: { threadId: target.threadId, runId } })
+      : await promote({
+          ...target,
+          input: {
+            threadId: target.threadId,
+            queuedRunId: runId,
+            targetRunId: targetActiveRunId!,
+          },
+        });
+    endMutation();
+    if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
       const error = squashAtomCommandFailure(result);
       Dialog.alert(
         m(msg("Could not send queued message")),
@@ -282,17 +297,15 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
           </Text>
           <Button
             label={gt`Resume queue`}
-            disabled={workspaceMissing || resuming || busyRunId !== null}
+            disabled={workspaceMissing || isMutating}
             onPress={async () => {
-              if (workspaceMissing || busyRef.current) return;
-              busyRef.current = true;
-              setResuming(true);
+              if (workspaceMissing) return;
+              if (!beginMutation({ phase: "resuming-queue" })) return;
               const result = await resumeHeldQueue({
                 ...target,
                 input: { threadId: target.threadId },
               });
-              busyRef.current = false;
-              setResuming(false);
+              endMutation();
               // A usage limit holds the queue until the composer's Resume thread continues the run.
               if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
                 const error = squashAtomCommandFailure(result);
@@ -315,7 +328,7 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
       ) : null}
       {queuedRuns.map(({ run, text, attachments, context, message }, index) => {
         const controls = resolveThreadQueueRowControls({
-          busy: busyRunId !== null,
+          busy: isMutating,
           // A fresh message starts its own turn: it may skip compaction, but not steer into a turn.
           canPromoteToSteer:
             !workspaceMissing &&
@@ -330,19 +343,17 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
         });
         const title =
           controls.displayText || (attachments.length > 0 ? gt`Attachments` : gt`Queued message`);
-        const reorderIndex = reorderableRunIds.indexOf(run.id);
-        const showReorderControls = reorderableRunIds.length >= 2 && reorderIndex !== -1;
-        const canMoveUp =
-          showReorderControls && !controls.isEditing && busyRunId === null && reorderIndex > 0;
+        const showReorderControls = queuedRunIds.length >= 2;
+        const canMoveUp = showReorderControls && !controls.isEditing && !isMutating && index > 0;
         const canMoveDown =
           showReorderControls &&
           !controls.isEditing &&
-          busyRunId === null &&
-          reorderIndex < reorderableRunIds.length - 1;
+          !isMutating &&
+          index < queuedRunIds.length - 1;
         return (
           <View key={run.id} className="flex-row items-center border-b border-border bg-sheet">
             <QueueRowSwipeable
-              enabled={busyRunId === null && controls.canDismiss}
+              enabled={!isMutating && controls.canDismiss}
               background={theme["--color-sheet"]}
               onRemove={() => void act(run.id, "remove")}
             >
