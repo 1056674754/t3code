@@ -92,11 +92,9 @@ export function ThreadWorkflowGroup(props: {
               }
             />
           </RowPressable>
-          {stoppable ? (
-            <RowActionSlot cardEdge>
-              <SubagentStopButton environmentId={props.environmentId} subagent={props.subagent} />
-            </RowActionSlot>
-          ) : null}
+          <RowActionSlot cardEdge available={stoppable}>
+            <SubagentStopButton environmentId={props.environmentId} subagent={props.subagent} />
+          </RowActionSlot>
         </View>
         {rail.length > 0 ? (
           <ScrollView
@@ -297,6 +295,7 @@ function WorkflowHeaderLayout(props: {
   const elapsed = useElapsedLabel(props.timing);
   return (
     <ListRowLayout
+      trailingAction
       icon="point.3.connected.trianglepath.dotted"
       label={props.label}
       description={props.statusLabel}

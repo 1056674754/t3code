@@ -203,7 +203,7 @@ function AgentRow(props: {
     <View className="flex-row items-center">
       {content}
       {/* On iOS the slot stays reserved so running and finished rows share a trailing edge. */}
-      <RowActionSlot>
+      <RowActionSlot titleLine>
         <SubagentStopButton environmentId={props.environmentId} subagent={subagent} />
       </RowActionSlot>
     </View>

@@ -1,6 +1,6 @@
 import type { IconButtonProps } from "./IconButton.types";
 import { cn } from "../../lib/cn";
-import { Pressable } from "react-native";
+import { Platform, Pressable } from "react-native";
 
 import { SymbolView } from "./AppSymbol";
 
@@ -14,7 +14,7 @@ const VARIANT_CLASS_NAMES = {
 export function IconButton(props: IconButtonProps) {
   const variant = props.variant ?? "standard";
   const [containerClassName, iconTintClassName] = VARIANT_CLASS_NAMES[variant];
-  const compact = props.size === "compact";
+  const compact = Platform.OS === "ios" && props.size === "compact";
   return (
     <Pressable
       // Keeps the compact button's touch target at 44 points.

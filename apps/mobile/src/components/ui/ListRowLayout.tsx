@@ -27,7 +27,12 @@ export function ListRowLayout({
   disabled,
   accessory,
   tone = "default",
-}: ListRowContentProps & { readonly accessory?: ReactNode; readonly tone?: "default" | "danger" }) {
+  trailingAction = false,
+}: ListRowContentProps & {
+  readonly accessory?: ReactNode;
+  readonly tone?: "default" | "danger";
+  readonly trailingAction?: boolean;
+}) {
   const { fontScale } = useWindowDimensions();
   const stackDetail = fontScale >= 1.5;
   return (
@@ -35,6 +40,7 @@ export function ListRowLayout({
       className={cn(
         "min-h-14 flex-row items-center gap-3 px-4 py-3",
         description && "min-h-18",
+        trailingAction && Platform.OS === "ios" && "pr-0",
         disabled && "opacity-45",
       )}
     >
