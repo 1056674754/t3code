@@ -149,6 +149,7 @@ export function QuestionAttachments(props: {
         key,
         kind,
         maxUploadBytes: capabilities?.fileAttachments?.maxUploadBytes,
+        resizeImages: await loadResizeImageAttachments(),
         isActive: () => scope.active,
         append: (attachments) => append(key, attachments),
       });

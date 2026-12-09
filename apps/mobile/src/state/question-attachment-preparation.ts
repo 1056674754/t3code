@@ -4,7 +4,6 @@ import {
   type ComposerMediaSource,
   type DraftComposerAttachment,
 } from "../lib/composerImages";
-import { loadResizeImageAttachments } from "./preferences";
 import { startComposerDraftOperation } from "./composerDraftOperations";
 import { changeQuestionAttachmentPreparation } from "./question-attachments";
 import {
@@ -102,27 +101,27 @@ export async function pickQuestionAttachments(
     readonly key: string;
     readonly kind: ComposerMediaSource | "files";
     readonly maxUploadBytes?: number | undefined;
+    readonly resizeImages?: boolean;
   },
 ): Promise<{ error: string | null; rejected: number }> {
   const preparation = startQuestionImagePreparation(input.key, true);
   try {
     const existingCount = getComposerDraftSnapshot(input.key).attachments.length;
     const acceptSelection = () => input.isActive() && preparation.acceptSelection();
-    const resizeImages = await loadResizeImageAttachments();
     const result =
       input.kind === "files"
         ? await pickComposerFiles({
             existingCount,
             maxBytes: input.maxUploadBytes,
             acceptSelection,
-            resizeImages,
+            resizeImages: input.resizeImages,
           })
         : await pickComposerMedia({
             existingCount,
             source: input.kind,
             maxVideoBytes: input.maxUploadBytes,
             acceptSelection,
-            resizeImages,
+            resizeImages: input.resizeImages,
           });
     const attachments = "files" in result ? result.files : result.attachments;
     return await preparation.complete({ attachments, error: result.error }, input);
