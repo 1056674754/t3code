@@ -43,6 +43,30 @@ export function buildReviewCommentTarget<Line extends ReviewCommentLine>(
   };
 }
 
+export function isFileReviewSectionId(sectionId: string): boolean {
+  return sectionId.startsWith("file:");
+}
+
+export function isFileQuoteReviewComment(comment: {
+  readonly sectionId: string;
+  readonly text: string;
+}): boolean {
+  return isFileReviewSectionId(comment.sectionId) && comment.text.trim().length === 0;
+}
+
+export function inferReviewCommentFenceLanguage(filePath: string): string {
+  const normalizedPath = filePath.replaceAll("\\", "/");
+  const fileName = normalizedPath.slice(normalizedPath.lastIndexOf("/") + 1).toLowerCase();
+  const extensionIndex = fileName.lastIndexOf(".");
+  if (extensionIndex > 0 && extensionIndex < fileName.length - 1) {
+    return fileName.slice(extensionIndex + 1);
+  }
+  if (fileName.startsWith(".") && fileName.length > 1) {
+    return fileName.slice(1);
+  }
+  return "text";
+}
+
 export function formatReviewSelectedRangeLabel<Line extends ReviewCommentLine>(
   target: ReviewCommentTarget<Line>,
 ): string {
@@ -54,6 +78,10 @@ export function formatReviewSelectedRangeLabel<Line extends ReviewCommentLine>(
 
   if (firstNumber === null || lastNumber === null || firstNumber > lastNumber) {
     return lines.length === 1 ? "line" : `${lines.length} lines`;
+  }
+
+  if (isFileReviewSectionId(target.sectionId)) {
+    return firstNumber === lastNumber ? `L${firstNumber}` : `L${firstNumber} to L${lastNumber}`;
   }
 
   const firstMarker = diffChangeMarker(firstLine.change).trim();
@@ -116,27 +144,37 @@ export function formatReviewCommentContext<Line extends ReviewCommentLine>(
   target: ReviewCommentTarget<Line>,
   comment: string,
 ): string {
+  const isFile = isFileReviewSectionId(target.sectionId);
+  const trimmedComment = comment.trim();
+  const sectionTitle =
+    isFile && trimmedComment.length === 0 && target.sectionTitle === "File comment"
+      ? "File excerpt"
+      : target.sectionTitle;
   const rangeLabel = formatReviewSelectedRangeLabel(target);
-  const diff = formatDiffExcerpt(getSelectedReviewCommentLines(target));
+  const selectedLines = getSelectedReviewCommentLines(target);
+  const body = isFile
+    ? selectedLines.map((line) => line.content).join("\n")
+    : formatDiffExcerpt(selectedLines);
+  const fenceLanguage = isFile ? inferReviewCommentFenceLanguage(target.filePath) : "diff";
   const longestBacktickRun = Math.max(
     0,
-    ...Array.from(diff.matchAll(/`+/g), (match) => match[0].length),
+    ...Array.from(body.matchAll(/`+/g), (match) => match[0].length),
   );
   const fence = "`".repeat(Math.max(3, longestBacktickRun + 1));
   return [
     [
       "<review_comment",
       ` sectionId="${escapeReviewCommentAttribute(target.sectionId)}"`,
-      ` sectionTitle="${escapeReviewCommentAttribute(target.sectionTitle)}"`,
+      ` sectionTitle="${escapeReviewCommentAttribute(sectionTitle)}"`,
       ` filePath="${escapeReviewCommentAttribute(target.filePath)}"`,
       ` startIndex="${target.startIndex}"`,
       ` endIndex="${target.endIndex}"`,
       ` rangeLabel="${escapeReviewCommentAttribute(rangeLabel)}"`,
       ">",
     ].join(""),
-    comment.trim(),
-    `${fence}diff`,
-    diff,
+    trimmedComment,
+    `${fence}${fenceLanguage}`,
+    body,
     fence,
     "</review_comment>",
   ].join("\n");

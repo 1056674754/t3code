@@ -10,6 +10,7 @@ import {
 
 import {
   formatReviewCommentContext,
+  isFileReviewSectionId,
   relocateReviewComment,
   type ReviewCommentTarget as SharedReviewCommentTarget,
 } from "@t3tools/shared/reviewCommentFormat";
@@ -151,6 +152,15 @@ export function startReviewCommentRange(
   setSelection({ scope, target: null, pending });
 }
 
+/** Selects an anchor line immediately as both the pending range start and active single-line target. */
+export function selectReviewCommentAnchor(
+  scope: ReviewCommentSelectionScope,
+  pending: PendingReviewCommentRange,
+  target: ReviewCommentTarget,
+) {
+  setSelection({ scope, target, pending });
+}
+
 export function clearReviewCommentTarget() {
   setSelection(EMPTY_SELECTION);
 }
@@ -234,6 +244,20 @@ export function reviewCommentRangeText(rangeLabel: string, resolve: MessageResol
       );
 }
 
+const REVIEW_SECTION_TITLES: ReadonlyMap<string, string> = new Map([
+  ["File comment", msg("File comment")],
+  ["File excerpt", msg("File excerpt")],
+  ["Review guide", msg("Review guide")],
+]);
+
+/** A stored review comment `sectionTitle` in the UI language; the record itself stays English. */
+export function reviewCommentSectionText(sectionTitle: string, resolve: MessageResolver): string {
+  const known = REVIEW_SECTION_TITLES.get(sectionTitle);
+  if (known !== undefined) return resolve(known);
+  const number = /^PR #(\d+) review$/u.exec(sectionTitle)?.[1];
+  return number === undefined ? sectionTitle : resolve(msg`PR #${{ number }} review`);
+}
+
 /** A review comment chip's stored "app.ts +3 to +5" label with its range in the UI language. */
 export function reviewCommentChipLabel(
   label: string,
@@ -283,11 +307,24 @@ const isReviewCommentContextRecord = Schema.is(ReviewCommentContextRecord);
 
 /** Parses only the generated block, so markup in the note cannot end it or open its fence. */
 export function reviewCommentComposerDraft(target: ReviewCommentTarget, comment: string) {
-  const draft = upgradeLegacyContextMessage(formatReviewCommentContext(target, ""));
-  const record = { ...draft.records[0], text: comment.trim() };
+  const trimmedComment = comment.trim();
+  const normalizedTarget =
+    isFileReviewSectionId(target.sectionId) && target.sectionTitle === "File comment"
+      ? {
+          ...target,
+          // oxlint-disable-next-line t3code/no-untranslated-copy -- stored in the review comment record sent to the agent
+          sectionTitle: trimmedComment.length > 0 ? "File comment" : "File excerpt",
+        }
+      : target;
+  const draft = upgradeLegacyContextMessage(formatReviewCommentContext(normalizedTarget, ""));
+  const record = {
+    ...draft.records[0],
+    sectionTitle: normalizedTarget.sectionTitle,
+    text: trimmedComment,
+  };
   return isReviewCommentContextRecord(record)
     ? { text: draft.text, records: [record] }
-    : upgradeLegacyContextMessage(formatReviewCommentContext(target, comment));
+    : upgradeLegacyContextMessage(formatReviewCommentContext(normalizedTarget, trimmedComment));
 }
 export function parseReviewInlineComments(
   value: string,

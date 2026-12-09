@@ -162,6 +162,79 @@ describe("review comment serialization", () => {
       expect(isUserAuthoredReviewComment(legacyPrSegment.comment)).toBe(true);
     }
   });
+
+  it("formats multi-line file quotes with L-ranges, inferred fence language, and empty notes", () => {
+    const fileTarget: ReviewCommentTarget = {
+      sectionId: "file:src/config.ts",
+      sectionTitle: "File comment",
+      filePath: "src/config.ts",
+      startIndex: 1,
+      endIndex: 2,
+      lines: [
+        {
+          kind: "line",
+          id: "source-line:0",
+          change: "context",
+          oldLineNumber: 1,
+          newLineNumber: 1,
+          oldPosition: 1,
+          newPosition: 1,
+          content: "const a = 1;",
+          additionTokenIndex: null,
+          deletionTokenIndex: null,
+          comparison: null,
+        },
+        {
+          kind: "line",
+          id: "source-line:1",
+          change: "context",
+          oldLineNumber: 2,
+          newLineNumber: 2,
+          oldPosition: 2,
+          newPosition: 2,
+          content: "const b = 2;",
+          additionTokenIndex: null,
+          deletionTokenIndex: null,
+          comparison: null,
+        },
+        {
+          kind: "line",
+          id: "source-line:2",
+          change: "context",
+          oldLineNumber: 3,
+          newLineNumber: 3,
+          oldPosition: 3,
+          newPosition: 3,
+          content: "const c = 3;",
+          additionTokenIndex: null,
+          deletionTokenIndex: null,
+          comparison: null,
+        },
+      ],
+    };
+
+    const quoteDraft = reviewCommentComposerDraft(fileTarget, "");
+    expect(quoteDraft.records[0]).toMatchObject({
+      kind: "review-comment",
+      sectionId: "file:src/config.ts",
+      sectionTitle: "File excerpt",
+      rangeLabel: "L2 to L3",
+      text: "",
+      fenceLanguage: "ts",
+      diff: "const b = 2;\nconst c = 3;",
+    });
+
+    const commentedDraft = reviewCommentComposerDraft(fileTarget, "Explain this block");
+    expect(commentedDraft.records[0]).toMatchObject({
+      kind: "review-comment",
+      sectionId: "file:src/config.ts",
+      sectionTitle: "File comment",
+      rangeLabel: "L2 to L3",
+      text: "Explain this block",
+      fenceLanguage: "ts",
+      diff: "const b = 2;\nconst c = 3;",
+    });
+  });
 });
 
 describe("review comment selection store", () => {

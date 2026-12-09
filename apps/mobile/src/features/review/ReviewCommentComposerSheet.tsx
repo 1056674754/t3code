@@ -94,8 +94,8 @@ export function ReviewCommentComposerSheet(props: ReviewCommentComposerSheetProp
   const lastLine = selectedLines[selectedLines.length - 1] ?? null;
   const firstNumber = firstLine ? getReviewUnifiedLineNumber(firstLine) : null;
   const lastNumber = lastLine ? getReviewUnifiedLineNumber(lastLine) : null;
-  const canSubmit =
-    commentText.trim().length > 0 && target !== null && !!environmentId && !!threadId;
+  const canQuote = target !== null && !!environmentId && !!threadId;
+  const canSubmit = commentText.trim().length > 0 && canQuote;
   const selectionLabel =
     selectedLines.length === 1
       ? firstNumber !== null
@@ -144,6 +144,22 @@ export function ReviewCommentComposerSheet(props: ReviewCommentComposerSheetProp
     }
   }
 
+  const handleQuote = () => {
+    if (!target || !environmentId || !threadId) {
+      return;
+    }
+
+    appendReviewCommentToDraft({
+      environmentId,
+      threadId,
+      draft: reviewCommentComposerDraft(target, commentText),
+      attachments: attachmentsRef.current,
+    });
+    scheduleUnusedComposerAttachmentCleanup(attachmentsRef.current);
+    replaceAttachments([]);
+    dismissComposer();
+  };
+
   const handleSubmit = () => {
     if (!target || !environmentId || !threadId || commentText.trim().length === 0) {
       return;
@@ -173,6 +189,15 @@ export function ReviewCommentComposerSheet(props: ReviewCommentComposerSheetProp
                 onPress={() => void handlePickImages()}
               />
               <View className="flex-1" />
+              <ControlPill
+                accessibilityLabel={gt({
+                  context: "verb, quotes selected code into the prompt",
+                })`Quote`}
+                icon="quote.bubble"
+                label={gt({ context: "verb, quotes selected code into the prompt" })`Quote`}
+                disabled={!canQuote}
+                onPress={handleQuote}
+              />
               <ControlPill
                 accessibilityLabel={gt({ context: "verb, submit button" })`Comment`}
                 icon="arrow.up"

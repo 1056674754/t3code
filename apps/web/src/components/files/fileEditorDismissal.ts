@@ -4,6 +4,7 @@ interface FileEditorDismissalOptions {
     setSelections: (selections: []) => void;
   };
   isBlocked: () => boolean;
+  isIgnoredTarget?: (event: PointerEvent) => boolean;
   onDismiss: () => void;
 }
 
@@ -31,10 +32,11 @@ export function installFileEditorDismissal({
   root,
   editor,
   isBlocked,
+  isIgnoredTarget,
   onDismiss,
 }: FileEditorDismissalOptions): () => void {
   const handlePointerDown = (event: PointerEvent) => {
-    if (isBlocked() || event.composedPath().includes(root)) return;
+    if (isBlocked() || event.composedPath().includes(root) || isIgnoredTarget?.(event)) return;
     dismissFileEditorInteraction({ root, editor, onDismiss });
   };
   const handleKeyDown = (event: KeyboardEvent) => {

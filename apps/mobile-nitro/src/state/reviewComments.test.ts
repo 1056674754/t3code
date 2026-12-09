@@ -41,3 +41,50 @@ it.each([
     diff: "@@ -6,0 +7,1 @@\n+const retryLimit = 4;",
   });
 });
+
+it("adds zero-note and commented multi-line file excerpts with inferred language and raw lines", () => {
+  const fileTarget: ReviewCommentTarget = {
+    sectionId: "file:src/main.ts",
+    sectionTitle: "File comment",
+    filePath: "src/main.ts",
+    startIndex: 0,
+    endIndex: 1,
+    lines: [
+      {
+        change: "context",
+        oldLineNumber: 1,
+        newLineNumber: 1,
+        oldPosition: 1,
+        newPosition: 1,
+        content: "const first = 1;",
+      },
+      {
+        change: "context",
+        oldLineNumber: 2,
+        newLineNumber: 2,
+        oldPosition: 2,
+        newPosition: 2,
+        content: "const second = 2;",
+      },
+    ],
+  };
+  const ref = { environmentId: EnvironmentId.make("env"), threadId: ThreadId.make("file-quote") };
+
+  expect(addReviewComment(ref, fileTarget, "")).toBe(true);
+  expect(addReviewComment(ref, fileTarget, "Check this")).toBe(true);
+  const records = appAtomRegistry.get(pendingReviewCommentsAtom(ref)).map((item) => item.record);
+  expect(records[0]).toMatchObject({
+    sectionTitle: "File excerpt",
+    rangeLabel: "L1 to L2",
+    text: "",
+    fenceLanguage: "ts",
+    diff: "const first = 1;\nconst second = 2;",
+  });
+  expect(records[1]).toMatchObject({
+    sectionTitle: "File comment",
+    rangeLabel: "L1 to L2",
+    text: "Check this",
+    fenceLanguage: "ts",
+    diff: "const first = 1;\nconst second = 2;",
+  });
+});

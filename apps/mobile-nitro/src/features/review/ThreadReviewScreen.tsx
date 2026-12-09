@@ -11,6 +11,7 @@ import {
 import { AsyncResult } from "effect/reactivity";
 import { msg, plural, part } from "gt-i18n";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { Platform } from "nitro-ui-core";
 import { type StackNavigationProp, useNavigation, useRoute } from "nitro-ui-navigation";
 import { Text, View } from "nitro-ui-renderer";
 
@@ -28,14 +29,18 @@ import { useOptionalAtomValue } from "../../state/optionalAtom.ts";
 import { orchestrationEnvironment } from "../../state/orchestration.ts";
 import { appAtomRegistry } from "../../state/registry.ts";
 import { reviewEnvironment } from "../../state/review.ts";
-import { pendingReviewCommentsAtom, relocateReviewComments } from "../../state/reviewComments.ts";
+import {
+  addReviewComment,
+  pendingReviewCommentsAtom,
+  relocateReviewComments,
+} from "../../state/reviewComments.ts";
 import { Button } from "../../ui/Button.tsx";
 import { Icon } from "../../ui/Icon.tsx";
 import { NavigationBar } from "../../ui/NavigationBar.tsx";
 import { Pressable } from "../../ui/Pressable.tsx";
 import { preferencesAtom } from "../../state/preferences.ts";
 import { useTheme } from "../../ui/theme.ts";
-import { chooseOption } from "../../ui/uikit.ts";
+import { alert, chooseOption } from "../../ui/uikit.ts";
 import { ListMessage } from "../forge/ForgeUI.tsx";
 import { useThreadWorkspace } from "../files/threadWorkspace.ts";
 import { ChangedFilesInspectorPane } from "./ChangedFilesInspectorPane.tsx";
@@ -193,7 +198,10 @@ export function ThreadReviewScreen(props?: { readonly inspector?: ThreadReviewIn
   const comments = useMemo(
     () =>
       pending
-        .filter((comment) => comment.record.sectionId === section?.id)
+        .filter(
+          (comment) =>
+            comment.record.sectionId === section?.id && comment.record.text.trim().length > 0,
+        )
         .map(inlineReviewComment),
     [pending, section?.id],
   );
@@ -242,6 +250,25 @@ export function ThreadReviewScreen(props?: { readonly inspector?: ThreadReviewIn
   const openComment = () => navigation.push("ThreadReviewComment", { ...threadRef });
   const clearSelection = () =>
     appAtomRegistry.set(reviewCommentSelectionAtom, EMPTY_REVIEW_COMMENT_SELECTION);
+  const [quotedCount, setQuotedCount] = useState(0);
+  useEffect(() => {
+    if (quotedCount === 0) return;
+    const timer = setTimeout(() => setQuotedCount(0), 2200);
+    return () => clearTimeout(timer);
+  }, [quotedCount]);
+  const quoteRange = () => {
+    if (rangeTarget === null) return;
+    if (!addReviewComment(threadRef, rangeTarget, "")) {
+      alert(
+        m(msg("Too many context items")),
+        m(msg("Remove some context from the draft and try again.")),
+      );
+      return;
+    }
+    clearSelection();
+    setQuotedCount((count) => count + 1);
+  };
+  const quoteIcon = Platform.OS === "ios" ? "quote.bubble" : "text.bubble";
 
   const onPressLine = (rowId: string, gesture: "tap" | "longPress") => {
     if (section === null || scope === null) return;
@@ -503,13 +530,22 @@ export function ThreadReviewScreen(props?: { readonly inspector?: ThreadReviewIn
             {selectionTitle}
           </Text>
           {rangeTarget ? (
-            <Button
-              label={m(msg({ context: "verb, submit button" })`Comment`)}
-              icon="text.bubble"
-              tone="primary"
-              compact
-              onPress={openComment}
-            />
+            <>
+              <Button
+                label={m(msg({ context: "verb, quotes selected code into the prompt" })`Quote`)}
+                icon={quoteIcon}
+                tone="primary"
+                compact
+                onPress={quoteRange}
+              />
+              <Button
+                label={m(msg({ context: "verb, submit button" })`Comment`)}
+                icon="text.bubble"
+                tone="secondary"
+                compact
+                onPress={openComment}
+              />
+            </>
           ) : null}
           <Pressable
             onPress={clearSelection}
@@ -519,6 +555,30 @@ export function ThreadReviewScreen(props?: { readonly inspector?: ThreadReviewIn
           </Pressable>
         </View>
       )}
+      {selectionTitle === null && quotedCount > 0 ? (
+        <View
+          layout={{
+            position: "absolute",
+            left: insets.left + 24,
+            right: insets.right + 24,
+            bottom: insets.bottom + 16,
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "center",
+            gap: 8,
+            paddingLeft: 16,
+            paddingRight: 16,
+            paddingTop: 10,
+            paddingBottom: 10,
+          }}
+          style={{ background: theme.groupedCard, cornerRadius: 22 }}
+        >
+          <Icon name="checkmark.circle" size={16} color={theme.foreground} />
+          <Text fontSize={14} fontWeight="medium" color={theme.foreground} iosRenderer="label">
+            {m(msg("Quoted in draft"))}
+          </Text>
+        </View>
+      ) : null}
     </View>
   );
 }

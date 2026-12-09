@@ -11,6 +11,7 @@ import {
 } from "@t3tools/shared/composerContextReferences";
 import {
   formatReviewCommentContext,
+  isFileReviewSectionId,
   relocateReviewComment,
   type ReviewCommentLine,
   type ReviewCommentTarget,
@@ -51,9 +52,22 @@ export function addReviewComment(
   const current = appAtomRegistry.get(atom);
   if (current.length >= COMPOSER_CONTEXT_MAX_RECORDS) return false;
   // Parses only the generated block, so markup in the note cannot end it or open its fence.
-  const draft = upgradeLegacyContextMessage(formatReviewCommentContext(target, ""));
+  const trimmedComment = comment.trim();
+  const normalizedTarget =
+    isFileReviewSectionId(target.sectionId) && target.sectionTitle === "File comment"
+      ? {
+          ...target,
+          // oxlint-disable-next-line t3code/no-untranslated-copy -- stored in the review comment record sent to the agent
+          sectionTitle: trimmedComment.length > 0 ? "File comment" : "File excerpt",
+        }
+      : target;
+  const draft = upgradeLegacyContextMessage(formatReviewCommentContext(normalizedTarget, ""));
   const { text, context } = reidentifyComposerContext(draft.text, draft.records, randomUUID);
-  const record = { ...context.records[0], text: comment.trim() };
+  const record = {
+    ...context.records[0],
+    sectionTitle: normalizedTarget.sectionTitle,
+    text: trimmedComment,
+  };
   if (!isReviewCommentContextRecord(record)) return false;
   appAtomRegistry.set(atom, [...current, { reference: text.trim(), record }]);
   return true;
