@@ -5,6 +5,7 @@ import {
   isFileQuoteReviewComment,
   isFileReviewSectionId,
   isUserAuthoredReviewComment,
+  resolveReviewCommentSectionTitle,
 } from "@t3tools/shared/reviewCommentFormat";
 import { ReadOnlySourcePreview } from "./files/AttachmentFilePreview";
 import type {
@@ -451,10 +452,7 @@ const USER_MESSAGE_MARKDOWN: MarkdownExtensions = { userMessage: true, leadingWh
 
 function ComposerReviewCommentDetails({ comment }: { comment: ReviewCommentContext }) {
   const messages = useMessages();
-  const sectionTitle =
-    isFileQuoteReviewComment(comment) && comment.sectionTitle === "File comment"
-      ? "File excerpt"
-      : comment.sectionTitle;
+  const sectionTitle = resolveReviewCommentSectionTitle(comment);
   const previewName =
     isFileReviewSectionId(comment.sectionId) || (comment.fenceLanguage ?? "diff") !== "diff"
       ? comment.filePath || `review.${comment.fenceLanguage || "txt"}`

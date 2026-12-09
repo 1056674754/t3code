@@ -1,3 +1,7 @@
+import {
+  COMPOSER_CONTEXT_REVIEW_DIFF_MAX_CHARS,
+  COMPOSER_CONTEXT_REVIEW_TEXT_MAX_CHARS,
+} from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 import { upgradeLegacyContextMessage } from "@t3tools/shared/composerContextLegacy";
 import { isUserAuthoredReviewComment } from "@t3tools/shared/reviewCommentFormat";
@@ -234,6 +238,58 @@ describe("review comment serialization", () => {
       fenceLanguage: "ts",
       diff: "const b = 2;\nconst c = 3;",
     });
+  });
+
+  it("clamps >32 KB excerpts, >16 KB notes, and >255-char sectionIds to schema bounds instead of emitting raw XML", () => {
+    const deepPath = `${"nested/".repeat(45)}large.ts`;
+    const hugeTarget: ReviewCommentTarget = {
+      sectionId: `file:${deepPath}`,
+      sectionTitle: "File comment",
+      filePath: deepPath,
+      startIndex: 0,
+      endIndex: 0,
+      lines: [
+        {
+          kind: "line",
+          id: "source-line:0",
+          change: "context",
+          oldLineNumber: 1,
+          newLineNumber: 1,
+          oldPosition: 1,
+          newPosition: 1,
+          content: "x".repeat(COMPOSER_CONTEXT_REVIEW_DIFF_MAX_CHARS + 4_000),
+          additionTokenIndex: null,
+          deletionTokenIndex: null,
+          comparison: null,
+        },
+      ],
+    };
+
+    const quoteDraft = reviewCommentComposerDraft(hugeTarget, "");
+    expect(quoteDraft.text).not.toContain("<review_comment");
+    expect(quoteDraft.records).toHaveLength(1);
+    const quoteRecord = quoteDraft.records[0]!;
+    expect(quoteRecord.kind).toBe("review-comment");
+    if (quoteRecord.kind === "review-comment" && !("payload" in quoteRecord)) {
+      expect(quoteRecord.sectionId.startsWith("file:")).toBe(true);
+      expect(quoteRecord.sectionId.length).toBeLessThanOrEqual(255);
+      expect(quoteRecord.filePath).toBe(deepPath);
+      expect(quoteRecord.sectionTitle).toBe("File excerpt");
+      expect(quoteRecord.diff.length).toBeLessThanOrEqual(COMPOSER_CONTEXT_REVIEW_DIFF_MAX_CHARS);
+      expect(quoteRecord.diff.endsWith("… truncated …")).toBe(true);
+    }
+
+    const longCommentDraft = reviewCommentComposerDraft(
+      hugeTarget,
+      "n".repeat(COMPOSER_CONTEXT_REVIEW_TEXT_MAX_CHARS + 1_000),
+    );
+    expect(longCommentDraft.text).not.toContain("<review_comment");
+    expect(longCommentDraft.records).toHaveLength(1);
+    const commentRecord = longCommentDraft.records[0]!;
+    if (commentRecord.kind === "review-comment" && !("payload" in commentRecord)) {
+      expect(commentRecord.text.length).toBeLessThanOrEqual(COMPOSER_CONTEXT_REVIEW_TEXT_MAX_CHARS);
+      expect(commentRecord.sectionTitle).toBe("File comment");
+    }
   });
 });
 

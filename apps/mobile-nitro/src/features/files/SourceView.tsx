@@ -48,6 +48,7 @@ export function SourceView(props: {
   readonly initialLine?: number;
   readonly selectedRowIds?: ReadonlyArray<string>;
   readonly onPressLine?: (rowId: string, gesture: "tap" | "longPress") => void;
+  readonly extraBottomInset?: number;
   readonly refreshing?: boolean;
   readonly onRefresh?: () => void;
 }) {
@@ -111,6 +112,9 @@ export function SourceView(props: {
         : { selectedRowIds: effectiveSelectedRowIds })}
       {...(onPressLine === undefined ? {} : { onPressLine })}
       wordWrap={props.wordWrap}
+      {...(props.extraBottomInset === undefined
+        ? {}
+        : { extraBottomInset: props.extraBottomInset })}
       {...(props.refreshing === undefined ? {} : { refreshing: props.refreshing })}
       {...(props.onRefresh === undefined ? {} : { onPullToRefresh: props.onRefresh })}
     />

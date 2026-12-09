@@ -951,4 +951,62 @@ describe("source file highlight quoting", () => {
       expect(screen.container.querySelector("[data-diff-comment-annotation]")).toBeNull();
     });
   });
+
+  it("dismisses the floating toolbar on Escape and when the file reloads from disk", async () => {
+    using _settings = setup();
+    const style = document.createElement("style");
+    style.textContent = appCss;
+    document.head.append(style);
+    using _style = { [Symbol.dispose]: () => style.remove() };
+    await preloadHighlighter({ themes: Object.values(DEFAULT_THEMES), langs: ["typescript"] });
+    const dismissThread = {
+      environmentId,
+      threadId: ThreadId.make("quote-dismiss-thread"),
+    };
+    const renderFile = (contents: string) => {
+      state.file = {
+        relativePath: "src/dismiss.ts",
+        contents,
+        byteLength: contents.length,
+        truncated: false,
+      };
+      return (
+        <div style={{ height: 500, width: 800, display: "flex", flexDirection: "column" }}>
+          {filePreview("src/dismiss.ts", null, null, dismissThread)}
+        </div>
+      );
+    };
+
+    await using screen = await render(renderFile("const one = 1;\nconst two = 2;\n"));
+    const root = await vi.waitFor(() => {
+      const shadowRoot = screen.container.querySelector("diffs-container")?.shadowRoot;
+      expect(shadowRoot?.querySelector("[data-content]")).not.toBeNull();
+      return shadowRoot!;
+    });
+    const firstLine = root.querySelector<HTMLElement>('[data-line="1"]')!;
+    await userEvent.click(firstLine);
+    await vi.waitFor(() => expect(deepActiveElement()?.matches("[data-content]")).toBe(true));
+
+    await userEvent.keyboard("{Shift>}{ArrowDown}{ArrowRight}{/Shift}");
+    await vi.waitFor(() =>
+      expect(document.querySelector("[data-file-selection-toolbar]")).not.toBeNull(),
+    );
+
+    await userEvent.keyboard("{Escape}");
+    await vi.waitFor(() =>
+      expect(document.querySelector("[data-file-selection-toolbar]")).toBeNull(),
+    );
+
+    await userEvent.click(firstLine);
+    await vi.waitFor(() => expect(deepActiveElement()?.matches("[data-content]")).toBe(true));
+    await userEvent.keyboard("{Shift>}{ArrowDown}{ArrowRight}{/Shift}");
+    await vi.waitFor(() =>
+      expect(document.querySelector("[data-file-selection-toolbar]")).not.toBeNull(),
+    );
+
+    await screen.rerender(renderFile("const one = 10;\nconst two = 20;\n"));
+    await vi.waitFor(() =>
+      expect(document.querySelector("[data-file-selection-toolbar]")).toBeNull(),
+    );
+  });
 });

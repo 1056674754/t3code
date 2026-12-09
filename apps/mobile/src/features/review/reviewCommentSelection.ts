@@ -9,8 +9,8 @@ import {
 } from "@t3tools/shared/composerContextReferences";
 
 import {
+  buildReviewCommentContextRecord,
   formatReviewCommentContext,
-  isFileReviewSectionId,
   relocateReviewComment,
   type ReviewCommentTarget as SharedReviewCommentTarget,
 } from "@t3tools/shared/reviewCommentFormat";
@@ -305,26 +305,12 @@ function parseReviewInlineComment(
 
 const isReviewCommentContextRecord = Schema.is(ReviewCommentContextRecord);
 
-/** Parses only the generated block, so markup in the note cannot end it or open its fence. */
+/** Builds a bounded context record directly, so markup in the note cannot end a block or fence. */
 export function reviewCommentComposerDraft(target: ReviewCommentTarget, comment: string) {
-  const trimmedComment = comment.trim();
-  const normalizedTarget =
-    isFileReviewSectionId(target.sectionId) && target.sectionTitle === "File comment"
-      ? {
-          ...target,
-          // oxlint-disable-next-line t3code/no-untranslated-copy -- stored in the review comment record sent to the agent
-          sectionTitle: trimmedComment.length > 0 ? "File comment" : "File excerpt",
-        }
-      : target;
-  const draft = upgradeLegacyContextMessage(formatReviewCommentContext(normalizedTarget, ""));
-  const record = {
-    ...draft.records[0],
-    sectionTitle: normalizedTarget.sectionTitle,
-    text: trimmedComment,
-  };
+  const record = buildReviewCommentContextRecord(target, comment);
   return isReviewCommentContextRecord(record)
-    ? { text: draft.text, records: [record] }
-    : upgradeLegacyContextMessage(formatReviewCommentContext(normalizedTarget, trimmedComment));
+    ? { text: formatComposerContextReference(record), records: [record] }
+    : upgradeLegacyContextMessage(formatReviewCommentContext(target, comment));
 }
 export function parseReviewInlineComments(
   value: string,

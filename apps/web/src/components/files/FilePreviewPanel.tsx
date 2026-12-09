@@ -143,6 +143,7 @@ import SourceFilePreview, { type ReadOnlySourceQuoteSelection } from "./ReadOnly
 import {
   type FileLineSelectionRange,
   FileSelectionToolbar,
+  hasNonCollapsedEditorSelection,
   type ResolvedFileSelection,
   resolveEditorSelectedLineRange,
   resolveMountedLineSelectionPlacement,
@@ -994,6 +995,7 @@ function EditableFileSurface({
   };
   const surfaceRef = useRef<HTMLDivElement | null>(null);
   const toolbarElementRef = useRef<HTMLDivElement | null>(null);
+  const [selectionDismissRevision, setSelectionDismissRevision] = useState(0);
   const [scrollContainer, setScrollContainer] = useState<HTMLElement | null>(null);
   const setSurfaceElement = (node: HTMLDivElement | null) => {
     surfaceRef.current = node;
@@ -1209,15 +1211,20 @@ function EditableFileSurface({
       isIgnoredTarget: (event) =>
         toolbarElementRef.current !== null &&
         event.composedPath().includes(toolbarElementRef.current),
-      onDismiss: () => setSelectedRange(null),
+      onDismiss: () => {
+        setSelectedRange(null);
+        setSelectionDismissRevision((value) => value + 1);
+      },
     });
   }, [hasOpenCommentForm, setSelectedRange]);
   const resolveEditorSelection = (): ResolvedFileSelection | null => {
     const editor = editorRef.current;
     if (!editor || !scrollContainer) return null;
+    const selections = editor.getViewState().selections;
+    if (!hasNonCollapsedEditorSelection(selections)) return null;
     const text = currentContents();
     const lineCount = text.split(/\r\n|\r|\n/).length;
-    const range = resolveEditorSelectedLineRange(editor.getViewState().selections, lineCount);
+    const range = resolveEditorSelectedLineRange(selections, lineCount);
     if (!range) return null;
     const shadowRoot = scrollContainer.querySelector("diffs-container")?.shadowRoot;
     if (!shadowRoot) return null;
@@ -1354,6 +1361,7 @@ function EditableFileSurface({
         <FileSelectionToolbar
           container={scrollContainer}
           disabled={hasOpenCommentForm}
+          resetKey={`${externalFile.cacheKey}:${selectionDismissRevision}`}
           watchKeyboard
           toolbarElementRef={toolbarElementRef}
           resolveSelection={resolveEditorSelection}

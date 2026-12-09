@@ -144,36 +144,35 @@ export function ReviewCommentComposerSheet(props: ReviewCommentComposerSheetProp
     }
   }
 
-  const handleQuote = () => {
+  const commitReviewComment = (text: string) => {
     if (!target || !environmentId || !threadId) {
       return;
     }
 
-    appendReviewCommentToDraft({
-      environmentId,
-      threadId,
-      draft: reviewCommentComposerDraft(target, commentText),
-      attachments: attachmentsRef.current,
-    });
+    if (
+      !appendReviewCommentToDraft({
+        environmentId,
+        threadId,
+        draft: reviewCommentComposerDraft(target, text),
+        attachments: attachmentsRef.current,
+      })
+    ) {
+      return;
+    }
     scheduleUnusedComposerAttachmentCleanup(attachmentsRef.current);
     replaceAttachments([]);
     dismissComposer();
   };
 
+  const handleQuote = () => {
+    commitReviewComment(commentText);
+  };
+
   const handleSubmit = () => {
-    if (!target || !environmentId || !threadId || commentText.trim().length === 0) {
+    if (commentText.trim().length === 0) {
       return;
     }
-
-    appendReviewCommentToDraft({
-      environmentId,
-      threadId,
-      draft: reviewCommentComposerDraft(target, commentText),
-      attachments: attachmentsRef.current,
-    });
-    scheduleUnusedComposerAttachmentCleanup(attachmentsRef.current);
-    replaceAttachments([]);
-    dismissComposer();
+    commitReviewComment(commentText);
   };
 
   return (

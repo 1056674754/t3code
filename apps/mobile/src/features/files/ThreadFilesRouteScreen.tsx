@@ -23,6 +23,7 @@ import {
 } from "@t3tools/contracts";
 import { AsyncResult } from "effect/reactivity";
 import * as Schema from "effect/Schema";
+import { FILE_COMMENT_SECTION_TITLE } from "@t3tools/shared/reviewCommentFormat";
 import { videoMimeType } from "@t3tools/shared/video";
 import {
   filePreviewKind,
@@ -878,8 +879,7 @@ export function ThreadFileScreen(props: ThreadFileRouteScreenProps) {
       canQuoteLines && relativePath !== null && fileContents !== null
         ? {
             id: `file:${relativePath}`,
-            // oxlint-disable-next-line t3code/no-untranslated-copy -- stored in the review comment record sent to the agent
-            title: "File comment",
+            title: FILE_COMMENT_SECTION_TITLE,
             diff: fileContents,
           }
         : null,

@@ -252,7 +252,7 @@ function NativeSourceFileSurface(
         contentResetKey={props.path}
         contentWidth={contentWidth}
         contentInsetTop={props.embedded ? 0 : (props.headerInsetTop ?? safeArea.top)}
-        contentInsetBottom={props.embedded ? 0 : safeArea.bottom + (hasSelection ? 120 : 8)}
+        contentInsetBottom={props.embedded ? 0 : safeArea.bottom + (hasSelection ? 128 : 8)}
         initialRowIndex={targetIndex ?? -1}
         rowHeight={nativeSourceStyle.rowHeight ?? codeSurface.rowHeight}
         rowsJson={rowsJson}
@@ -425,7 +425,7 @@ function JavaScriptSourceFileSurface(props: SourceFileSurfaceProps) {
       recycleItems
       contentContainerStyle={{
         minWidth: codeWordBreak ? undefined : "100%",
-        paddingBottom: codeSurface.rowHeight + (hasSelection ? 120 : 0),
+        paddingBottom: codeSurface.rowHeight + (hasSelection ? 128 : 0),
         paddingTop: 8,
       }}
       renderItem={renderLine}

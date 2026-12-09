@@ -37,6 +37,19 @@ export interface ResolvedFileSelection {
   readonly placement: FileSelectionPlacement;
 }
 
+/** Whether any Pierre editor selection covers a non-empty character span. */
+export function hasNonCollapsedEditorSelection(
+  selections: ReadonlyArray<Pick<EditorSelection, "start" | "end">> | undefined,
+): boolean {
+  return (
+    selections?.some(
+      (selection) =>
+        selection.start.line !== selection.end.line ||
+        selection.start.character !== selection.end.character,
+    ) ?? false
+  );
+}
+
 /** Converts non-collapsed Pierre editor selections into a 1-based inclusive line span. */
 export function resolveEditorSelectedLineRange(
   selections: ReadonlyArray<Pick<EditorSelection, "start" | "end">> | undefined,
@@ -99,9 +112,16 @@ export function resolveMountedLineSelectionPlacement(
   return resolveVisibleSelectionPlacement(bounds, lineRects);
 }
 
+interface ActiveFileSelection {
+  readonly container: HTMLElement;
+  readonly resetKey: string | number | undefined;
+  readonly value: ResolvedFileSelection;
+}
+
 export function FileSelectionToolbar({
   container,
   disabled = false,
+  resetKey,
   watchKeyboard = false,
   toolbarElementRef,
   resolveSelection,
@@ -110,22 +130,30 @@ export function FileSelectionToolbar({
 }: {
   readonly container: HTMLElement | null;
   readonly disabled?: boolean;
+  readonly resetKey?: string | number;
   readonly watchKeyboard?: boolean;
   readonly toolbarElementRef?: RefObject<HTMLDivElement | null>;
   readonly resolveSelection: () => ResolvedFileSelection | null;
   readonly onQuote: (range: FileLineSelectionRange) => void;
   readonly onComment?: (range: FileLineSelectionRange) => void;
 }) {
-  const [selection, setSelection] = useState<ResolvedFileSelection | null>(null);
+  const [activeSelection, setActiveSelection] = useState<ActiveFileSelection | null>(null);
   const toolbarRef = useRef<HTMLDivElement | null>(null);
   const actionsRef = useRef<ReturnType<typeof observeSelectionActions> | null>(null);
   const gt = useGT();
   const view = useOwnerWindow();
   const portalContainer = usePortalContainer();
 
-  if (disabled && selection !== null) {
-    setSelection(null);
+  const isStale =
+    activeSelection !== null &&
+    (disabled ||
+      container === null ||
+      activeSelection.container !== container ||
+      activeSelection.resetKey !== resetKey);
+  if (isStale) {
+    setActiveSelection(null);
   }
+  const selection = isStale ? null : (activeSelection?.value ?? null);
 
   const readSelection = useEffectEvent(() => resolveSelection());
 
@@ -148,9 +176,10 @@ export function FileSelectionToolbar({
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- observes pointer, scroll, keyboard, and selection events on the file surface DOM
   useEffect(() => {
     if (!container || disabled) return;
-    const clear = () => setSelection(null);
+    const clear = () => setActiveSelection(null);
     const update = () => {
-      setSelection(readSelection());
+      const next = readSelection();
+      setActiveSelection(next ? { container, resetKey, value: next } : null);
     };
     const actions = observeSelectionActions({
       element: container,
@@ -187,13 +216,13 @@ export function FileSelectionToolbar({
       actions.dispose();
       actionsRef.current = null;
     };
-  }, [container, disabled, view, watchKeyboard]);
+  }, [container, disabled, resetKey, view, watchKeyboard]);
 
   if (!selection || disabled) return null;
 
   const dismiss = () => {
     actionsRef.current?.cancel();
-    setSelection(null);
+    setActiveSelection(null);
   };
 
   const setToolbarRef = (node: HTMLDivElement | null) => {
@@ -220,7 +249,10 @@ export function FileSelectionToolbar({
       aria-label={gt`Selection actions`}
       data-file-selection-toolbar=""
       className="fixed z-50 flex flex-wrap gap-0.5 rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-lg"
-      onPointerDown={(event) => event.preventDefault()}
+      onPointerDown={(event) => {
+        event.preventDefault();
+        event.stopPropagation();
+      }}
       onKeyDown={(event) => {
         event.stopPropagation();
         if (event.key === "Escape" && !event.nativeEvent.isComposing) {

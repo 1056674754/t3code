@@ -2,8 +2,8 @@ import { use } from "react";
 import { useMessages } from "gt-react";
 import { FileDiff } from "@pierre/diffs/react";
 import {
-  isFileQuoteReviewComment,
   isUserAuthoredReviewComment,
+  resolveReviewCommentSectionTitle,
 } from "@t3tools/shared/reviewCommentFormat";
 import { useRenderedAppearance } from "../../hooks/useTheme";
 import { DiffWorkerPoolProvider } from "../DiffWorkerPoolProvider";
@@ -33,10 +33,7 @@ export default function UserMessageReviewCommentCard({
   const ctx = use(TimelineRowCtx);
   const patch = buildReviewCommentRenderablePatch(comment);
   const renderablePatch = getRenderablePatch(patch, `review-comment:${comment.id}`, undefined, m);
-  const sectionTitle =
-    isFileQuoteReviewComment(comment) && comment.sectionTitle === "File comment"
-      ? "File excerpt"
-      : comment.sectionTitle;
+  const sectionTitle = resolveReviewCommentSectionTitle(comment);
 
   return (
     <div className="space-y-2 rounded-lg border border-border/70 bg-background/70 p-3">

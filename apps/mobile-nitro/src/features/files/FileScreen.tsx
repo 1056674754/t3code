@@ -9,6 +9,7 @@ import {
 import { fileBasename, isAbsolutePath, resolveWorkspaceFilePath } from "@t3tools/shared/path";
 import {
   buildReviewCommentTarget,
+  FILE_COMMENT_SECTION_TITLE,
   formatReviewSelectedRangeLabel,
   getSelectedReviewCommentLines,
 } from "@t3tools/shared/reviewCommentFormat";
@@ -47,6 +48,7 @@ import { alert } from "../../ui/uikit.ts";
 import { ListMessage } from "../forge/ForgeUI.tsx";
 import {
   EMPTY_REVIEW_COMMENT_SELECTION,
+  isSameReviewCommentSelectionScope,
   reviewCommentSelectionAtom,
 } from "../review/reviewCommentSelection.ts";
 import { MessageMarkdown } from "../thread/MessageMarkdown.tsx";
@@ -325,13 +327,15 @@ function TextFile(
   );
   const selectionScope =
     file !== null && showsSource
-      ? JSON.stringify([threadRef.environmentId, threadRef.threadId, `file:${path}`, file.contents])
+      ? {
+          key: JSON.stringify([threadRef.environmentId, threadRef.threadId, `file:${path}`]),
+          content: file.contents,
+        }
       : null;
   const storedSelection = useAtomValue(reviewCommentSelectionAtom);
-  const selection =
-    storedSelection.scope !== null && storedSelection.scope === selectionScope
-      ? storedSelection
-      : EMPTY_REVIEW_COMMENT_SELECTION;
+  const selection = isSameReviewCommentSelectionScope(storedSelection.scope, selectionScope)
+    ? storedSelection
+    : EMPTY_REVIEW_COMMENT_SELECTION;
   const activeTarget = selection.target;
   const selectedRowIds = activeTarget
     ? getSelectedReviewCommentLines(activeTarget).map((line) => line.id)
@@ -354,8 +358,7 @@ function TextFile(
     if (lineIndex < 0 || lineIndex >= sourceCommentLines.length) return;
     const anchor = {
       sectionId: `file:${path}`,
-      // oxlint-disable-next-line t3code/no-untranslated-copy -- stored in the review comment record sent to the agent
-      sectionTitle: "File comment",
+      sectionTitle: FILE_COMMENT_SECTION_TITLE,
       filePath: path,
       lines: sourceCommentLines,
       lineIndex,
@@ -508,6 +511,7 @@ function TextFile(
           {...(props.line === undefined ? {} : { initialLine: props.line })}
           selectedRowIds={selectedRowIds}
           onPressLine={onPressSourceLine}
+          extraBottomInset={activeTarget !== null ? 120 : 0}
           refreshing={fileResult.waiting}
           onRefresh={refresh}
         />

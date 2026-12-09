@@ -48,6 +48,7 @@ import { getCachedNativeReviewDiffData } from "./nativeReviewDiffAdapter.ts";
 import {
   EMPTY_REVIEW_COMMENT_SELECTION,
   inlineReviewComment,
+  isSameReviewCommentSelectionScope,
   reviewCommentSelectionAtom,
 } from "./reviewCommentSelection.ts";
 import { type ReviewDiffHandle, ReviewDiffView } from "./ReviewDiffView.tsx";
@@ -224,17 +225,14 @@ export function ThreadReviewScreen(props?: { readonly inspector?: ThreadReviewIn
   const scope =
     section === null
       ? null
-      : JSON.stringify([
-          environmentId,
-          threadId,
-          section.id,
-          section.source?.diffHash ?? section.diff,
-        ]);
+      : {
+          key: JSON.stringify([environmentId, threadId, section.id]),
+          content: section.source?.diffHash ?? section.diff,
+        };
   const storedSelection = useAtomValue(reviewCommentSelectionAtom);
-  const selection =
-    storedSelection.scope !== null && storedSelection.scope === scope
-      ? storedSelection
-      : EMPTY_REVIEW_COMMENT_SELECTION;
+  const selection = isSameReviewCommentSelectionScope(storedSelection.scope, scope)
+    ? storedSelection
+    : EMPTY_REVIEW_COMMENT_SELECTION;
   const rangeTarget =
     selection.target !== null && selection.target.startIndex !== selection.target.endIndex
       ? selection.target
@@ -484,6 +482,7 @@ export function ThreadReviewScreen(props?: { readonly inspector?: ThreadReviewIn
           selectedRowIds={selectedRowIds}
           collapsedCommentIds={[...collapsedComments]}
           wordWrap={wordWrap}
+          extraBottomInset={selectionTitle !== null ? 80 : 0}
           handle={handle}
           refreshing={loading}
           onPressLine={onPressLine}

@@ -6,6 +6,7 @@ import {
   isFileQuoteReviewComment,
   isFileReviewSectionId,
   isUserAuthoredReviewComment,
+  resolveReviewCommentSectionTitle,
 } from "@t3tools/shared/reviewCommentFormat";
 import { SelectableMarkdownText } from "../../native/SelectableMarkdownText";
 import { useMarkdownPreviewStyles } from "../files/FileMarkdownPreview";
@@ -76,10 +77,7 @@ export const ReviewCommentCard = memo(function ReviewCommentCard(props: {
       ? props.comment.fenceLanguage
       : getFiletypeFromFileName(props.comment.filePath);
   const isFileQuote = isFileQuoteReviewComment(props.comment);
-  const sectionTitle =
-    isFileQuote && props.comment.sectionTitle === "File comment"
-      ? "File excerpt"
-      : props.comment.sectionTitle;
+  const sectionTitle = resolveReviewCommentSectionTitle(props.comment);
   const addedRows = useMemo(
     () => compactNativeRows.filter((row) => row.kind === "line" && row.change !== "delete"),
     [compactNativeRows],

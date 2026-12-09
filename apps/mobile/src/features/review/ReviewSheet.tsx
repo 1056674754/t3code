@@ -608,6 +608,13 @@ export function ReviewSheet(props: ReviewSheetProps) {
     nativeReviewDiffData,
     onQuoted: () => setQuotedToastCount((count) => count + 1),
   });
+  const selectionBottomInset =
+    commentSelection.selectionAction === null
+      ? 0
+      : commentSelection.selectionAction.onQuote || commentSelection.selectionAction.onOpenComment
+        ? 128
+        : 80;
+  const effectiveBottomContentInset = bottomContentInset + selectionBottomInset;
   const reviewContentKey = selectedSection
     ? `${selectedSection.id}:${selectedRepository?.key ?? ""}`
     : null;
@@ -886,7 +893,7 @@ export function ReviewSheet(props: ReviewSheetProps) {
                     contentResetKey={`${reviewCache.threadKey}:${reviewContentKey}`}
                     contentWidth={NATIVE_REVIEW_DIFF_CONTENT_WIDTH}
                     contentInsetTop={listHeader ? 0 : topContentInset}
-                    contentInsetBottom={bottomContentInset}
+                    contentInsetBottom={effectiveBottomContentInset}
                     nativeViewRef={nativeReviewDiffViewRef}
                     rowHeight={nativeReviewDiffStyle.rowHeight}
                     rowsJson={nativeBridge.rowsJson}
@@ -915,10 +922,10 @@ export function ReviewSheet(props: ReviewSheetProps) {
                   : undefined
               }
               contentInsetAdjustmentBehavior="never"
-              contentInset={{ top: topContentInset, bottom: bottomContentInset }}
+              contentInset={{ top: topContentInset, bottom: effectiveBottomContentInset }}
               contentOffset={{ x: 0, y: -topContentInset }}
               automaticallyAdjustsScrollIndicatorInsets={false}
-              scrollIndicatorInsets={{ top: topContentInset, bottom: bottomContentInset }}
+              scrollIndicatorInsets={{ top: topContentInset, bottom: effectiveBottomContentInset }}
               showsVerticalScrollIndicator={false}
               className="flex-1"
               refreshControl={
