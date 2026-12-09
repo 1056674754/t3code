@@ -1213,7 +1213,12 @@ function EditableFileSurface({
         event.composedPath().includes(toolbarElementRef.current),
       onDismiss: () => {
         setSelectedRange(null);
-        setSelectionDismissRevision((value) => value + 1);
+        if (
+          toolbarElementRef.current !== null ||
+          hasNonCollapsedEditorSelection(editorRef.current?.getViewState().selections)
+        ) {
+          setSelectionDismissRevision((value) => value + 1);
+        }
       },
     });
   }, [hasOpenCommentForm, setSelectedRange]);

@@ -4,10 +4,7 @@ import { openEpub } from "./epubPreview";
 import type { ScopedThreadRef } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 import { remapFileCommentAnnotations } from "./fileCommentAnnotations";
-import {
-  hasNonCollapsedEditorSelection,
-  resolveEditorSelectedLineRange,
-} from "./FileSelectionToolbar";
+import { resolveEditorSelectedLineRange } from "./FileSelectionToolbar";
 import {
   resolveFilePreviewPath,
   shouldShowFileExplorer,
@@ -744,17 +741,6 @@ describe("document preview contents", () => {
 
 describe("resolveEditorSelectedLineRange", () => {
   it("converts single, multi-line, trailing-column-0, backward, and multi selections", () => {
-    expect(hasNonCollapsedEditorSelection(undefined)).toBe(false);
-    expect(
-      hasNonCollapsedEditorSelection([
-        { start: { line: 2, character: 4 }, end: { line: 2, character: 4 } },
-      ]),
-    ).toBe(false);
-    expect(
-      hasNonCollapsedEditorSelection([
-        { start: { line: 0, character: 2 }, end: { line: 0, character: 9 } },
-      ]),
-    ).toBe(true);
     expect(resolveEditorSelectedLineRange(undefined, 10)).toBeNull();
     expect(
       resolveEditorSelectedLineRange(

@@ -278,6 +278,7 @@ function NativeSourceFileSurface(
 
 function JavaScriptSourceFileSurface(props: SourceFileSurfaceProps) {
   const usesAutomaticInsets = Platform.OS === "ios" && !props.embedded;
+  const insets = useSafeAreaInsets();
   const appTheme = useUniwindTheme();
   const foreground = appTheme["--color-foreground"];
   const { codeSurface, codeWordBreak, monoFontFamily } = useAppearanceCodeSurface();
@@ -425,7 +426,9 @@ function JavaScriptSourceFileSurface(props: SourceFileSurfaceProps) {
       recycleItems
       contentContainerStyle={{
         minWidth: codeWordBreak ? undefined : "100%",
-        paddingBottom: codeSurface.rowHeight + (hasSelection ? 128 : 0),
+        paddingBottom:
+          codeSurface.rowHeight +
+          (hasSelection ? 128 + (usesAutomaticInsets ? 0 : insets.bottom) : 0),
         paddingTop: 8,
       }}
       renderItem={renderLine}

@@ -971,7 +971,7 @@ describe("source file highlight quoting", () => {
         truncated: false,
       };
       return (
-        <div style={{ height: 500, width: 800, display: "flex", flexDirection: "column" }}>
+        <div className="flex h-[500px] w-[800px] flex-col">
           {filePreview("src/dismiss.ts", null, null, dismissThread)}
         </div>
       );
