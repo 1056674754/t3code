@@ -36,6 +36,7 @@ import { setActivePreviewTab } from "../../previewStateStore";
 import { isBrowserSettingsReadError } from "../../browser/openFileInPreview";
 import { addBrowserSurface } from "../preview/addBrowserSurface";
 import { focusActivePanelTerminal, focusTerminal } from "../../lib/terminalFocus";
+import { useOwnerWindow } from "../../lib/ownerWindow";
 import { subscribePreviewAction } from "../preview/previewActionBus";
 import {
   dockFloatingPreviewInPanel,
@@ -118,6 +119,8 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
     onDiffPanelOpen,
   } = input;
 
+  // The window that shows this chat, whose panel and focus these actions move.
+  const view = useOwnerWindow();
   const openPreview = useAtomCommand(previewEnvironment.open, { reportFailure: false });
   const onToggleDiff = () => {
     if (!diffOpen) {
@@ -282,9 +285,9 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
         activeThreadRef,
         "inline",
       );
-      if (!open) requestWorkspaceFocus({ area: "details" });
-      else if (document.activeElement?.closest('[data-workspace-area="details"]'))
-        requestWorkspaceContentFocus();
+      if (!open) requestWorkspaceFocus({ area: "details" }, view.document);
+      else if (view.document.activeElement?.closest('[data-workspace-area="details"]'))
+        requestWorkspaceContentFocus(view.document);
     }
     store.toggleThreadPanel(activeThreadRef, threadPanelPresentation);
   };
@@ -293,13 +296,13 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
     if (!activeThreadRef) return;
     if (!rightPanelOpen) {
       // A closed panel opens straight into maximized.
-      requestWorkspaceFocus({ area: "panel" });
+      requestWorkspaceFocus({ area: "panel" }, view.document);
       useRightPanelStore.getState().requestMaximize(activeThreadRef);
       toggleRightPanel();
       return;
     }
     if (!canMaximizeRightPanel) return;
-    if (!rightPanelMaximized) requestWorkspaceFocus({ area: "panel" });
+    if (!rightPanelMaximized) requestWorkspaceFocus({ area: "panel" }, view.document);
     useRightPanelStore.getState().setMaximized(activeThreadRef, !rightPanelMaximized);
   };
   const toggleRightPanelMaximizedStable = useStableCallback(toggleRightPanelMaximized);
@@ -356,8 +359,8 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
         ? undefined
         : subscribePreviewAction((action) => {
             if (action === "toggle-panel") togglePreviewPanelStable();
-          }),
-    [embedded, togglePreviewPanelStable],
+          }, view),
+    [embedded, togglePreviewPanelStable, view],
   );
 
   const shortcuts = {
