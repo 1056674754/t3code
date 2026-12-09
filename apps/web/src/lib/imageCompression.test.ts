@@ -343,6 +343,28 @@ describe("attachment max edge", () => {
       expect(decode).not.toHaveBeenCalled();
     },
   );
+
+  it("keeps images over 2000px untouched when resizing is disabled", async () => {
+    const { decode } = stubDecoder({ width: 3024, height: 4032 });
+    const original = image(pngHeader(3024, 4032), "tall.png", "image/png");
+
+    const result = await prepareImageForAttachment(original, 10 * 1024 * 1024, { resize: false });
+
+    expect(result.ok && result.file).toBe(original);
+    expect(result.ok && result.recompressed).toBe(false);
+    expect(decode).not.toHaveBeenCalled();
+  });
+
+  it("reencodes oversized files starting at original dimensions when resizing is disabled", async () => {
+    const { canvases } = stubDecoder({ width: 3200, height: 2400 });
+    const original = makeFile(12 * 1024 * 1024);
+
+    const result = await compressImageToByteLimit(original, 10 * 1024 * 1024, { resize: false });
+
+    expect(result.ok && result.recompressed).toBe(true);
+    expect(result.ok && result.imageSize).toEqual({ width: 3200, height: 2400 });
+    expect(canvases).toEqual([{ width: 3200, height: 2400 }]);
+  });
 });
 
 describe("snapshot coordinates after compression", () => {

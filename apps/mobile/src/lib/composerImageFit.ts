@@ -62,11 +62,12 @@ async function renderPhotoLoop(
   uri: string,
   format: "jpeg" | "png",
   includeBase64: boolean,
+  options?: { readonly resize?: boolean },
 ): Promise<{ base64: string | undefined; sizeBytes: number; uri: string }> {
   const { ImageManipulator, SaveFormat } = await import("expo-image-manipulator");
   let image = await ImageManipulator.manipulate(uri).renderAsync();
   try {
-    let size = fitImageAttachmentSize(image);
+    let size = options?.resize === false ? null : fitImageAttachmentSize(image);
     for (let shrinks = 0; ; shrinks += 1) {
       if (size !== null) {
         const resized = await ImageManipulator.manipulate(image).resize(size).renderAsync();
@@ -107,16 +108,18 @@ async function renderPhotoLoop(
 export async function renderPhoto(
   uri: string,
   format: "jpeg" | "png" = "jpeg",
+  options?: { readonly resize?: boolean },
 ): Promise<{ base64: string; uri: string }> {
-  const rendered = await renderPhotoLoop(uri, format, true);
+  const rendered = await renderPhotoLoop(uri, format, true, options);
   return { base64: rendered.base64!, uri: rendered.uri };
 }
 
 export async function renderPhotoFile(
   uri: string,
   format: "jpeg" | "png" = "jpeg",
+  options?: { readonly resize?: boolean },
 ): Promise<{ sizeBytes: number; uri: string }> {
-  const rendered = await renderPhotoLoop(uri, format, false);
+  const rendered = await renderPhotoLoop(uri, format, false, options);
   return { sizeBytes: rendered.sizeBytes, uri: rendered.uri };
 }
 
@@ -125,7 +128,9 @@ export async function fitComposerImage(image: {
   readonly uri: string;
   readonly mimeType: string;
   readonly base64: string;
+  readonly resize?: boolean;
 }): Promise<{ base64: string; uri: string } | null> {
+  if (image.resize === false) return null;
   const mimeType = downscalableImageMimeType(image.mimeType);
   if (mimeType === null) return null;
   try {
@@ -142,7 +147,9 @@ export async function fitComposerImage(image: {
 export async function fitComposerImageFile(image: {
   readonly uri: string;
   readonly mimeType: string;
+  readonly resize?: boolean;
 }): Promise<{ sizeBytes: number; uri: string } | null> {
+  if (image.resize === false) return null;
   const mimeType = downscalableImageMimeType(image.mimeType);
   if (mimeType === null) return null;
   try {

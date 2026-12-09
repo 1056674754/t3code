@@ -15,6 +15,7 @@ import { ControlPill } from "../../components/ui/ControlPill";
 import { cn } from "../../lib/cn";
 import type { DraftComposerImageAttachment } from "../../lib/composerImages";
 import { convertPastedImagesToAttachments, pickComposerImages } from "../../lib/composerImages";
+import { loadResizeImageAttachments } from "../../state/preferences";
 import { useNativePaste } from "../../lib/useNativePaste";
 import { scheduleUnusedComposerAttachmentCleanup } from "../../state/use-composer-drafts";
 import { setPendingConnectionError } from "../../state/use-remote-environment-registry";
@@ -124,6 +125,7 @@ export function ReviewCommentComposerSheet(props: ReviewCommentComposerSheetProp
       const result = await convertPastedImagesToAttachments({
         uris,
         existingCount: attachmentsRef.current.length,
+        resizeImages: await loadResizeImageAttachments(),
       }).catch((error: unknown) => {
         console.error("[review comment] error converting pasted images", error);
         return null;
@@ -137,7 +139,10 @@ export function ReviewCommentComposerSheet(props: ReviewCommentComposerSheetProp
   });
 
   async function handlePickImages(): Promise<void> {
-    const result = await pickComposerImages({ existingCount: attachmentsRef.current.length });
+    const result = await pickComposerImages({
+      existingCount: attachmentsRef.current.length,
+      resizeImages: await loadResizeImageAttachments(),
+    });
     appendImages(result.images);
     if (result.error && isMountedRef.current) {
       setPendingConnectionError(result.error);

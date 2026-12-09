@@ -9,6 +9,7 @@ import {
   convertPastedImagesToAttachments,
   type ComposerMediaSource,
 } from "../../lib/composerImages";
+import { loadResizeImageAttachments } from "../../state/preferences";
 import { PROVIDER_SEND_TURN_MAX_ATTACHMENTS, type UserInputQuestion } from "@t3tools/contracts";
 import { useAtomValue } from "@effect/atom-react";
 import { View, type TextInputInstance } from "react-native";
@@ -110,7 +111,8 @@ export function QuestionAttachments(props: {
       props.question.id,
     );
     const preparation = startQuestionImagePreparation(key);
-    void convertPastedImagesToAttachments({ uris })
+    void loadResizeImageAttachments()
+      .then((resizeImages) => convertPastedImagesToAttachments({ uris, resizeImages }))
       .then((result) =>
         preparation.complete(result, {
           isActive: () => scope.active,

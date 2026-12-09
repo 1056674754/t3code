@@ -26,6 +26,7 @@ import {
 import { scopedProjectKey } from "@t3tools/client-runtime/environment";
 import { useLocalStorage } from "../../hooks/useLocalStorage";
 import { useStableCallback } from "../../hooks/useStableCallback";
+import { readResizeImageAttachments } from "../../hooks/useResizeImageAttachments";
 import { getClientSettings, useClientSettings } from "../../hooks/useSettings";
 import { readThreadShell } from "../../state/entities";
 import { resolveThreadActionProjectRef } from "../../lib/chatThreadActions";
@@ -173,7 +174,9 @@ export async function deliverSnapShot(
   const { compressImageToByteLimit, dataUrlToFile, readFileAsDataUrl } =
     await import("../../lib/imageCompression");
   const original = dataUrlToFile(capture.dataUrl, capture.name, capture.mimeType);
-  const compressed = await compressImageToByteLimit(original, PROVIDER_SEND_TURN_MAX_IMAGE_BYTES);
+  const compressed = await compressImageToByteLimit(original, PROVIDER_SEND_TURN_MAX_IMAGE_BYTES, {
+    resize: readResizeImageAttachments(),
+  });
   if (!compressed.ok) {
     finishSnapShotAnimation(item.id);
     throw new Error(

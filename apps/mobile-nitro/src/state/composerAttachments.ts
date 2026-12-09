@@ -40,6 +40,7 @@ import { randomUUID, t3Platform } from "../platform/native.ts";
 import { showAlert } from "../ui/uikit.ts";
 import { assetEnvironment } from "./assets.ts";
 import { environmentPresentations } from "./environments.ts";
+import { loadPreferences, readPreferences } from "./preferences.ts";
 import { appAtomRegistry } from "./registry.ts";
 import {
   environmentSession,
@@ -459,12 +460,18 @@ export async function uploadAttachmentsForSend(
 
 let picker: T3UIKit | undefined;
 
+// Native T3UIKit treats non-positive maxImageEdge as 0 on iOS and falls back to 2048 on Android;
+// 1,000,000 preserves original dimensions on both without changing the native bridge.
+const UNBOUNDED_IMAGE_ATTACHMENT_MAX_EDGE = 1_000_000;
+
 function pickerOptions(selectionLimit: number, includeVideos: boolean) {
   return {
     selectionLimit,
     includeVideos,
     maxImageBytes: PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
-    maxImageEdge: IMAGE_ATTACHMENT_MAX_EDGE,
+    maxImageEdge: readPreferences().resizeImageAttachments
+      ? IMAGE_ATTACHMENT_MAX_EDGE
+      : UNBOUNDED_IMAGE_ATTACHMENT_MAX_EDGE,
     imageMimeTypes: [...PROVIDER_SEND_TURN_SUPPORTED_IMAGE_MIME_TYPES],
   };
 }
@@ -484,6 +491,7 @@ export async function addPastedImages(input: {
     return;
   }
   picker ??= new T3UIKit();
+  await loadPreferences().catch(() => undefined);
   let result: Awaited<ReturnType<T3UIKit["importAttachmentFiles"]>>;
   try {
     result = await picker.importAttachmentFiles(
@@ -602,6 +610,7 @@ export async function pickDraftAttachments(input: {
     return;
   }
   picker ??= new T3UIKit();
+  await loadPreferences().catch(() => undefined);
   const options = pickerOptions(remaining, maxUploadBytes !== undefined);
   let result: Awaited<ReturnType<T3UIKit["pickMedia"]>>;
   try {
@@ -676,6 +685,7 @@ export async function addSharedAttachmentFiles(input: {
     warnings.push(mNow(ATTACHMENT_LIMIT_MESSAGE));
   }
   picker ??= new T3UIKit();
+  await loadPreferences().catch(() => undefined);
   let result: Awaited<ReturnType<T3UIKit["importAttachmentFiles"]>>;
   try {
     result = await picker.importAttachmentFiles(
