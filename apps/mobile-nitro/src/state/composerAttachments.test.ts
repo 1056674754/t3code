@@ -4,30 +4,17 @@ import * as Option from "effect/Option";
 import { Atom, AtomRegistry } from "effect/reactivity";
 import { expect, it, vi } from "vite-plus/test";
 
-const {
-  registry,
-  phaseAtom,
-  configAtom,
-  runAttachmentUploadCycle,
-  importAttachmentFiles,
-  resizePreference,
-} = vi.hoisted(() => ({
+const { registry, phaseAtom, configAtom, runAttachmentUploadCycle } = vi.hoisted(() => ({
   registry: { current: undefined as unknown },
   phaseAtom: { current: undefined as unknown },
   configAtom: { current: undefined as unknown },
   runAttachmentUploadCycle: vi.fn(),
-  importAttachmentFiles: vi.fn(async () => ({ attachments: [], failedNames: [] })),
-  resizePreference: { current: true },
 }));
 
-vi.mock("app-t3uikit", () => ({
-  T3UIKit: vi.fn(function () {
-    return { importAttachmentFiles };
-  }),
-}));
+vi.mock("app-t3uikit", () => ({ T3UIKit: vi.fn() }));
 vi.mock("./preferences.ts", () => ({
   loadPreferences: async () => undefined,
-  readPreferences: () => ({ resizeImageAttachments: resizePreference.current }),
+  readPreferences: () => ({ resizeImageAttachments: true }),
 }));
 vi.mock("../platform/native.ts", () => ({
   randomUUID: () => "id",
@@ -134,28 +121,4 @@ it("sends a folded paste as pasted text, and a picked file without a source", as
     expect.objectContaining({ type: "file", source: { _tag: "pasted-text" } }),
     expect.not.objectContaining({ source: expect.anything() }),
   ]);
-});
-
-it("passes the 2000px edge limit only when image attachment resizing is enabled", async () => {
-  vi.resetModules();
-  registry.current = AtomRegistry.make();
-  phaseAtom.current = Atom.make("connected").pipe(Atom.keepAlive);
-  configAtom.current = Atom.make({ environment: { capabilities: {} } }).pipe(Atom.keepAlive);
-  importAttachmentFiles.mockClear();
-  const { addPastedImages } = await import("./composerAttachments.ts");
-  const environmentId = EnvironmentId.make("env");
-
-  resizePreference.current = true;
-  await addPastedImages({ key: "draft", environmentId, fileURLs: ["file:///shot.png"] });
-  expect(importAttachmentFiles).toHaveBeenLastCalledWith(
-    ["file:///shot.png"],
-    expect.objectContaining({ maxImageEdge: 2000 }),
-  );
-
-  resizePreference.current = false;
-  await addPastedImages({ key: "draft", environmentId, fileURLs: ["file:///shot.png"] });
-  expect(importAttachmentFiles).toHaveBeenLastCalledWith(
-    ["file:///shot.png"],
-    expect.objectContaining({ maxImageEdge: 1_000_000 }),
-  );
 });

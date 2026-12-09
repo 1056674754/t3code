@@ -130,13 +130,19 @@ export async function fitComposerImage(image: {
   readonly base64: string;
   readonly resize?: boolean;
 }): Promise<{ base64: string; uri: string } | null> {
-  if (image.resize === false) return null;
+  const exceedsByteLimit =
+    estimateBase64ByteSize(image.base64) > PROVIDER_SEND_TURN_MAX_IMAGE_BYTES;
+  if (image.resize === false && !exceedsByteLimit) return null;
   const mimeType = downscalableImageMimeType(image.mimeType);
   if (mimeType === null) return null;
   try {
-    const dimensions = readImageDimensions(decodeBase64HeaderBytes(image.base64));
-    if (dimensions === null || fitImageAttachmentSize(dimensions) === null) return null;
-    return await renderPhoto(image.uri, mimeType === "image/png" ? "png" : "jpeg");
+    if (image.resize !== false && !exceedsByteLimit) {
+      const dimensions = readImageDimensions(decodeBase64HeaderBytes(image.base64));
+      if (dimensions === null || fitImageAttachmentSize(dimensions) === null) return null;
+    }
+    return await renderPhoto(image.uri, mimeType === "image/png" ? "png" : "jpeg", {
+      resize: image.resize,
+    });
   } catch (error) {
     console.warn("[composer-images] could not scale an oversized image", error);
     return null;

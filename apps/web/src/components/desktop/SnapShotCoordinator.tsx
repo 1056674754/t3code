@@ -212,14 +212,25 @@ export async function deliverSnapShot(
           store.addImages(target, [image]).includes(capture.id);
     if (!added) throw new Error(m(msg("Remove an attachment, then try this capture again.")));
   }
-  const persisted: PersistedComposerImageAttachment = {
-    id: capture.id,
-    name: file.name,
-    mimeType: file.type,
-    sizeBytes: file.size,
-    dataUrl,
-    source,
-  };
+  const persisted: PersistedComposerImageAttachment = existingImage
+    ? {
+        id: existingImage.id,
+        name: existingImage.name,
+        mimeType: existingImage.mimeType,
+        sizeBytes: existingImage.sizeBytes,
+        dataUrl: existingImage.previewUrl.startsWith("data:")
+          ? existingImage.previewUrl
+          : await readFileAsDataUrl(existingImage.file),
+        ...(existingImage.source ? { source: existingImage.source } : {}),
+      }
+    : {
+        id: capture.id,
+        name: file.name,
+        mimeType: file.type,
+        sizeBytes: file.size,
+        dataUrl,
+        source,
+      };
   await store.appendPersistedAttachments(target, [image], [persisted]);
   if (!store.getComposerDraft(target)?.persistedAttachments.some(({ id }) => id === capture.id)) {
     throw new Error(m(msg("The captured window could not be saved to the draft.")));

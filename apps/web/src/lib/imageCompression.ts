@@ -425,12 +425,21 @@ async function reencodeWithinBudget(
 
   try {
     // Shrink the previous target; using MAX_DIMENSION leaves smaller images unchanged.
-    const baseDimension = resize
-      ? Math.min(MAX_DIMENSION, Math.max(bitmap.width, bitmap.height))
-      : Math.max(bitmap.width, bitmap.height);
+    const originalDimension = Math.max(bitmap.width, bitmap.height);
+    const baseDimension = resize ? Math.min(MAX_DIMENSION, originalDimension) : originalDimension;
+    const targetDimensions = [1, ...FALLBACK_SCALE_STEPS].map((dimensionScale) =>
+      Math.max(1, Math.round(baseDimension * dimensionScale)),
+    );
+    if (!resize && originalDimension > MAX_DIMENSION) {
+      for (const dimensionScale of [1, ...FALLBACK_SCALE_STEPS]) {
+        const targetDimension = Math.max(1, Math.round(MAX_DIMENSION * dimensionScale));
+        if (targetDimension < (targetDimensions.at(-1) ?? Number.POSITIVE_INFINITY)) {
+          targetDimensions.push(targetDimension);
+        }
+      }
+    }
     let encodeFailed = false;
-    for (const dimensionScale of [1, ...FALLBACK_SCALE_STEPS]) {
-      const targetDimension = Math.max(1, Math.round(baseDimension * dimensionScale));
+    for (const targetDimension of targetDimensions) {
       let encoded: Awaited<ReturnType<typeof encodeWithinBudget>>;
       try {
         encoded = await encodeWithinBudget(

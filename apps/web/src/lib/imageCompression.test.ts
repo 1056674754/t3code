@@ -365,6 +365,45 @@ describe("attachment max edge", () => {
     expect(result.ok && result.imageSize).toEqual({ width: 3200, height: 2400 });
     expect(canvases).toEqual([{ width: 3200, height: 2400 }]);
   });
+
+  it("keeps shrinking down to 2000px fallback dimensions when resize is disabled and larger encodings exceed budget", async () => {
+    const canvases: Array<{ width: number; height: number }> = [];
+    vi.stubGlobal(
+      "createImageBitmap",
+      vi.fn(async () => ({ width: 8000, height: 6000, close: vi.fn() })),
+    );
+    vi.stubGlobal(
+      "OffscreenCanvas",
+      class {
+        constructor(
+          public width: number,
+          public height: number,
+        ) {
+          canvases.push({ width, height });
+        }
+        getContext() {
+          return { fillStyle: "", fillRect: vi.fn(), drawImage: vi.fn() };
+        }
+        async convertToBlob({ type }: { type: string }) {
+          const bytes = Math.max(this.width, this.height) <= 2000 ? 400_000 : 12 * 1024 * 1024;
+          return new Blob([new Uint8Array(bytes)], { type });
+        }
+      },
+    );
+
+    const result = await compressImageToByteLimit(makeFile(15 * 1024 * 1024), 10 * 1024 * 1024, {
+      resize: false,
+    });
+
+    expect(result.ok && result.recompressed).toBe(true);
+    expect(result.ok && result.imageSize).toEqual({ width: 2000, height: 1500 });
+    expect(canvases).toEqual([
+      { width: 8000, height: 6000 },
+      { width: 6000, height: 4500 },
+      { width: 4400, height: 3300 },
+      { width: 2000, height: 1500 },
+    ]);
+  });
 });
 
 describe("snapshot coordinates after compression", () => {
