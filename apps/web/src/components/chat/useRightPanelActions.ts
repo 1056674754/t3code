@@ -312,7 +312,10 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
   };
   const moveRightPanelSurfacesStable = useStableCallback(moveRightPanelSurfaces);
   const copyRightPanelFilePath = (relativePath: string) => {
-    if (typeof window === "undefined" || !navigator.clipboard?.writeText) {
+    // A document writes to the clipboard only while it has focus, so this is the clipboard of
+    // the window the tab's menu is in.
+    const { clipboard } = view.navigator;
+    if (!clipboard?.writeText) {
       toastManager.add(
         stackedThreadToast({
           type: "error",
@@ -327,7 +330,7 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
       relativePath,
       resolvePathLinkTarget(relativePath, gitCwd ?? activeProjectCwd ?? ""),
     );
-    void navigator.clipboard.writeText(clipboardPath).then(undefined, (error) => {
+    void clipboard.writeText(clipboardPath).then(undefined, (error) => {
       toastManager.add(
         stackedThreadToast({
           type: "error",
