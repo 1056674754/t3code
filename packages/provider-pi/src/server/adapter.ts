@@ -91,6 +91,8 @@ const DEFAULT_PI_SETTINGS = Schema.decodeSync(PiSettings)({});
 const PI_INHERIT_MODEL_SLUG = "default";
 
 const STREAM_FLUSH_MS = 50;
+const LIVE_USAGE_MIN_INTERVAL_MS = 1_000;
+const EXTENSION_STATUS_FLUSH_MS = 250;
 const PI_REQUEST_TIMEOUT_MS = 15_000;
 const PI_SUBAGENT_ASYNC_PREFIX = "PI_SUBAGENT_ASYNC_JSON:";
 const decodePiJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
@@ -385,6 +387,7 @@ interface ActivePiTurn {
   promptMayBeCommandOnly: boolean;
   latestCompactionAfterTokens: number | null;
   lastLiveUsedTokens: number | null;
+  lastLiveUsageEmitAt: number | null;
   lastMessageUsage: PiMessageTokenUsage | undefined;
   settleProbeGeneration: number;
   /** An extension may start compaction immediately after Pi emits agent_settled. */
@@ -804,6 +807,32 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           });
         });
 
+      let extensionStatusDirty = false;
+      let extensionStatusFlushScheduled = false;
+      const flushExtensionStatus = Effect.fnUntraced(function* () {
+        extensionStatusFlushScheduled = false;
+        if (
+          !extensionStatusDirty ||
+          closed ||
+          stopRequested ||
+          runtimeRetired ||
+          unsolicitedActivityDetected ||
+          sessionEntity.status === "stopped"
+        )
+          return;
+        extensionStatusDirty = false;
+        yield* updateProviderSession(sessionEntity.status);
+      });
+      const scheduleExtensionStatusFlush = Effect.fnUntraced(function* () {
+        extensionStatusDirty = true;
+        if (extensionStatusFlushScheduled) return;
+        extensionStatusFlushScheduled = true;
+        yield* Effect.sleep(Duration.millis(EXTENSION_STATUS_FLUSH_MS)).pipe(
+          Effect.andThen(Effect.suspend(() => flushExtensionStatus())),
+          Effect.forkIn(scope),
+        );
+      });
+
       const reportStartupPhase = Effect.fn("PiAdapterV2.reportStartupPhase")(function* (
         phase: string | undefined,
       ) {
@@ -874,7 +903,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                 ? [...statuses, { key, text }]
                 : statuses.map((status) => (status.key === key ? { key, text } : status)),
         };
-        yield* updateProviderSession(sessionEntity.status);
+        yield* scheduleExtensionStatusFlush();
       });
 
       const clearExtensionStatuses = Effect.fn("PiAdapter.clearExtensionStatuses")(function* () {
@@ -1109,8 +1138,16 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           ) {
             return;
           }
-          turn.lastLiveUsedTokens = usedTokens;
           const updatedAt = yield* DateTime.now;
+          const updatedAtMs = DateTime.toEpochMillis(updatedAt);
+          if (
+            turn.lastLiveUsageEmitAt !== null &&
+            updatedAtMs - turn.lastLiveUsageEmitAt < LIVE_USAGE_MIN_INTERVAL_MS
+          ) {
+            return;
+          }
+          turn.lastLiveUsageEmitAt = updatedAtMs;
+          turn.lastLiveUsedTokens = usedTokens;
           yield* emit({
             type: "provider_turn.updated",
             driver: PI_PROVIDER,
@@ -2313,6 +2350,8 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           yield* updateExtensionStatus(event);
           return;
         }
+        // Flush coalesced extension statuses before any other event so ordering is preserved.
+        yield* flushExtensionStatus();
         // Model hooks can show dialogs before turn ownership; keep requests session-scoped and buffer output.
         const interactiveUiRequest =
           event["type"] === "extension_ui_request" &&
@@ -3631,6 +3670,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                 compactCommand !== null || (payload?.message.trimStart().startsWith("/") ?? false),
               latestCompactionAfterTokens: null,
               lastLiveUsedTokens: null,
+              lastLiveUsageEmitAt: null,
               lastMessageUsage: undefined,
               settleProbeGeneration: 0,
               settleWhenIdle: false,

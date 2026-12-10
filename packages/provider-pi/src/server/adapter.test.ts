@@ -763,15 +763,10 @@ describe("PiAdapterV2", () => {
           extensionStatuses: [{ key: "watch", text: "Watching 4 files" }],
         });
         const snapshots = observed.filter((event) => event.type === "provider_session.updated");
-        assert.lengthOf(snapshots, 6);
-        assert.deepInclude(snapshots[0]?.providerSession, {
-          extensionStatuses: [{ key: "watch", text: "Watching 3 files" }],
-        });
-        assert.deepInclude(snapshots[2]?.providerSession, {
-          extensionStatuses: [
-            { key: "watch", text: "Watching 4 files" },
-            { key: "lint", text: "Lint clean" },
-          ],
+        // Status updates coalesce instead of writing one snapshot per keystroke.
+        assert.isAtMost(snapshots.length, 2);
+        assert.deepInclude(snapshots.at(-1)?.providerSession, {
+          extensionStatuses: [{ key: "watch", text: "Watching 4 files" }],
         });
         assert.isFalse(observed.some((event) => event.type === "message.updated"));
         assert.isFalse(
@@ -3408,6 +3403,58 @@ describe("PiAdapterV2", () => {
       assert.deepInclude(
         completed.type === "provider_turn.updated" ? completed.providerTurn.tokenUsage : undefined,
         { inputTokens: 50_668, cachedInputTokens: 40_101 },
+      );
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("coalesces live token usage to at most one write per second", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakePi;
+      fake.queueState({
+        sessionFile: FAKE_SESSION_FILE,
+        model: { provider: "anthropic", id: "large", contextWindow: 1_000_000 },
+      });
+      const { runtime, takeEvent } = yield* openRuntime(fake);
+      const providerThread = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      yield* startTurn(runtime, providerThread);
+      yield* fake.takeRequest("prompt");
+      fake.queueStats({
+        tokens: { input: 1, cacheRead: 0, cacheWrite: 0, output: 3, total: 300 },
+        contextUsage: { tokens: 300, contextWindow: 1_000_000 },
+      });
+      yield* fake.emit({ type: "response", command: "prompt", success: true });
+      yield* fake.emit({ type: "agent_start" });
+      yield* fake.emit({ type: "message_start", message: { role: "assistant" } });
+      const usage = { input: 1, cacheRead: 0, cacheWrite: 0, output: 1 };
+      for (const totalTokens of [100, 200, 300]) {
+        yield* fake.emit({
+          type: "message_update",
+          usage: { ...usage, totalTokens },
+          assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "x" },
+        });
+      }
+      yield* fake.emit({ type: "agent_settled" });
+      const observed: ProviderAdapter.ProviderAdapterV2Event[] = [];
+      yield* takeEvent((event) => {
+        observed.push(event);
+        return event.type === "turn.terminal";
+      });
+      const live = observed.filter(
+        (event) =>
+          event.type === "provider_turn.updated" &&
+          event.providerTurn.status === "running" &&
+          event.providerTurn.tokenUsage !== undefined,
+      );
+      assert.lengthOf(live, 1);
+      assert.equal(
+        live[0]?.type === "provider_turn.updated"
+          ? live[0].providerTurn.tokenUsage?.usedTokens
+          : undefined,
+        100,
       );
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
