@@ -226,6 +226,11 @@ export interface OrchestratorMcpServiceShape {
   readonly createThreads: (
     scope: McpInvocationScope,
     input: OrchestratorMcpCreateThreadsInput,
+    /** Runs on each thread as it is created, before the next one. */
+    afterEach?: (
+      created: OrchestratorMcpCreatedThread,
+      index: number,
+    ) => Effect.Effect<OrchestratorMcpCreatedThread, OrchestratorMcpFailure>,
   ) => Effect.Effect<OrchestratorMcpCreateThreadsResult, OrchestratorMcpFailure>;
   readonly scheduleTask: (
     scope: McpInvocationScope,
@@ -3546,7 +3551,7 @@ const make = Effect.gen(function* () {
       };
     }),
     createThreads: Effect.fn("OrchestratorMcpService.createThreads")(
-      function* (callerScope, input) {
+      function* (callerScope, input, afterEach) {
         const { scope, parent } = yield* loadThreadCaller(callerScope, "create_threads");
         const parentRun = ThreadManagementService.latestActiveRun(parent);
         if (
@@ -3716,7 +3721,11 @@ const make = Effect.gen(function* () {
                   );
               }
               const projection = yield* loadThreadRecords(threadId, ["runs"]);
-              const run = projection.runs.at(-1);
+              // A retry names the run its prompt started, not whatever ran on the thread since.
+              const run =
+                initialMessage === undefined
+                  ? undefined
+                  : projection.runs.find((run) => run.userMessageId === initialMessage.messageId);
               yield* threadManagement
                 .dispatch({
                   type: "thread.created.record",
@@ -3749,7 +3758,7 @@ const make = Effect.gen(function* () {
                   scope.thread.threadId,
                   (group) => SpawnGroup.joinSpawnGroup(threadManagement, threadId, group),
                 );
-              return {
+              const thread = {
                 threadId,
                 link: formatThreadLink(
                   { environmentId: scope.environmentId, threadId },
@@ -3763,6 +3772,7 @@ const make = Effect.gen(function* () {
                 providerInstanceId: resolvedModelSelection.instanceId,
                 model: resolvedModelSelection.model,
               } satisfies OrchestratorMcpCreatedThread;
+              return afterEach === undefined ? thread : yield* afterEach(thread, index);
             }),
           { concurrency: 1 },
         );
