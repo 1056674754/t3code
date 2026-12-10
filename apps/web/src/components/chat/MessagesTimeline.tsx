@@ -644,6 +644,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
         runlessWorkActive,
         toolCallVisibility,
         revealedMessageId,
+        expandedRunIds: paintedExpandedRunIds,
       })
     : null;
   const activeFindRunId =
@@ -689,13 +690,14 @@ const ConversationTimeline = memo(function ConversationTimeline({
         runlessWorkActive,
         toolCallVisibility,
         revealedMessageId,
+        expandedRunIds: paintedExpandedRunIds,
       })
     ).get(citedEntry.id);
-    setCitationExpandedFor(citationRequest.key);
-    if (citedRunId) {
-      setExpandedRunIds((previous) =>
-        previous.has(citedRunId) ? previous : new Set(previous).add(citedRunId),
-      );
+    // A response in a group of parked runs sits behind two folds, opened one render apart.
+    if (citedRunId && !paintedExpandedRunIds.has(citedRunId)) {
+      setExpandedRunIds((previous) => new Set(previous).add(citedRunId));
+    } else {
+      setCitationExpandedFor(citationRequest.key);
     }
     const citedAttempt = citedEntry.attempt;
     if (citedAttempt?.status === "superseded") {
@@ -1549,6 +1551,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
     isWorking,
     runlessWorkActive,
     toolCallVisibility,
+    expandedRunIds: visibleExpandedRunIds,
     rows,
     contentInsetEndAdjustment,
   });

@@ -1,6 +1,7 @@
 import type { ThreadPendingApproval, ThreadPendingUserInput } from "../state/threadRequests.ts";
 import { linkRequestTargetName } from "../linkRequest.ts";
 import {
+  deriveParkedRunGroups,
   selectRetainedTurnFoldAssistantIds,
   turnItemFoldReplyEntry,
   type TurnFoldReplyEntry,
@@ -263,6 +264,8 @@ type ThreadFeedEntryContent =
       readonly deferredWorkItemIds?: ReadonlyArray<string>;
       /** Set while the run works: the row shows a live timer and does not toggle. */
       readonly workingSince?: string;
+      /** Set on a row that groups parked runs: the runs whose own folds it covers while closed. */
+      readonly groupedRunIds?: ReadonlyArray<RunId>;
       readonly id: string;
       readonly createdAt: string;
       readonly runId: RunId;
@@ -386,6 +389,11 @@ const presentedActivityGroupsCache = new WeakMap<
   }
 >();
 const runFoldRowsCache = new WeakMap<
+  ThreadFeedEntry,
+  Extract<ThreadFeedEntry, { readonly type: "run-fold" }>
+>();
+// A group of parked runs starts on the same entry as its first run's fold.
+const parkedRunFoldRowsCache = new WeakMap<
   ThreadFeedEntry,
   Extract<ThreadFeedEntry, { readonly type: "run-fold" }>
 >();
@@ -1355,15 +1363,19 @@ export function threadFeedEntryMatchesSource(
 }
 
 /**
- * The key a run fold uses for the source `entryId`: its run, or for an
- * imported message with no run, the runless key of the user message before
- * it, or the segment after its run's last steer when `presented` shows that
- * fold. Null for user messages, which never fold.
+ * The fold to open next to show the source `entryId`: its run, the runless key of the prompt
+ * before an imported message, or the segment after its run's last steer when `presented` shows
+ * that fold. A closed group of parked runs in `presented` comes first. Null for user messages.
  */
 export function messageFoldRunId(
   feed: ReadonlyArray<ThreadFeedEntry>,
   entryId: string,
-  presented: ReadonlyArray<{ readonly type: string; readonly runId?: RunId | null }>,
+  presented: ReadonlyArray<{
+    readonly type: string;
+    readonly runId?: RunId | null;
+    readonly expanded?: boolean;
+    readonly groupedRunIds?: ReadonlyArray<RunId>;
+  }>,
 ): RunId | null {
   let runlessKey: RunId | null = null;
   const lastSteerIdByRunId = new Map<RunId, string>();
@@ -1376,8 +1388,13 @@ export function messageFoldRunId(
       runlessKey = entry.message.runId == null ? RunId.make(`runless:${entry.id}`) : null;
     } else if (threadFeedEntryMatchesSource(entry, entryId)) {
       const runId = feedEntryFoldRunId(entry, runlessKey);
-      const steerId = runId === null ? undefined : lastSteerIdByRunId.get(runId);
-      if (runId === null || steerId === undefined) return runId;
+      if (runId === null) return null;
+      const group = presented.find(
+        (row) => row.type === "run-fold" && !row.expanded && row.groupedRunIds?.includes(runId),
+      );
+      if (group?.runId != null) return group.runId;
+      const steerId = lastSteerIdByRunId.get(runId);
+      if (steerId === undefined) return runId;
       // Tool visibility can drop all output before the steer, leaving no split.
       const steerKey = steerFoldRunId(runId, steerId);
       return presented.some((row) => row.type === "run-fold" && row.runId === steerKey)
@@ -1719,6 +1736,79 @@ function deriveThreadFeedRunFolds(
     });
   }
   return foldsByAnchorId;
+}
+
+interface ThreadFeedParkedRunFold {
+  /** The group row's key, apart from the folds of the runs inside it. */
+  readonly runId: RunId;
+  readonly createdAt: string;
+  readonly label: string;
+  readonly hiddenEntryIds: ReadonlySet<string>;
+  readonly groupedRunIds: ReadonlyArray<RunId>;
+  readonly historyEndOrdinal: number | undefined;
+}
+
+function feedEntryEnd(entry: ThreadFeedEntry): string {
+  return entry.type === "message" ? entry.message.updatedAt : entry.createdAt;
+}
+
+/**
+ * Groups runs that only parked on a child or a pull request watch with the run they woke, so a
+ * chain of waits is one row above its result. `sourceFeed` from `sourceStart` is the feed before
+ * tool visibility filtering.
+ */
+function deriveParkedRunFolds(
+  feed: ReadonlyArray<ThreadFeedEntry>,
+  sourceFeed: ReadonlyArray<ThreadFeedEntry>,
+  sourceStart: number,
+  foldsByAnchorId: ReadonlyMap<string, ThreadFeedRunFold>,
+  activeRunId: RunId | null,
+  resolve: M,
+): ReadonlyMap<string, ThreadFeedParkedRunFold> {
+  const parkedFolds = new Map<string, ThreadFeedParkedRunFold>();
+  const groups = deriveParkedRunGroups<ThreadFeedEntry>({
+    entries: feed,
+    startsResponse,
+    runId: feedEntryRunId,
+    wake: (entry) => {
+      if (entry.type !== "activity-group") return null;
+      for (const { projectedItem } of entry.activities) {
+        if (projectedItem.item.type === "notification") return projectedItem.item;
+      }
+      return null;
+    },
+    reply: (entry) =>
+      entry.type === "message"
+        ? { message: entry.message, item: entry.message.projectedItem?.item }
+        : null,
+    isWorking: (runId) => runId === activeRunId,
+    folds: foldsByAnchorId.values(),
+    eachSourceItem: (visit) => {
+      for (let index = sourceStart; index < sourceFeed.length; index += 1) {
+        const entry = sourceFeed[index]!;
+        if (entry.type === "message") {
+          if (entry.message.projectedItem) visit(entry.message.projectedItem.item);
+        } else if (entry.type === "activity-group") {
+          for (const activity of entry.activities) visit(activity.projectedItem.item);
+        }
+      }
+    },
+  });
+  for (const group of groups) {
+    const elapsedMs = computeElapsedMs(feedEntryEnd(group.boundary), feedEntryEnd(group.last));
+    parkedFolds.set(group.anchor.id, {
+      runId: group.runId,
+      createdAt: group.anchor.createdAt,
+      label:
+        elapsedMs !== null
+          ? resolve(msg`Worked for ${{ duration: formatDuration(elapsedMs, resolve) }}`)
+          : resolve(msg("Worked")),
+      hiddenEntryIds: group.hiddenEntryIds,
+      groupedRunIds: group.runIds,
+      historyEndOrdinal: feedEntryHistoryEndOrdinal(group.lastHidden),
+    });
+  }
+  return parkedFolds;
 }
 
 const supersededReasoningGroups = new WeakMap<ThreadFeedActivityGroup, ThreadFeedActivityGroup>();
@@ -2213,8 +2303,23 @@ export function deriveThreadFeedPresentation(
       for (const entryId of fold.hiddenEntryIds) collapsedEntryIds.add(entryId);
     }
   }
+  const parkedFoldsByAnchorId = deriveParkedRunFolds(
+    sourceFeed,
+    feed,
+    start,
+    foldsByAnchorId,
+    activeRunId,
+    resolve,
+  );
+  // A closed group hides its runs whole, their own fold rows included.
+  const groupedFoldRunIds = new Set<RunId>();
+  for (const fold of parkedFoldsByAnchorId.values()) {
+    if (expandedRunIds.has(fold.runId)) continue;
+    for (const entryId of fold.hiddenEntryIds) collapsedEntryIds.add(entryId);
+    for (const runId of fold.groupedRunIds) groupedFoldRunIds.add(runId);
+  }
   // The working run's fold row shows its live timer where "Worked for" lands once it settles.
-  // Zen never folds, so it keeps only the Thinking row.
+  // Zen has no per-run folds, so it keeps only the Thinking row.
   // Runless work folds under its prompt's key once it settles, so the live row takes that key.
   const runlessPrompt =
     activeRunId === null && runlessWorkActive
@@ -2261,8 +2366,39 @@ export function deriveThreadFeedPresentation(
       activeTailGroup?.type === "activity-group" &&
       activeTailGroup.id === entry.id &&
       entry.runId === activeRunId;
+    const parkedFold = parkedFoldsByAnchorId.get(entry.id);
+    if (parkedFold) {
+      const expanded = expandedRunIds.has(parkedFold.runId);
+      const historyEndOrdinal = expanded
+        ? feedEntryHistoryEndOrdinal(entry)
+        : parkedFold.historyEndOrdinal;
+      let row = parkedRunFoldRowsCache.get(entry);
+      if (
+        !row ||
+        row.runId !== parkedFold.runId ||
+        row.createdAt !== parkedFold.createdAt ||
+        row.historyEndOrdinal !== historyEndOrdinal ||
+        row.label !== parkedFold.label ||
+        row.expanded !== expanded ||
+        row.groupedRunIds?.join("|") !== parkedFold.groupedRunIds.join("|")
+      ) {
+        // No deferred work ids: opening the group shows each run's own fold, which loads its own.
+        row = {
+          type: "run-fold",
+          id: `run-fold:${parkedFold.runId}`,
+          groupedRunIds: parkedFold.groupedRunIds,
+          createdAt: parkedFold.createdAt,
+          historyEndOrdinal,
+          runId: parkedFold.runId,
+          label: parkedFold.label,
+          expanded,
+        };
+        parkedRunFoldRowsCache.set(entry, row);
+      }
+      result.push(row);
+    }
     const fold = foldsByAnchorId.get(entry.id);
-    if (fold) {
+    if (fold && !groupedFoldRunIds.has(fold.runId)) {
       const expanded = expandedRunIds.has(fold.runId);
       const historyEndOrdinal = expanded
         ? feedEntryHistoryEndOrdinal(entry)

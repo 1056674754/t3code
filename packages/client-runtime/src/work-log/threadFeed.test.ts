@@ -1161,6 +1161,93 @@ describe("buildThreadFeed", () => {
     ]);
   });
 
+  it("groups runs that only parked on a child above their result, and opens in two steps", () => {
+    const at = (second: number) => `2026-06-20T00:00:${String(second).padStart(2, "0")}.000Z`;
+    const item = (id: string, run: string, second: number) => ({
+      ...base(id, at(second), second),
+      runId: RunId.make(run),
+    });
+    const say = (id: string, run: string, second: number, text: string) => ({
+      ...item(id, run, second),
+      type: "assistant_message" as const,
+      messageId: MessageId.make(id),
+      text,
+      streaming: false,
+    });
+    const tool = (id: string, run: string, second: number): OrchestrationV2TurnItem => ({
+      ...item(id, run, second),
+      type: "command_execution",
+      input: "vp check",
+      output: "ok",
+      exitCode: 0,
+    });
+    const child = (id: string, run: string, second: number): OrchestrationV2TurnItem => ({
+      ...item(id, run, second),
+      type: "subagent",
+      subagentId: NodeId.make(id),
+      origin: "app_owned",
+      driver: ProviderDriverKind.make("codex"),
+      providerInstanceId: ProviderInstanceId.make("codex"),
+      childThreadId: null,
+      prompt: "Review",
+      result: "Approved",
+    });
+    const wake = (id: string, run: string, second: number, task: string) => ({
+      ...item(id, run, second),
+      type: "notification" as const,
+      source: { kind: "delegated_task" as const, taskIds: [NodeId.make(task)] },
+      outcome: "completed" as const,
+      summary: id,
+    });
+    const items: OrchestrationV2TurnItem[] = [
+      { ...userMessage(at(0)), runId: RunId.make("ask") },
+      tool("ask-work", "ask", 1),
+      child("round-1", "ask", 2),
+      say("ask-note", "ask", 3, "Waiting on the round 1 review."),
+      wake("wake-1", "fix", 10, "round-1"),
+      tool("fix-work", "fix", 11),
+      say("fix-progress", "fix", 12, "Applying the one finding."),
+      tool("fix-check", "fix", 13),
+      child("round-2", "fix", 14),
+      say("fix-note", "fix", 15, "Applied the fix; waiting on the round 2 review."),
+      wake("wake-2", "done", 20, "round-2"),
+      tool("done-work", "done", 21),
+      say("report", "done", 22, "### Approved\n\nBoth rounds passed."),
+    ];
+    const feed = buildThreadFeed(items.map((entry, index) => projected(entry, index)));
+    const latestRun: ThreadFeedLatestRun = {
+      runId: RunId.make("done"),
+      status: "completed",
+      startedAt: at(20),
+      completedAt: at(22),
+    };
+    const present = (...expanded: RunId[]) =>
+      deriveThreadFeedPresentation(feed, latestRun, new Set(expanded));
+    const ids = (rows: ReadonlyArray<ThreadFeedEntry>) => rows.map((row) => row.id);
+    const group = RunId.make("ask:parked");
+
+    const closed = present();
+    expect(ids(closed)).toEqual(["message-user", "run-fold:ask:parked", "report"]);
+    expect(closed[1]).toMatchObject({ label: "Worked for 22s", expanded: false });
+    expect(closed[1]).not.toHaveProperty("deferredWorkItemIds");
+    expect(ids(present(group))).toEqual([
+      "message-user",
+      "run-fold:ask:parked",
+      "run-fold:ask",
+      "ask-note",
+      "local:thread-1:wake-1",
+      "run-fold:fix",
+      "fix-note",
+      "local:thread-1:wake-2",
+      "run-fold:done",
+      "report",
+    ]);
+    // A jump to a reply inside opens the group first, then the run's own fold.
+    expect(messageFoldRunId(feed, "fix-progress", closed)).toBe(group);
+    expect(messageFoldRunId(feed, "fix-progress", present(group))).toBe(RunId.make("fix"));
+    expect(ids(present(group, RunId.make("fix")))).toContain("fix-progress");
+  });
+
   it("splits a settled turn's work fold at a steer", () => {
     const steer = {
       ...userMessage("2026-06-20T00:00:04.000Z"),

@@ -1,6 +1,7 @@
 import * as DateTime from "effect/DateTime";
 import { msg, plural, part } from "gt-react";
 import {
+  deriveParkedRunGroups,
   selectRetainedTurnFoldAssistantIds,
   turnItemFoldReplyEntry,
   type TurnFoldReplyEntry,
@@ -65,6 +66,7 @@ import {
   type OrchestrationV2IdleCompaction,
   type WorktreeSetupSnapshot,
   type OrchestrationV2ProjectedTurnItem,
+  type OrchestrationV2TurnItem,
   type RunAttemptId,
   type RuntimeRequestId,
   RunId,
@@ -1467,6 +1469,74 @@ function deriveTurnFolds(input: {
   return foldsByAnchorEntryId;
 }
 
+interface ParkedRunFold {
+  /** The group row's key, apart from the folds of the runs inside it. */
+  runId: RunId;
+  createdAt: string;
+  label: string;
+  hiddenEntryIds: ReadonlySet<string>;
+  /** Folds of the runs inside, whose rows the closed group stands in for. */
+  foldRunIds: ReadonlySet<RunId>;
+  historyEndOrdinal: number | undefined;
+}
+
+function timelineEntryTurnItem(entry: TimelineEntry): OrchestrationV2TurnItem | undefined {
+  if (entry.kind === "work") return entry.entry.projectedItem?.item;
+  return entry.kind === "message" || entry.kind === "event" ? entry.projectedItem?.item : undefined;
+}
+
+/**
+ * Groups runs that only parked on a child or a pull request watch with the run they woke, so a
+ * chain of waits is one row above its result. `sourceEntries` are the entries before tool
+ * visibility filtering.
+ */
+function deriveParkedRunFolds(input: {
+  timelineEntries: ReadonlyArray<TimelineEntry>;
+  sourceEntries: ReadonlyArray<TimelineEntry>;
+  foldsByAnchorEntryId: ReadonlyMap<string, TurnFold>;
+  unfoldedRunIds: ReadonlySet<RunId>;
+  resolve: MessageResolver;
+}): ReadonlyMap<string, ParkedRunFold> {
+  const parkedFolds = new Map<string, ParkedRunFold>();
+  const groups = deriveParkedRunGroups<TimelineEntry>({
+    entries: input.timelineEntries,
+    startsResponse: timelineEntryStartsResponse,
+    runId: (entry) => timelineEntryTurnItem(entry)?.runId ?? responseBoundaryRunId(entry),
+    wake: (entry) => {
+      const item = entry.kind === "work" ? entry.entry.projectedItem?.item : undefined;
+      return item?.type === "notification" ? item : null;
+    },
+    reply: (entry) =>
+      entry.kind === "message" ? { message: entry.message, item: entry.projectedItem?.item } : null,
+    isWorking: (runId) => input.unfoldedRunIds.has(runId),
+    folds: input.foldsByAnchorEntryId.values(),
+    eachSourceItem: (visit) => {
+      for (const entry of input.sourceEntries) {
+        const item = timelineEntryTurnItem(entry);
+        if (item !== undefined) visit(item);
+      }
+    },
+  });
+  for (const group of groups) {
+    // The first run's own fold starts on the same entry.
+    const createdAt =
+      input.foldsByAnchorEntryId.get(group.anchor.id)?.createdAt ?? group.boundary.createdAt;
+    const elapsedMs = computeElapsedMs(createdAt, timelineEntryEnd(group.last));
+    parkedFolds.set(group.anchor.id, {
+      runId: group.runId,
+      createdAt,
+      label:
+        elapsedMs !== null
+          ? input.resolve(msg`Worked for ${{ duration: formatDuration(elapsedMs, input.resolve) }}`)
+          : input.resolve(msg("Worked")),
+      hiddenEntryIds: group.hiddenEntryIds,
+      foldRunIds: new Set(group.runIds),
+      historyEndOrdinal: timelineEntryHistoryOrdinal(group.lastHidden),
+    });
+  }
+  return parkedFolds;
+}
+
 function attachTrailingToolGroupsToAssistant(
   rows: ReadonlyArray<MessagesTimelineRow>,
 ): MessagesTimelineRow[] {
@@ -1754,7 +1824,6 @@ function deriveTimelineTurnFolds(
     | "revealedMessageId"
   >,
 ) {
-  if (input.toolCallVisibility === "zen") return new Map<string, TurnFold>();
   const timelineEntries = timelineRowEntries(input);
   const unsettledRunId = deriveUnsettledRunId(input.latestRun ?? null, input.runningRunId ?? null);
   const activeVisualResponseRunIds = deriveActiveVisualResponseRunIds({
@@ -1762,19 +1831,32 @@ function deriveTimelineTurnFolds(
     unsettledRunId,
     isWorking: input.isWorking,
   });
-  return deriveTurnFolds({
-    timelineEntries,
-    terminalAssistantMessageIds: deriveTerminalAssistantMessageIds(timelineEntries),
-    latestRun: input.latestRun ?? null,
-    unfoldedRunIds: activeVisualResponseRunIds,
-    runlessWorkActive: input.isWorking && input.runlessWorkActive === true,
-    liveSubagentEntryIds: liveSubagentCardEntryIds(timelineEntries),
-    retainedAssistantReplyEntryIds: new Set([
-      ...retainedAssistantReplyEntryIds(timelineEntries),
-      ...deriveFoldRetainedAssistantEntryIds(input.timelineEntries),
-    ]),
-    resolve: m,
-  });
+  const turnFolds =
+    input.toolCallVisibility === "zen"
+      ? new Map<string, TurnFold>()
+      : deriveTurnFolds({
+          timelineEntries,
+          terminalAssistantMessageIds: deriveTerminalAssistantMessageIds(timelineEntries),
+          latestRun: input.latestRun ?? null,
+          unfoldedRunIds: activeVisualResponseRunIds,
+          runlessWorkActive: input.isWorking && input.runlessWorkActive === true,
+          liveSubagentEntryIds: liveSubagentCardEntryIds(timelineEntries),
+          retainedAssistantReplyEntryIds: new Set([
+            ...retainedAssistantReplyEntryIds(timelineEntries),
+            ...deriveFoldRetainedAssistantEntryIds(input.timelineEntries),
+          ]),
+          resolve: m,
+        });
+  return {
+    turnFolds,
+    parkedFolds: deriveParkedRunFolds({
+      timelineEntries,
+      sourceEntries: input.timelineEntries,
+      foldsByAnchorEntryId: turnFolds,
+      unfoldedRunIds: activeVisualResponseRunIds,
+      resolve: m,
+    }),
+  };
 }
 
 export function deriveMessagesTimelineRows(
@@ -1874,6 +1956,13 @@ export function deriveMessagesTimelineRows(
           unfoldedRunIds: activeVisualResponseRunIds,
           runlessWorkActive,
         });
+  const parkedFoldsByAnchorEntryId = deriveParkedRunFolds({
+    timelineEntries,
+    sourceEntries: input.timelineEntries,
+    foldsByAnchorEntryId,
+    unfoldedRunIds: activeVisualResponseRunIds,
+    resolve,
+  });
   const timelineEntryById = new Map(timelineEntries.map((entry) => [entry.id, entry]));
   const collapsedEntryIds = new Set<string>();
   const collapsedFoldMemberIds = new Set<string>();
@@ -1886,6 +1975,13 @@ export function deriveMessagesTimelineRows(
         collapsedFoldMemberIds.add(entryId);
       }
     }
+  }
+  // A closed group hides its runs whole, their own fold rows included.
+  const groupedFoldRunIds = new Set<RunId>();
+  for (const fold of parkedFoldsByAnchorEntryId.values()) {
+    if (input.expandedRunIds?.has(fold.runId)) continue;
+    for (const entryId of fold.hiddenEntryIds) collapsedEntryIds.add(entryId);
+    for (const runId of fold.foldRunIds) groupedFoldRunIds.add(runId);
   }
   const collapsedSupersededEntryIds = new Set<string>();
   for (const fold of supersededFoldsByAnchorEntryId.values()) {
@@ -2131,8 +2227,25 @@ export function deriveMessagesTimelineRows(
       appendActiveWorkRows();
     }
 
+    const parkedFold = parkedFoldsByAnchorEntryId.get(timelineEntry.id);
+    if (parkedFold) {
+      const expanded = input.expandedRunIds?.has(parkedFold.runId) ?? false;
+      // No deferred work ids: opening the group shows each run's own fold, which loads its own.
+      nextRows.push({
+        kind: "turn-fold",
+        id: `turn-fold:${parkedFold.runId}`,
+        createdAt: parkedFold.createdAt,
+        historyEndOrdinal: expanded
+          ? timelineEntryHistoryOrdinal(timelineEntry)
+          : parkedFold.historyEndOrdinal,
+        runId: parkedFold.runId,
+        label: parkedFold.label,
+        expanded,
+      });
+    }
+
     const turnFold = foldsByAnchorEntryId.get(timelineEntry.id);
-    if (turnFold) {
+    if (turnFold && !groupedFoldRunIds.has(turnFold.runId)) {
       const expanded = input.expandedRunIds?.has(turnFold.runId) ?? false;
       const deferredWorkItemIds = [...turnFold.entryIds].flatMap((entryId) => {
         const entry = timelineEntryById.get(entryId);
@@ -2766,8 +2879,10 @@ interface MessagesTimelineRowsProjection {
 }
 
 /**
- * Runless (imported V1) turns and work after a steer fold under synthetic
- * keys, so the entry's own run id is not enough to open them.
+ * The fold to open next to show each hidden entry. Runless (imported V1) turns and work after a
+ * steer fold under synthetic keys, so the entry's own run id is not enough to open them. A closed
+ * group of parked runs covers its runs' folds, so it opens first; pass `expandedRunIds` to get
+ * the run's own fold once the group is open.
  */
 export function timelineTurnFoldRunIdsByEntryId(
   input: Pick<
@@ -2779,10 +2894,16 @@ export function timelineTurnFoldRunIdsByEntryId(
     | "runningRunId"
     | "toolCallVisibility"
     | "revealedMessageId"
+    | "expandedRunIds"
   >,
 ): ReadonlyMap<string, RunId> {
   const byEntryId = new Map<string, RunId>();
-  for (const fold of deriveTimelineTurnFolds(input).values()) {
+  const { turnFolds, parkedFolds } = deriveTimelineTurnFolds(input);
+  for (const fold of turnFolds.values()) {
+    for (const entryId of fold.hiddenEntryIds) byEntryId.set(entryId, fold.runId);
+  }
+  for (const fold of parkedFolds.values()) {
+    if (input.expandedRunIds?.has(fold.runId)) continue;
     for (const entryId of fold.hiddenEntryIds) byEntryId.set(entryId, fold.runId);
   }
   return byEntryId;

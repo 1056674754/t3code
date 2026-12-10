@@ -31,6 +31,7 @@ import {
   deriveMessagesTimelineRows,
   liveAnswerPreview,
   deriveMessagesTimelineRowsWithState,
+  timelineTurnFoldRunIdsByEntryId,
   type MessagesTimelineRow,
   workEntryDisplayLabel,
   workEntryIsVisibleInGroup,
@@ -2790,6 +2791,195 @@ it.each([true])(
     if (isWorking) expect(rows.find((row) => row.id === boundary)?.createdAt).toBe(time(40));
   },
 );
+
+it("groups runs that only parked on a child or a pull request watch above their result", () => {
+  const fixture = makeStreamingTimelineFixture();
+  const source = fixture.visibleTurnItems[0]!;
+  const item = (id: string, run: string, second: number) => ({
+    id: TurnItemId.make(id),
+    threadId: fixture.threadId,
+    runId: RunId.make(run),
+    nodeId: null,
+    providerThreadId: null,
+    providerTurnId: null,
+    nativeItemRef: null,
+    parentItemId: null,
+    ordinal: second,
+    status: "completed" as const,
+    title: null,
+    startedAt: DateTime.makeUnsafe(fixture.time(second)),
+    completedAt: DateTime.makeUnsafe(fixture.time(second)),
+    updatedAt: DateTime.makeUnsafe(fixture.time(second)),
+  });
+  const say = (
+    id: string,
+    run: string,
+    second: number,
+    text: string,
+    phase?: "final_answer",
+  ): OrchestrationV2TurnItem => ({
+    ...item(id, run, second),
+    type: "assistant_message",
+    messageId: MessageId.make(id),
+    text,
+    streaming: false,
+    ...(phase ? { phase } : {}),
+  });
+  const tool = (
+    id: string,
+    run: string,
+    second: number,
+    toolName = "Read",
+    input: unknown = {},
+  ): OrchestrationV2TurnItem => ({
+    ...item(id, run, second),
+    type: "dynamic_tool",
+    toolName,
+    input,
+  });
+  const wake = (
+    id: string,
+    run: string,
+    second: number,
+    source: Extract<OrchestrationV2TurnItem, { type: "notification" }>["source"],
+  ): OrchestrationV2TurnItem => ({
+    ...item(id, run, second),
+    type: "notification",
+    source,
+    outcome: "completed",
+    summary: id,
+  });
+  const watch = {
+    kind: "monitor" as const,
+    pullRequest: {
+      host: "github.com",
+      repository: "t3/code",
+      number: 7,
+      watchStartedAt: fixture.time(22),
+      headSha: null,
+    },
+  };
+  const thread = (overrides: Record<string, OrchestrationV2TurnItem> = {}) => {
+    const items: OrchestrationV2TurnItem[] = [
+      {
+        ...item("prompt", "ask", 0),
+        type: "user_message",
+        messageId: MessageId.make("prompt"),
+        text: "Review this, then file the pull request.",
+        attachments: [],
+        inputIntent: "turn_start",
+        createdBy: "user",
+        creationSource: "web",
+      },
+      tool("ask-read", "ask", 1),
+      {
+        ...item("child", "ask", 2),
+        type: "subagent",
+        subagentId: NodeId.make("child"),
+        origin: "app_owned",
+        driver: ProviderDriverKind.make("codex"),
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        childThreadId: null,
+        prompt: "Review",
+        result: "Approved",
+      },
+      say("ask-note", "ask", 3, "Waiting on the review before filing the pull request."),
+      wake("review-wake", "review", 10, {
+        kind: "delegated_task",
+        taskIds: [NodeId.make("child")],
+      }),
+      tool("review-read", "review", 11),
+      say("review-progress", "review", 12, "The review passed, so I am filing it."),
+      tool("review-watch", "review", 22, "mcp__t3-code__watch_pull_request", {
+        url: "https://github.com/t3/code/pull/7",
+      }),
+      say("review-note", "review", 23, "Opened #7 and watching it for checks."),
+      wake("checks-wake", "checks", 30, watch),
+      tool("checks-read", "checks", 31),
+      say("checks-note", "checks", 32, "Pushed a fix; awaiting the new checks."),
+      wake("green-wake", "green", 40, watch),
+      tool("green-read", "green", 41),
+      say("report", "green", 42, "### Ready to merge\n\nAll checks pass on #7."),
+    ];
+    const timelineEntries = deriveTimelineEntriesFromVisibleTurnItems({
+      visibleTurnItems: items.map((entry, position) => ({
+        ...source,
+        item: overrides[entry.id] ?? entry,
+        position,
+        sourceItemId: entry.id,
+      })),
+      optimisticMessages: [],
+    });
+    const input = {
+      timelineEntries,
+      latestRun: {
+        runId: RunId.make("green"),
+        status: "completed" as const,
+        startedAt: fixture.time(40),
+        completedAt: fixture.time(42),
+      },
+      isWorking: false,
+      turnDiffSummaries: [],
+      supportsConversationRollback: false,
+    };
+    return {
+      input,
+      ids: (expandedRunIds: ReadonlySet<RunId> = new Set()) =>
+        deriveMessagesTimelineRows({ ...input, expandedRunIds }).map((row) => row.id),
+    };
+  };
+  const group = RunId.make("ask:parked");
+
+  const { input, ids } = thread();
+  expect(ids()).toEqual(["prompt", "turn-fold:ask:parked", "report"]);
+  expect(
+    deriveMessagesTimelineRows({ ...input, toolCallVisibility: "zen" }).map((row) => row.id),
+  ).toEqual(["prompt", "turn-fold:ask:parked", "report"]);
+  // Open, the group shows each run's own fold, still closed, and fetches nothing itself.
+  const open = deriveMessagesTimelineRows({ ...input, expandedRunIds: new Set([group]) });
+  expect(open.map((row) => row.id)).toEqual([
+    "prompt",
+    "turn-fold:ask:parked",
+    "turn-fold:ask",
+    "ask-note",
+    "review-wake",
+    "turn-fold:review",
+    "review-note",
+    "checks-wake",
+    "turn-fold:checks",
+    "checks-note",
+    "green-wake",
+    "turn-fold:green",
+    "report",
+  ]);
+  expect(open[1]).toMatchObject({ expanded: true, label: "Worked for 42s" });
+  expect(open[1]).not.toHaveProperty("deferredWorkItemIds");
+  // Find and citations open the group first, then the run's own fold.
+  const foldOf = (expandedRunIds: ReadonlySet<RunId>) =>
+    timelineTurnFoldRunIdsByEntryId({ ...input, expandedRunIds }).get("review-progress");
+  expect(foldOf(new Set())).toBe(group);
+  expect(foldOf(new Set([group]))).toBe(RunId.make("review"));
+
+  // A run that shows more than its note ends the group there.
+  const withFinding = thread({
+    "review-progress": say(
+      "review-progress",
+      "review",
+      12,
+      "The review found one risk in the migration.",
+      "final_answer",
+    ),
+  });
+  expect(withFinding.ids()).toEqual([
+    "prompt",
+    "turn-fold:ask:parked",
+    "review-progress",
+    "review-note",
+    "checks-wake",
+    "turn-fold:checks:parked",
+    "report",
+  ]);
+});
 
 it("keeps the working header in place across worktree setup handoff", () => {
   const snapshot: WorktreeSetupSnapshot = {
