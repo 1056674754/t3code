@@ -4,6 +4,7 @@ import {
   type RuntimeSubagent,
   type SubagentWorkflowGroup,
 } from "@t3tools/client-runtime/state/subagentRuntime";
+import type { ThreadSubagentOverviewRow } from "@t3tools/client-runtime/state/thread-subagents";
 import {
   ThreadId,
   type EnvironmentId,
@@ -13,8 +14,8 @@ import {
 import { deriveSubagentElapsedMs } from "@t3tools/shared/orchestrationTiming";
 import { formatDuration } from "@t3tools/shared/orchestrationTimingCopy";
 import { T, useGT, useMessages, select } from "gt-react-native";
-import { useState, type ReactNode } from "react";
-import { ScrollView, View } from "react-native";
+import { Fragment, useState, type ReactNode } from "react";
+import { Platform, ScrollView, View } from "react-native";
 
 import { AppText as Text } from "../../components/ui/AppText";
 import { SymbolView, type AppSymbolName } from "../../components/ui/AppSymbol";
@@ -26,7 +27,7 @@ import { RowPressable } from "../../components/ui/RowPressable";
 import { cn } from "../../lib/cn";
 import { useEnvironmentServerConfig, useThreadShell } from "../../state/entities";
 import { SUBAGENT_TONE_TEXT_CLASS, SubagentStatusDot } from "./SubagentStatusDot";
-import { SubagentStopButton, useSubagentStopAvailable } from "./SubagentStopButton";
+import { SubagentStopButton, useSubagentStopTarget } from "./SubagentStopButton";
 import {
   nextWorkflowSelection,
   resolveSubagentRowPresentation,
@@ -50,6 +51,8 @@ export function ThreadWorkflowGroup(props: {
   readonly subagent: OrchestrationV2Subagent;
   readonly group: SubagentWorkflowGroup;
   readonly onOpen: (threadId: ThreadId) => void;
+  readonly memberDescendants?: ReadonlyMap<ThreadId, ReadonlyArray<ThreadSubagentOverviewRow>>;
+  readonly renderDescendant?: (row: ThreadSubagentOverviewRow) => ReactNode;
 }) {
   const { group } = props;
   const gt = useGT();
@@ -62,7 +65,10 @@ export function ThreadWorkflowGroup(props: {
   const open = rail.find((item) => item.key === selected);
   const label = group.workflow.workflowName ?? group.workflow.title;
   const statusLabel = resolveSubagentRowPresentation(props.subagent, false, m).statusLabel;
-  const stoppable = useSubagentStopAvailable(props.environmentId, props.subagent);
+  const stopTarget = useSubagentStopTarget({
+    environmentId: props.environmentId,
+    subagent: props.subagent,
+  });
 
   return (
     <View className="my-2">
@@ -92,7 +98,7 @@ export function ThreadWorkflowGroup(props: {
               }
             />
           </RowPressable>
-          <RowActionSlot cardEdge available={stoppable}>
+          <RowActionSlot cardEdge available={stopTarget !== null}>
             <SubagentStopButton environmentId={props.environmentId} subagent={props.subagent} />
           </RowActionSlot>
         </View>
@@ -150,15 +156,25 @@ export function ThreadWorkflowGroup(props: {
             <T>No agents yet</T>
           </Text>
         ) : (
-          open.members.map((member) => (
-            <WorkflowMemberRow
-              key={member.id}
-              environmentId={props.environmentId}
-              member={member}
-              provider={provider}
-              onOpen={props.onOpen}
-            />
-          ))
+          open.members.map((member) => {
+            const memberThreadId =
+              member.childThreadId === null ? null : ThreadId.make(member.childThreadId);
+            const descendants =
+              memberThreadId === null ? undefined : props.memberDescendants?.get(memberThreadId);
+            return (
+              <Fragment key={member.id}>
+                <WorkflowMemberRow
+                  environmentId={props.environmentId}
+                  member={member}
+                  provider={provider}
+                  onOpen={props.onOpen}
+                />
+                {descendants && props.renderDescendant
+                  ? descendants.map((descendant) => props.renderDescendant!(descendant))
+                  : null}
+              </Fragment>
+            );
+          })
         )}
       </ListSection>
     </View>
@@ -208,9 +224,12 @@ function WorkflowMemberRow(props: {
       }
       disabled={!canOpen}
       onPress={() => threadId !== null && props.onOpen(threadId)}
-      className="min-h-11 flex-row gap-3 border-t border-border-subtle px-4 py-3 active:opacity-70"
+      className={cn(
+        "min-h-11 flex-row border-t border-border-subtle pl-4 py-3 active:opacity-70",
+        Platform.OS === "ios" ? "pr-0" : "pr-4",
+      )}
     >
-      <View className="h-5 justify-center">
+      <View className="mr-3 h-5 justify-center">
         <SubagentStatusDot tone={presentation.tone} placement="sheet" />
       </View>
       <View className="min-w-0 flex-1 gap-1">
@@ -282,6 +301,7 @@ function WorkflowMemberRow(props: {
           </Text>
         ) : null}
       </View>
+      <RowActionSlot available={false} />
     </RowPressable>
   );
 }

@@ -1,6 +1,15 @@
 import { useAtomValue } from "@effect/atom-react";
-import { resolveSubagentStopTarget } from "@t3tools/client-runtime/state/thread-subagents";
-import type { EnvironmentId, OrchestrationV2Subagent } from "@t3tools/contracts";
+import {
+  resolveOverviewSubagentStopTarget,
+  type OverviewSubagentStopTarget,
+} from "@t3tools/client-runtime/state/thread-subagents";
+import {
+  AuthOrchestrationOperateScope,
+  type EnvironmentId,
+  type OrchestrationV2Subagent,
+  type OrchestrationV2ThreadShell,
+  type ThreadId,
+} from "@t3tools/contracts";
 import { useGT, useMessages } from "gt-react-native";
 import { useState } from "react";
 import { View } from "react-native";
@@ -8,52 +17,78 @@ import { View } from "react-native";
 import * as Dialog from "../../components/ui/Dialog";
 import { IconButton } from "../../components/ui/IconButton";
 import { orchestrationEnvironment } from "../../state/orchestration";
+import { useEnvironmentScope } from "../../state/session";
 import { threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { resolveSubagentRowPresentation } from "./threadAgentsPresentation";
 
-/** Whether a stop control shows for this subagent, so a feature can reserve its slot only then. */
-export function useSubagentStopAvailable(
-  environmentId: EnvironmentId,
-  subagent: OrchestrationV2Subagent,
-): boolean {
-  const target = resolveSubagentStopTarget(subagent);
-  const canStop = useAtomValue(orchestrationEnvironment.stopWorkflow.permissionAtom(environmentId));
-  return target !== null && canStop;
+type SubagentStopSource = {
+  readonly environmentId: EnvironmentId;
+  readonly subagent: OrchestrationV2Subagent | null;
+  readonly childThreadId?: ThreadId | null;
+  readonly childShell?: OrchestrationV2ThreadShell | null;
+  readonly active?: boolean;
+  readonly stopTarget?: OverviewSubagentStopTarget | null;
+};
+
+export function useSubagentStopTarget(
+  props: SubagentStopSource,
+): OverviewSubagentStopTarget | null {
+  const target =
+    props.stopTarget !== undefined
+      ? props.stopTarget
+      : resolveOverviewSubagentStopTarget({
+          subagent: props.subagent,
+          childThreadId: props.childThreadId ?? props.subagent?.childThreadId ?? null,
+          childShell: props.childShell ?? null,
+          active: props.active ?? false,
+        });
+  const canStopWorkflow = useAtomValue(
+    orchestrationEnvironment.stopWorkflow.permissionAtom(props.environmentId),
+  );
+  const canInterrupt = useEnvironmentScope(props.environmentId, AuthOrchestrationOperateScope);
+  if (target === null) return null;
+  return (target.kind === "workflow" ? canStopWorkflow : canInterrupt) ? target : null;
 }
 
-export function SubagentStopButton(props: {
-  readonly environmentId: EnvironmentId;
-  readonly subagent: OrchestrationV2Subagent;
-}) {
+export function SubagentStopButton(
+  props: SubagentStopSource & {
+    readonly label?: string;
+    readonly className?: string;
+  },
+) {
   const gt = useGT();
   const messages = useMessages();
-  const target = resolveSubagentStopTarget(props.subagent);
-  const available = useSubagentStopAvailable(props.environmentId, props.subagent);
+  const target = useSubagentStopTarget(props);
   const stopWorkflow = useAtomCommand(orchestrationEnvironment.stopWorkflow);
   const interruptTurn = useAtomCommand(threadEnvironment.interruptTurn);
-  const [stopping, setStopping] = useState(false);
+  const [phase, setPhase] = useState<"idle" | "confirming" | "stopping">("idle");
 
-  if (target === null || !available) return null;
-
+  if (target === null) return null;
   const workflow = target.kind === "workflow";
+
+  const busy = phase !== "idle";
+  const stopping = phase === "stopping";
   const label =
-    props.subagent.workflow?.name ??
-    resolveSubagentRowPresentation(props.subagent, false, messages).title;
+    props.label ??
+    props.subagent?.workflow?.name ??
+    (props.subagent !== null
+      ? resolveSubagentRowPresentation(props.subagent, false, messages).title
+      : props.childShell?.title?.trim() || gt`Subagent`);
   const stop = async () => {
-    setStopping(true);
+    setPhase("stopping");
     const result = await (
       target.kind === "workflow"
         ? stopWorkflow({ environmentId: props.environmentId, input: target.input })
         : interruptTurn({ environmentId: props.environmentId, input: target.input })
-    ).finally(() => setStopping(false));
+    ).finally(() => setPhase("idle"));
     if (result._tag === "Failure") {
       Dialog.alert(workflow ? gt`Could not stop workflow` : gt`Could not stop agent`);
     }
   };
 
   return (
-    <View>
+    <View className={props.className}>
       <IconButton
         icon="stop.fill"
         variant="danger"
@@ -67,8 +102,10 @@ export function SubagentStopButton(props: {
               ? gt`Stopping agent ${{ label }}`
               : gt`Stop agent ${{ label }}`
         }
-        disabled={stopping}
-        onPress={() =>
+        disabled={busy}
+        onPress={() => {
+          if (busy) return;
+          setPhase("confirming");
           Dialog.confirm({
             title: workflow ? gt`Stop workflow?` : gt`Stop agent?`,
             message: workflow
@@ -76,9 +113,10 @@ export function SubagentStopButton(props: {
               : gt`Stop ${{ label }}?`,
             confirmText: gt({ context: "verb, confirm button" })`Stop`,
             destructive: true,
+            onCancel: () => setPhase("idle"),
             onConfirm: () => void stop(),
-          })
-        }
+          });
+        }}
       />
     </View>
   );

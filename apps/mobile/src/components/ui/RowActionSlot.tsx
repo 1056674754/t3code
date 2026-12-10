@@ -6,6 +6,7 @@ import type { RowActionSlotProps } from "./RowActionSlot.types";
 
 /** A 44pt trailing slot, the compact IconButton's touch target, kept even when the action is absent. */
 export function RowActionSlot(props: RowActionSlotProps) {
+  if (props.available === false) return <View className="w-[44px] shrink-0" />;
   return (
     <View
       className={cn(
