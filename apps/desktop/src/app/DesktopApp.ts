@@ -423,7 +423,12 @@ const startup = Effect.gen(function* () {
 
   yield* appIdentity.configure;
   yield* lifecycle.register;
-  yield* clerk.configure;
+  const lifecycleContext =
+    yield* Effect.context<DesktopLifecycle.DesktopLifecycleRuntimeServices>();
+  yield* clerk.configure({
+    relaunch: (reason, execPath) =>
+      lifecycle.relaunch(reason, { execPath }).pipe(Effect.provideContext(lifecycleContext)),
+  });
 
   yield* electronApp.whenReady.pipe(
     Effect.withSpan("desktop.electron.whenReady"),
