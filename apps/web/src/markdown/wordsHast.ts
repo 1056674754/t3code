@@ -806,8 +806,12 @@ function transform(node: Root | Element, walk: Walk, inLink: boolean, inCode: bo
       });
     } else if (tagName === "a" && typeof props.href === "string") {
       // remarkNormalizeLinksAndTagInlineCode: a Windows drive path links as a file URL.
-      const path = windowsPath(props.href);
-      props.href = path ? `file:///${path.replaceAll("\\", "/")}` : normalizeUri(props.href);
+      const changeRequest = walk.options.extensions.changeRequest;
+      const href = changeRequest
+        ? resolveChangeRequestMediaUrl(props.href, changeRequest.repositoryUrl)
+        : props.href;
+      const path = windowsPath(href);
+      props.href = path ? `file:///${path.replaceAll("\\", "/")}` : normalizeUri(href);
     } else if (tagName === "img" && typeof props.src === "string") {
       const changeRequest = walk.options.extensions.changeRequest;
       const src = changeRequest
