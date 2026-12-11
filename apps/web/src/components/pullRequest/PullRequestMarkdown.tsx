@@ -3,6 +3,7 @@ import { ExternalLinkIcon, PaperclipIcon } from "lucide-react";
 import { useAtomValue } from "@effect/atom-react";
 import { markdownImageSourceFragment } from "@t3tools/client-runtime/markdown-images";
 import { makePullRequestMediaKindAtom } from "@t3tools/client-runtime/pull-request-markdown";
+import { resolveChangeRequestMediaUrl } from "@t3tools/client-runtime/pull-request-references";
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
 import {
   SOURCE_CONTROL_MEDIA_ASSET,
@@ -15,7 +16,8 @@ import type { MarkdownExtensions } from "~/markdown/wordsHast";
 
 import { useAssetUrlRefresh, useAssetUrlState } from "~/assets/assetUrls";
 import { cn } from "~/lib/utils";
-import { PULL_REQUESTS_PANEL_REF } from "~/rightPanelStore";
+import { sourceControlPdfFileName } from "~/lib/sourceControlFiles";
+import { PULL_REQUESTS_PANEL_REF, useRightPanelStore } from "~/rightPanelStore";
 
 import ChatMarkdown from "../ChatMarkdown";
 import { markdownImageCopy } from "../chat/ChatMarkdownMedia";
@@ -148,9 +150,46 @@ function PullRequestBodySegmentView({
       </div>
     );
   }
-  const hostMedia =
-    segment.kind === "attachment" ? sourceControlClients.mediaUrl(segment.url) : null;
+  // A root-relative upload belongs to the host, not this machine; resolve it before asking the
+  // host's driver whether it can fetch the bytes.
+  const attachmentUrl =
+    segment.kind === "attachment"
+      ? resolveChangeRequestMediaUrl(
+          segment.url,
+          context?.extensions.changeRequest?.repositoryUrl ?? segment.url,
+        )
+      : null;
+  const hostMedia = attachmentUrl === null ? null : sourceControlClients.mediaUrl(attachmentUrl);
+  const attachmentFileName =
+    attachmentUrl === null ? null : sourceControlPdfFileName(attachmentUrl);
+  // A PDF the host serves is opened in the app's own viewer as a panel tab. Everything else,
+  // including hosts this build has no media driver for, keeps the link to the host.
+  const openSourceFile =
+    segment.kind === "attachment" &&
+    attachmentUrl !== null &&
+    attachmentFileName !== null &&
+    cwd.length > 0
+      ? () => {
+          useRightPanelStore.getState().openSourceFile(threadRef ?? listPanelRef, {
+            environmentId,
+            cwd,
+            url: attachmentUrl,
+            fileName: attachmentFileName,
+            ...(repository === undefined ? {} : { repository }),
+          });
+        }
+      : null;
   if (segment.kind === "markdown" || segment.media !== "video") {
+    if (openSourceFile !== null && attachmentUrl !== null) {
+      return (
+        <PullRequestAttachmentLink
+          attachmentUrl={attachmentUrl}
+          sourceControlHostLabel={hostMedia?.definition.label}
+          label={segment.kind === "attachment" ? segment.label : undefined}
+          onOpen={openSourceFile}
+        />
+      );
+    }
     const markdown = (
       <ChatMarkdown
         text={
@@ -184,7 +223,7 @@ function PullRequestBodySegmentView({
     if (segment.kind === "markdown" || segment.media === "image") return markdown;
     const fallback = (
       <PullRequestAttachmentLink
-        attachmentUrl={segment.url}
+        attachmentUrl={attachmentUrl ?? segment.url}
         sourceControlHostLabel={hostMedia?.definition.label}
         label={segment.label}
       />
@@ -234,11 +273,41 @@ function PullRequestAttachmentLink({
   attachmentUrl,
   sourceControlHostLabel,
   label,
+  onOpen,
 }: {
   attachmentUrl: string;
   sourceControlHostLabel: string | undefined;
   label: string | undefined;
+  /** Opens the host's file in the app's own viewer instead of leaving for the host. */
+  onOpen?: (() => void) | undefined;
 }) {
+  const content = (
+    <>
+      <PaperclipIcon aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
+      <span className="min-w-0 flex-1 truncate text-start">
+        {label ?? (
+          <T>
+            Open attachment on{" "}
+            <Var>{sourceControlHostLabel ?? new URL(attachmentUrl).hostname}</Var>
+          </T>
+        )}
+      </span>
+      {onOpen ? null : (
+        <ExternalLinkIcon aria-hidden className="size-3 shrink-0 text-muted-foreground" />
+      )}
+    </>
+  );
+  if (onOpen) {
+    return (
+      <button
+        type="button"
+        onClick={onOpen}
+        className="flex items-center gap-2 rounded-lg border border-border/60 bg-muted/30 px-3 py-2 text-sm hover:bg-muted/60"
+      >
+        {content}
+      </button>
+    );
+  }
   return (
     // Desktop converts blocked _blank navigation to openExternal.
     <a
@@ -247,16 +316,7 @@ function PullRequestAttachmentLink({
       target="_blank"
       className="flex items-center gap-2 rounded-lg border border-border/60 bg-muted/30 px-3 py-2 text-sm hover:bg-muted/60"
     >
-      <PaperclipIcon aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
-      <span className="min-w-0 flex-1 truncate">
-        {label ?? (
-          <T>
-            Open attachment on{" "}
-            <Var>{sourceControlHostLabel ?? new URL(attachmentUrl).hostname}</Var>
-          </T>
-        )}
-      </span>
-      <ExternalLinkIcon aria-hidden className="size-3 shrink-0 text-muted-foreground" />
+      {content}
     </a>
   );
 }

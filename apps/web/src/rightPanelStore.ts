@@ -32,6 +32,7 @@ const RIGHT_PANEL_KINDS = [
   "pull-requests",
   "subagents",
   "issue",
+  "source-file",
   "thread",
   "linked-thread",
   "workflow-run",
@@ -109,6 +110,22 @@ export type RightPanelSurface =
       scope: string;
       key: string;
       url?: string;
+    }
+  /**
+   * A file a change request or issue body points at on its host, opened in the app's own
+   * viewer: the server fetches the bytes with the host's credential, so a link to a private
+   * upload renders here instead of leaving for a browser that cannot authenticate.
+   */
+  | {
+      id: `source-file:${string}`;
+      kind: "source-file";
+      environmentId?: string;
+      /** The checkout whose host credential fetches the file. */
+      cwd: string;
+      /** The host's own URL, as the body wrote it after resolving root-relative links. */
+      url: string;
+      fileName: string;
+      repository?: string;
     }
   /**
    * A thread of the panel's environment shown beside it: a side chat or a subagent. Which one is
@@ -208,7 +225,14 @@ interface RightPanelStoreState {
     ref: ScopedThreadRef,
     kind: Exclude<
       RightPanelKind,
-      "file" | "terminal" | "pull-request" | "issue" | "thread" | "linked-thread" | "workflow-run"
+      | "file"
+      | "terminal"
+      | "pull-request"
+      | "issue"
+      | "source-file"
+      | "thread"
+      | "linked-thread"
+      | "workflow-run"
     >,
   ) => void;
   /** Opens a side chat or subagent of `ref`'s environment as a tab; `ref` itself has no tab. */
@@ -250,6 +274,16 @@ interface RightPanelStoreState {
     },
   ) => void;
   openIssue: (ref: ScopedThreadRef, target: IssueSurfaceTarget) => void;
+  openSourceFile: (
+    ref: ScopedThreadRef,
+    target: {
+      environmentId?: string;
+      cwd: string;
+      url: string;
+      fileName: string;
+      repository?: string;
+    },
+  ) => void;
   /**
    * Makes `target` the panel's one tab, in place of the run it held. The panel opens only the
    * first time; after that it stays as the user left it.
@@ -306,7 +340,14 @@ interface RightPanelStoreState {
     ref: ScopedThreadRef,
     kind: Exclude<
       RightPanelKind,
-      "file" | "terminal" | "pull-request" | "issue" | "thread" | "linked-thread" | "workflow-run"
+      | "file"
+      | "terminal"
+      | "pull-request"
+      | "issue"
+      | "source-file"
+      | "thread"
+      | "linked-thread"
+      | "workflow-run"
     >,
   ) => void;
   setThreadPanelOpen: (
@@ -342,6 +383,7 @@ const singletonSurface = (
     | "terminal"
     | "pull-request"
     | "issue"
+    | "source-file"
     | "thread"
     | "linked-thread"
     | "workflow-run"
@@ -459,6 +501,27 @@ function issueSurface(target: IssueSurfaceTarget): IssueSurface {
     scope: target.scope,
     key: target.key,
     ...(typeof target.url === "string" ? { url: target.url } : {}),
+  };
+}
+
+export type SourceFileSurface = Extract<RightPanelSurface, { kind: "source-file" }>;
+
+function sourceFileSurface(target: {
+  environmentId?: string;
+  cwd: string;
+  url: string;
+  fileName: string;
+  repository?: string;
+}): SourceFileSurface {
+  return {
+    // One host file is one tab, however many links in a body point at it.
+    id: `source-file:${encodeURIComponent(target.url)}`,
+    kind: "source-file",
+    ...(target.environmentId === undefined ? {} : { environmentId: target.environmentId }),
+    cwd: target.cwd,
+    url: target.url,
+    fileName: target.fileName,
+    ...(target.repository === undefined ? {} : { repository: target.repository }),
   };
 }
 
@@ -844,6 +907,16 @@ export function migratePersistedRightPanelState(persistedState: unknown): {
                         }),
                       ];
                     }
+                    if (surface.kind === "source-file") {
+                      if (
+                        typeof surface.url !== "string" ||
+                        typeof surface.fileName !== "string" ||
+                        typeof surface.cwd !== "string"
+                      ) {
+                        return [];
+                      }
+                      return [surface];
+                    }
                     if (surface.kind !== "terminal") return [surface];
                     if (
                       !("resourceId" in surface) ||
@@ -1211,6 +1284,12 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
                 }
               : next;
           }),
+        ),
+      openSourceFile: (ref, target) =>
+        set((state) =>
+          userAction(state, scopedThreadKey(ref), (current) =>
+            upsertSurface(current, sourceFileSurface(target)),
+          ),
         ),
       openWorkflowRun: (ref, target) =>
         set((state) =>

@@ -42,6 +42,30 @@ async function reloadRightPanelStore() {
 }
 
 describe("rightPanelStore", () => {
+  it("opens a host document once per URL and keeps its fetch context", () => {
+    const store = useRightPanelStore.getState();
+    const first = {
+      environmentId: "env-1",
+      cwd: "/repo",
+      url: "https://gitlab.example.com/uploads/abc/report.pdf",
+      fileName: "report.pdf",
+      repository: "team/web",
+    };
+    store.openSourceFile(refA, first);
+    store.openSourceFile(refA, first);
+    const surfaces = selectThreadRightPanelState(
+      useRightPanelStore.getState().byThreadKey,
+      refA,
+    ).surfaces;
+    expect(surfaces).toEqual([
+      {
+        id: `source-file:${encodeURIComponent(first.url)}`,
+        kind: "source-file",
+        ...first,
+      },
+    ]);
+  });
+
   it("opens a hosted side chat's panel actions in its parent's panel until unhosted", () => {
     const store = useRightPanelStore.getState();
     const unhost = hostRightPanel(refB, refA);
