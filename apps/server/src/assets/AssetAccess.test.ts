@@ -1576,7 +1576,12 @@ describe("AssetAccess", () => {
         cookie: "session",
       });
       expect(fetched).toEqual([
-        { url: media.fetchUrl, headers: { range: "bytes=0-4" }, repository: "owner/repo" },
+        {
+          url: media.fetchUrl,
+          headers: { range: "bytes=0-4" },
+          cwd: "/repo",
+          repository: "owner/repo",
+        },
       ]);
       expect(response.status).toBe(206);
       // The upstream sent no type, so it comes from the file name the host gave the media.
@@ -1586,6 +1591,21 @@ describe("AssetAccess", () => {
       // A pull request's own repository wins over the checkout it is shown in.
       yield* sourceControlMediaResponse({ ...asset, repository: "enterprise/private" }, {});
       expect(fetched.at(-1)?.repository).toBe("enterprise/private");
+
+      // A PDF is a document the app renders in its own viewer, so the route serves it with the
+      // type its name gives even when the host says octet-stream.
+      const pdfUrl = "https://github.com/owner/repo/blob/main/docs/report.pdf";
+      const pdfMedia = sourceControlDefinitions.mediaUrl(pdfUrl);
+      expect(pdfMedia?.fileName).toBe("report.pdf");
+      const pdfAsset = {
+        kind: "source-control-media" as const,
+        url: pdfMedia!.fetchUrl,
+        cwd: "/repo",
+        expiresAt: issued.expiresAt,
+      };
+      const pdfResponse = yield* sourceControlMediaResponse(pdfAsset, {});
+      expect(pdfResponse.status).toBe(206);
+      expect(pdfResponse.headers["content-type"]).toBe("application/pdf");
     }).pipe(Effect.provide(Layer.mergeAll(layerTest, layerDrivers, layerIdentities)));
   });
 

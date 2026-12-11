@@ -119,6 +119,59 @@ export function pullRequestFootnoteExtensions(
 const markdownExtensions = new Map<string, MarkdownExtensions>();
 
 /**
+ * Reads the issue's own repository from its page URL, keeping the host — and any path the
+ * instance is installed under that the scope does not repeat.
+ */
+function issueRepositoryUrl(issue: {
+  readonly url: string;
+  readonly scope: string;
+}): string | null {
+  let target: URL;
+  try {
+    target = new URL(issue.url);
+  } catch {
+    return null;
+  }
+  if (target.protocol !== "https:" && target.protocol !== "http:") return null;
+  target.pathname = `/${issue.scope}`;
+  target.search = "";
+  target.hash = "";
+  return target.href;
+}
+
+/**
+ * An issue's body resolves root-relative media and references on its tracker, the way a change
+ * request's body does — GitLab writes uploads as `/uploads/<secret>/<file>`, which is the
+ * tracker's origin and not a path on the machine rendering it.
+ */
+export function issueMarkdownExtensions(
+  issue: {
+    readonly tracker: string;
+    readonly url: string;
+    readonly scope: string;
+  } | null,
+): MarkdownExtensions {
+  if (issue === null) return NO_EXTENSIONS;
+  const definition = sourceControlClients.find(issue.tracker);
+  const repositoryUrl = issueRepositoryUrl(issue);
+  if (definition === undefined || repositoryUrl === null) return NO_EXTENSIONS;
+  const key = `${issue.tracker}\u0000${repositoryUrl}`;
+  let extensions = markdownExtensions.get(key);
+  if (extensions === undefined) {
+    const autolinks = definition.referenceAutolinks;
+    extensions = {
+      changeRequest: {
+        repositoryUrl,
+        autolinks: autolinks === undefined ? null : (text) => autolinks(text, repositoryUrl),
+      },
+      githubEmoji: issue.tracker === "github",
+    };
+    markdownExtensions.set(key, extensions);
+  }
+  return extensions;
+}
+
+/**
  * One extension object per repository, so every comment of a pull request shares one markdown
  * renderer and its parse cache instead of parsing again on each render.
  */

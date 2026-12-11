@@ -24,6 +24,11 @@ const FORWARDED_RESPONSE_HEADERS = [
   "last-modified",
 ] as const;
 const MEDIA_CONTENT_TYPE_PATTERN = /^(?:image|video|audio)\/[\w!#$&^.+-]+$/i;
+/**
+ * A document the app renders with its own viewer, never as a same-origin page. PDFs are read
+ * by PDF.js and painted to a canvas, so an uploaded file cannot run script in this origin.
+ */
+const DOCUMENT_CONTENT_TYPES: ReadonlySet<string> = new Set(["application/pdf"]);
 const SVG_CONTENT_TYPE = "image/svg+xml";
 // An SVG is a document: same policy the asset route gives a workspace SVG, so one embedded in a
 // body cannot run script against this origin.
@@ -97,6 +102,7 @@ export const sourceControlMediaResponse = Effect.fn(
   const response = yield* fetchMedia({
     url: asset.url,
     headers: forwarded,
+    cwd: asset.cwd,
     ...(repository === undefined ? {} : { repository }),
   });
   if (response === null) return HttpServerResponse.empty({ status: 502, headers });
@@ -134,7 +140,7 @@ export const sourceControlMediaResponse = Effect.fn(
   const contentType = MEDIA_CONTENT_TYPE_PATTERN.test(upstreamType)
     ? upstreamType
     : Option.getOrElse(Mime.getType(media.fileName), () => "").toLowerCase();
-  if (!MEDIA_CONTENT_TYPE_PATTERN.test(contentType)) {
+  if (!MEDIA_CONTENT_TYPE_PATTERN.test(contentType) && !DOCUMENT_CONTENT_TYPES.has(contentType)) {
     return HttpServerResponse.empty({ status: 415, headers });
   }
   for (const name of FORWARDED_RESPONSE_HEADERS) {

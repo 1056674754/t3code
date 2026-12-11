@@ -664,6 +664,8 @@ function surfaceTitle(
       return surface.relativePath.slice(
         Math.max(surface.relativePath.lastIndexOf("/"), surface.relativePath.lastIndexOf("\\")) + 1,
       );
+    case "source-file":
+      return surface.fileName;
     case "terminal":
       return (
         terminalLabelsById.get(surface.activeTerminalId) ??
@@ -760,6 +762,15 @@ function SurfaceIcon({
       return (
         <PierreEntryIcon
           pathValue={surface.relativePath}
+          kind="file"
+          theme={theme}
+          className="size-3"
+        />
+      );
+    case "source-file":
+      return (
+        <PierreEntryIcon
+          pathValue={surface.fileName}
           kind="file"
           theme={theme}
           className="size-3"

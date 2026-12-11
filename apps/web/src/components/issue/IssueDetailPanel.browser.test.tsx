@@ -148,6 +148,40 @@ function setComments(comments: IssueDetail["comments"]) {
 }
 
 describe("IssueDetailPanel", () => {
+  it("resolves a root-relative GitLab upload in the body on the issue's instance", async () => {
+    const secret = "0d70e9bfe71d17f0653bc448cde3b281";
+    const before = {
+      tracker: detail.tracker,
+      host: detail.host,
+      scope: detail.scope,
+      url: detail.url,
+      body: detail.body,
+    };
+    Object.assign(detail, {
+      tracker: "gitlab",
+      host: "gitlab.example.com",
+      scope: "team/web",
+      url: "https://gitlab.example.com/team/web/-/work_items/180",
+      body: `[成绩证明](/uploads/${secret}/成绩证明.pdf)`,
+    });
+    try {
+      await using _screen = await render(
+        <IssueDetailPanel
+          environmentId={"env-1" as never}
+          reference={{ ...reference, tracker: "gitlab" as never, scope: "team/web" }}
+        />,
+      );
+      await expect
+        .element(page.getByRole("link", { name: "成绩证明" }))
+        .toHaveAttribute(
+          "href",
+          `https://gitlab.example.com/uploads/${secret}/${encodeURIComponent("成绩证明.pdf")}`,
+        );
+    } finally {
+      Object.assign(detail, before);
+    }
+  });
+
   it("returns focus to Edit title after submitting the title", async () => {
     setComments([]);
     state.update.mockClear();

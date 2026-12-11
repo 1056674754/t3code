@@ -113,6 +113,14 @@ const isClosedViewEntry = (entry: unknown): entry is ClosedViewEntry => {
         (surface.host === undefined || typeof surface.host === "string") &&
         (surface.url === undefined || typeof surface.url === "string")
       );
+    case "source-file":
+      return (
+        typeof surface.url === "string" &&
+        typeof surface.fileName === "string" &&
+        typeof surface.cwd === "string" &&
+        (surface.environmentId === undefined || typeof surface.environmentId === "string") &&
+        (surface.repository === undefined || typeof surface.repository === "string")
+      );
     case "workflow-run":
       return (
         typeof surface.environmentId === "string" &&

@@ -1,8 +1,12 @@
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
-import { type AssetResource, EnvironmentId } from "@t3tools/contracts";
+import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { type AssetResource, EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { expect, it, vi } from "vite-plus/test";
+import { userEvent } from "vite-plus/test/browser";
 
 import { render } from "../../../test/render";
+import type { MarkdownExtensions } from "~/markdown/wordsHast";
+import { useRightPanelStore } from "~/rightPanelStore";
 import { PullRequestMarkdown, PullRequestMarkdownContext } from "./PullRequestMarkdown";
 
 const requested = vi.hoisted(() => [] as Array<AssetResource | null>);
@@ -20,11 +24,23 @@ function setup() {
 
 async function renderBody(
   host: string,
-  options: { lineBreaks?: boolean; repository?: string; text?: string } = {},
+  options: {
+    lineBreaks?: boolean;
+    repository?: string;
+    text?: string;
+    threadRef?: ReturnType<typeof scopeThreadRef>;
+    extensions?: MarkdownExtensions;
+  } = {},
 ) {
-  const { repository = null, text = "first line\nsecond line", ...props } = options;
+  const {
+    repository = null,
+    text = "first line\nsecond line",
+    threadRef,
+    extensions = {},
+    ...props
+  } = options;
   const context = {
-    extensions: {},
+    extensions,
     lineBreaks: sourceControlClients.get(host).hardLineBreaks ?? false,
     threadRef: null,
     repository,
@@ -35,6 +51,7 @@ async function renderBody(
         text={text}
         cwd="/repo"
         environmentId={EnvironmentId.make("local")}
+        {...(threadRef ? { threadRef } : {})}
         {...props}
       />
     </PullRequestMarkdownContext>,
@@ -77,4 +94,34 @@ it("loads the body's host media in the pull request's repository, not the checko
       ]),
     ),
   );
+});
+
+it("opens a host PDF in the app's own viewer instead of a browser", async () => {
+  setup();
+  useRightPanelStore.setState({ byThreadKey: {} });
+  const ref = scopeThreadRef(EnvironmentId.make("local"), ThreadId.make("thread-1"));
+  const secret = "03776c85615e812d6857803c832c5553";
+  const body = `[成绩证明](/uploads/${secret}/${encodeURIComponent("成绩证明.pdf")})`;
+  await using screen = await renderBody("gitlab", {
+    repository: "team/web",
+    text: body,
+    threadRef: ref,
+    extensions: {
+      changeRequest: {
+        repositoryUrl: "https://gitlab.com/team/web/-/work_items/1",
+        autolinks: null,
+      },
+    },
+  });
+  await userEvent.click(screen.getByRole("link", { name: "成绩证明" }));
+  const surfaces = useRightPanelStore.getState().byThreadKey[scopedThreadKey(ref)]?.surfaces ?? [];
+  expect(surfaces).toEqual([
+    expect.objectContaining({
+      kind: "source-file",
+      cwd: "/repo",
+      url: `https://gitlab.com/uploads/${secret}/${encodeURIComponent("成绩证明.pdf")}`,
+      fileName: "成绩证明.pdf",
+      repository: "team/web",
+    }),
+  ]);
 });

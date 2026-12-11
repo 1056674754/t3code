@@ -190,6 +190,7 @@ import {
   resolveIssueLinkTarget,
 } from "@t3tools/client-runtime/issue-links";
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
+import { sourceControlPdfFileName } from "~/lib/sourceControlFiles";
 import {
   pullRequestLinkPanelTarget,
   startDeferredChangeRequestLinkOpen,
@@ -887,6 +888,28 @@ function useChatMarkdownState(
       return result;
     });
   };
+  /**
+   * Opens a document the host keeps behind a credential in the app's own viewer. A PDF link in
+   * a change request body is otherwise a plain web link: a private upload then lands in a browser
+   * tab that cannot authenticate, or in the system PDF app.
+   */
+  const openSourceControlFile = (href: string): boolean => {
+    if (!sourceControlMedia || cwd === undefined || environmentId === null) return false;
+    const fileName = sourceControlPdfFileName(href);
+    if (fileName === null) return false;
+    const panelRef = pullRequestPanelRef ?? threadRef;
+    if (panelRef === undefined) return false;
+    useRightPanelStore.getState().openSourceFile(panelRef, {
+      environmentId,
+      cwd,
+      url: href,
+      fileName,
+      ...(sourceControlMediaRepository === undefined
+        ? {}
+        : { repository: sourceControlMediaRepository }),
+    });
+    return true;
+  };
   const openMarkdownFileInPreview = (path: string) => {
     const preparedConnection = threadRef ? readPreparedConnection(threadRef.environmentId) : null;
     if (!threadRef || !canOperatePreview || preparedConnection === null) {
@@ -1162,6 +1185,7 @@ function useChatMarkdownState(
     openDeferredMarkdownLink,
     openExternalLink,
     openExternalLinkInPreview,
+    openSourceControlFile,
     openMarkdownMedia,
     projects,
     issueProjects,
@@ -1374,6 +1398,7 @@ const CHAT_MARKDOWN_COMPONENTS = {
       environmentId,
       imageBaseDir,
       markdownFileLinkMetaByHref,
+      sourceControlMedia,
       threadRef,
       openMarkdownMedia,
       openChangeRequestLink,
@@ -1383,6 +1408,7 @@ const CHAT_MARKDOWN_COMPONENTS = {
       linkTargetPreference,
       openExternalLink,
       openExternalLinkInPreview,
+      openSourceControlFile,
       projects,
       issueProjects,
       issueTrackers,
@@ -1429,10 +1455,14 @@ const CHAT_MARKDOWN_COMPONENTS = {
       );
     }
     const normalizedHref = href ? normalizeMarkdownLinkHrefKey(href) : "";
-    const fileLinkMeta = normalizedHref
-      ? (markdownFileLinkMetaByHref.get(normalizedHref) ??
-        resolveMarkdownFileLinkMeta(normalizedHref, cwd, imageBaseDir ?? cwd))
-      : null;
+    // A host upload is not a file on this machine, even when its path looks like one.
+    const sourceControlDocument =
+      sourceControlMedia && normalizedHref ? sourceControlPdfFileName(normalizedHref) : null;
+    const fileLinkMeta =
+      normalizedHref && sourceControlDocument === null
+        ? (markdownFileLinkMetaByHref.get(normalizedHref) ??
+          resolveMarkdownFileLinkMeta(normalizedHref, cwd, imageBaseDir ?? cwd))
+        : null;
     if (!fileLinkMeta) {
       const faviconHost = resolveExternalWebLinkHost(href);
       const hasText = hastHasText(node);
@@ -1547,6 +1577,19 @@ const CHAT_MARKDOWN_COMPONENTS = {
                   ? event.target
                   : event.currentTarget.querySelector("img"),
               );
+              return;
+            }
+            if (
+              href &&
+              !event.defaultPrevented &&
+              !event.metaKey &&
+              !event.ctrlKey &&
+              !event.shiftKey &&
+              !event.altKey &&
+              openSourceControlFile(href)
+            ) {
+              event.preventDefault();
+              event.stopPropagation();
               return;
             }
             if (
