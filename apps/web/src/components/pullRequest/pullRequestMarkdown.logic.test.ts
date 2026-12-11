@@ -3,6 +3,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import { wordsHast } from "~/markdown/wordsHast";
 import {
+  issueMarkdownExtensions,
   pullRequestCommentPreview,
   pullRequestFootnoteExtensions,
   pullRequestMarkdownExtensions,
@@ -144,6 +145,52 @@ describe("pullRequestMarkdownExtensions", () => {
       ["abcdef1", "https://github.com/team/repo/commit/abcdef1", "commit"],
       ["#13", "https://example.com", undefined],
     ]);
+  });
+});
+
+describe("issueMarkdownExtensions", () => {
+  const collect = (markdown: string, extensions: ReturnType<typeof issueMarkdownExtensions>) => {
+    const tree = wordsHast(markdown, {
+      math: false,
+      breaks: false,
+      escapeHtml: false,
+      insights: false,
+      extensions,
+    });
+    const found: Array<[string, unknown]> = [];
+    const visit = (node: Root | Element) => {
+      for (const child of node.children) {
+        if (child.type !== "element") continue;
+        if (child.tagName === "img") found.push(["img", child.properties.src]);
+        if (child.tagName === "a") found.push(["a", child.properties.href]);
+        visit(child);
+      }
+    };
+    visit(tree);
+    return found;
+  };
+
+  it("resolves GitLab's root-relative uploads on the issue's instance", () => {
+    const extensions = issueMarkdownExtensions({
+      tracker: "gitlab",
+      url: "https://coding.s-s.city/songsong/suisqp_sis_server/-/work_items/180",
+      scope: "songsong/suisqp_sis_server",
+    });
+    expect(
+      collect(
+        ["![成绩证明](/uploads/abc/shot.png)", "", "[成绩证明.pdf](/uploads/abc/shot.pdf)"].join(
+          "\n",
+        ),
+        extensions,
+      ),
+    ).toEqual([
+      ["img", "https://coding.s-s.city/uploads/abc/shot.png"],
+      ["a", "https://coding.s-s.city/uploads/abc/shot.pdf"],
+    ]);
+  });
+
+  it("leaves a body with no repository untouched", () => {
+    expect(issueMarkdownExtensions(null)).toEqual({});
   });
 });
 

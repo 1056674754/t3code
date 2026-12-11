@@ -13,6 +13,7 @@ import {
   remoteWebOrigin,
 } from "@t3tools/source-control-core/shared/definition";
 import { icon } from "./icon.ts";
+import { gitLabMediaUrl } from "./gitLabMedia.ts";
 import { gitLabReferenceAutolinks } from "./referenceAutolinks.ts";
 
 const CHECKOUT_COMMAND = /^glab\s+mr\s+checkout\s+(.+)$/i;
@@ -134,4 +135,5 @@ export const definition = defineSourceControl({
     const identity = withCanonicalKey(saved);
     return isChangeRequestOnProjectHost(projectChangeRequestHost(identity, KIND), identity, link);
   },
+  mediaUrl: gitLabMediaUrl,
 });
